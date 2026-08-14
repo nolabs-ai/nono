@@ -105,6 +105,10 @@ impl NonoTest {
         cli::RollbackCmd::new(self)
     }
 
+    pub fn credential(&self) -> cli::Credential<'_> {
+        cli::Credential::new(self)
+    }
+
     /// A raw invocation for parser-level tests, with the same isolated environment as the builders.
     pub fn command(&self) -> Command {
         let mut cmd = Command::new(&self.bin);

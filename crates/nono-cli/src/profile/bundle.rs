@@ -234,7 +234,7 @@ fn resolve(bundle: &PolicySources) -> Result<Profile> {
 /// Delivered hook declarations and files are retained as authenticated content.
 /// Keep them out of the runtime profile until managed hook execution and wiring
 /// have their own activation contract. This never changes the signed sources.
-fn disable_hooks(profile: &mut Profile) {
+pub(crate) fn disable_hooks(profile: &mut Profile) {
     profile.hooks = Default::default();
     profile.session_hooks = Default::default();
     if let Some(overrides) = &mut profile.platform_overrides {

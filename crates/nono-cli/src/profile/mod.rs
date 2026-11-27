@@ -4024,6 +4024,42 @@ enum ResolvedBase {
     Global(Profile),
 }
 
+/// Reserved `extends` name for the verified platform-assigned profile. The `@`
+/// prefix is reserved for future built-in extenders.
+pub(crate) const PLATFORM_ASSIGNED_BASE: &str = "@platform";
+
+thread_local! {
+    static ASSIGNED_BASE: std::cell::RefCell<Option<Profile>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Whether a profile's declared bases (or the CLI `--extends` list) name the
+/// platform-assigned profile.
+pub(crate) fn extends_platform_assigned(name_or_path: &str, cli_extends: &[String]) -> bool {
+    cli_extends
+        .iter()
+        .any(|base| base == PLATFORM_ASSIGNED_BASE)
+        || load_profile_extends(name_or_path)
+            .is_some_and(|bases| bases.iter().any(|base| base == PLATFORM_ASSIGNED_BASE))
+}
+
+/// Load a local profile whose `extends` may name the platform-assigned profile,
+/// resolved to `assigned` for the duration of this call only.
+pub(crate) fn load_profile_over_assigned(
+    name_or_path: &str,
+    cli_extends: &[String],
+    assigned: &Profile,
+) -> Result<Profile> {
+    let previous = ASSIGNED_BASE.with(|slot| slot.replace(Some(assigned.clone())));
+    // A managed session never installs packages, so no auto-pull prompt.
+    let result = with_missing_package_prompt(false, || {
+        load_profile_inner(name_or_path, cli_extends)?
+            .ok_or_else(|| NonoError::ProfileNotFound(name_or_path.to_string()))
+    });
+    ASSIGNED_BASE.with(|slot| *slot.borrow_mut() = previous);
+    result
+}
+
 /// Load a base profile by name WITHOUT applying implicit default-group merging.
 ///
 /// Checks sibling profiles first. Fully-qualified names resolve one exact
@@ -4035,6 +4071,23 @@ fn load_base_profile_raw(
     context_dir: Option<&Path>,
     source_file: Option<&Path>,
 ) -> Result<ResolvedBase> {
+    if name.starts_with('@') {
+        // `@` names are a reserved namespace for built-in extenders, never files,
+        // siblings or packs. Only `@platform` exists today; anything else fails closed.
+        if name != PLATFORM_ASSIGNED_BASE {
+            return Err(NonoError::ProfileInheritance(format!(
+                "unknown reserved base '{name}'; '{PLATFORM_ASSIGNED_BASE}' is the only reserved base"
+            )));
+        }
+        return ASSIGNED_BASE
+            .with(|slot| slot.borrow().clone())
+            .map(ResolvedBase::Global)
+            .ok_or_else(|| {
+                NonoError::ProfileInheritance(format!(
+                    "'{PLATFORM_ASSIGNED_BASE}' is available only to an advisory session with a fresh verified platform assignment"
+                ))
+            });
+    }
     if !is_valid_profile_name(name) && !is_registry_ref(name) {
         return Err(NonoError::ProfileInheritance(format!(
             "invalid base profile name '{}'",
@@ -5644,6 +5697,51 @@ mod tests {
         let profile = load_profile_with_extends("child", &["base".to_string()])?;
 
         assert_eq!(profile.filesystem.read, vec!["/tmp/base".to_string()]);
+        Ok(())
+    }
+
+    #[test]
+    fn local_layer_extends_assigned_profile_and_fails_closed_without_one()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let _guard = match crate::test_env::ENV_LOCK.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let dir = tempdir()?;
+        let config_dir = dir.path().canonicalize()?;
+        let config_dir_string = config_dir.to_string_lossy().into_owned();
+        let profiles_dir = config_dir.join("nono").join("profiles");
+        std::fs::create_dir_all(&profiles_dir)?;
+        let _env = crate::test_env::EnvVarGuard::set_all(&[
+            ("XDG_CONFIG_HOME", config_dir_string.as_str()),
+            ("NONO_NO_MIGRATE", "0"),
+            ("NONO_AUTO_MIGRATE", "0"),
+        ]);
+        std::fs::write(
+            profiles_dir.join("thin.json"),
+            r#"{ "extends": "@platform", "meta": { "name": "thin" }, "filesystem": { "read": ["/tmp/local"] } }"#,
+        )?;
+        assert!(extends_platform_assigned("thin", &[]));
+        assert!(!extends_platform_assigned("default", &[]));
+        assert!(load_base_profile_raw("@other", None, None).is_err());
+
+        // No assigned profile installed: fail closed, never fall back.
+        assert!(load_profile_with_extends("thin", &[]).is_err());
+
+        let assigned: Profile = serde_json::from_str(
+            r#"{ "meta": { "name": "assigned" }, "filesystem": { "read": ["/tmp/assigned"] } }"#,
+        )?;
+        let merged = load_profile_over_assigned("thin", &[], &assigned)?;
+        assert!(
+            merged
+                .filesystem
+                .read
+                .contains(&"/tmp/assigned".to_string())
+        );
+        assert!(merged.filesystem.read.contains(&"/tmp/local".to_string()));
+
+        // The base does not leak into later loads.
+        assert!(load_profile_with_extends("thin", &[]).is_err());
         Ok(())
     }
 

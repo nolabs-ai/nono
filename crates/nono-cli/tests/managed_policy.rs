@@ -2064,3 +2064,49 @@ fn human_login_does_not_remove_or_downgrade_an_enforced_device() {
         "enforced"
     );
 }
+
+#[test]
+fn advisory_local_layer_extends_the_assigned_profile_and_fails_closed_offline() {
+    let mut client = Client::new(Some(static_profile()));
+    let _thin = client
+        .test
+        .write_profile("thin", r#"{"extends":"@platform","meta":{"name":"thin"}}"#);
+    let run = |client: &Client| {
+        client
+            .test
+            .command()
+            .args([
+                "run",
+                "--profile",
+                client
+                    .test
+                    .home()
+                    .join("thin.json")
+                    .to_str()
+                    .expect("utf8 path"),
+                "--no-rollback",
+                "--no-diagnostics",
+                "--",
+                "/bin/echo",
+                "LAYERED",
+            ])
+            .output()
+            .expect("run")
+    };
+    let output = run(&client);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let records = sessions(&client);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["policy"]["policy_source"], "platform+local");
+    assert_eq!(records[0]["policy"]["management_mode"], "advisory");
+
+    // The layer never runs from a cache or without the platform assignment.
+    client.platform.stop();
+    let offline = run(&client);
+    assert!(!offline.status.success());
+    assert!(!String::from_utf8_lossy(&offline.stdout).contains("LAYERED"));
+}

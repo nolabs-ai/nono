@@ -554,6 +554,43 @@ fn prepare_start_inner(args: &mut SandboxArgs, silent: bool) -> Result<()> {
         }
         session.policy_source = "platform".into();
         args.managed_profile = Some(loaded);
+    } else if mode == "advisory"
+        && args
+            .profile
+            .as_deref()
+            .is_some_and(|name| profile::extends_platform_assigned(name, &args.extends))
+    {
+        // A thin local profile layered over the assigned profile. Requires this
+        // launch's fresh verified assignment: never a cache or local fallback.
+        let policy = claims
+            .as_ref()
+            .and_then(|c| c.policy.as_ref())
+            .ok_or_else(|| {
+                NonoError::ActionRequired(
+                    "profile extends '@platform' but the platform policy could not be refreshed"
+                        .into(),
+                )
+            })?;
+        let root = load(&state)?
+            .trust_root
+            .ok_or_else(|| NonoError::ConfigParse("missing policy trust root".into()))?;
+        let assigned =
+            profile::bundle::ManagedProfile::from_sources(&policy_sources(policy, &root)?)?;
+        let local_name = args.profile.clone().unwrap_or_default();
+        let mut layered =
+            profile::load_profile_over_assigned(&local_name, &args.extends, &assigned.profile)?;
+        if !layered.packs.is_empty() {
+            return Err(NonoError::ProfileParse(
+                "a local layer over the platform policy cannot depend on packs".into(),
+            ));
+        }
+        // Local hooks follow the same inert rule as delivered hooks.
+        profile::bundle::disable_hooks(&mut layered);
+        session.policy_source = "platform+local".into();
+        args.managed_profile = Some(profile::bundle::ManagedProfile {
+            profile: layered,
+            policy: assigned.policy,
+        });
     }
     if !silent {
         eprint!("{}", display::session_summary(&session));

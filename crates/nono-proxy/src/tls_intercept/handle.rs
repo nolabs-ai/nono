@@ -2428,10 +2428,24 @@ fn build_websocket_upstream_request(
 /// on the raw header block because `Transfer-Encoding` is stripped from the
 /// forwarded set.
 fn has_unreadable_body_coding(header_bytes: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(header_bytes) else {
-        return false;
-    };
-    text.lines()
+    // Lossy decoding keeps this fail closed: invalid bytes inside a coding
+    // value become U+FFFD, which is not a known coding, so it is flagged.
+    let text = String::from_utf8_lossy(header_bytes);
+    // Unfold obsolete line folding (a line starting with SP/HT continues the
+    // previous header) so a coding cannot hide on a continuation line.
+    let mut headers: Vec<String> = Vec::new();
+    for line in text.lines() {
+        if line.starts_with([' ', '\t']) {
+            if let Some(last) = headers.last_mut() {
+                last.push(' ');
+                last.push_str(line.trim());
+                continue;
+            }
+        }
+        headers.push(line.to_string());
+    }
+    headers
+        .iter()
         .filter_map(|line| line.split_once(':'))
         .any(|(name, value)| {
             let name = name.trim();
@@ -5521,6 +5535,12 @@ mod tests {
         assert!(flags("Transfer-Encoding: gzip, chunked\r\n\r\n"));
         // The proxy accepts a space before the colon, so the check must too.
         assert!(flags("Content-Encoding : gzip\r\n\r\n"));
+        // A coding on an obs-fold continuation line is still a coding.
+        assert!(flags("Content-Encoding:\r\n gzip\r\n\r\n"));
+        // Non-UTF-8 bytes elsewhere in the block must not disable the check.
+        assert!(has_unreadable_body_coding(
+            b"X-Custom: \xff\r\nContent-Encoding: gzip\r\n\r\n"
+        ));
     }
 
     /// A phantom in the user-id slot of Basic credentials has no redemption

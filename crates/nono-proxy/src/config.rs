@@ -1298,6 +1298,21 @@ pub struct EndpointRequest<'a> {
 /// Operation name used when the AWS operation cannot be determined.
 pub const UNKNOWN_OPERATION: &str = "Unknown";
 
+/// `rule_label` of the denial for a path refused as ambiguous.
+pub const AMBIGUOUS_PATH_RULE_LABEL: &str = "endpoint_policy.ambiguous_path";
+
+/// Verdict of a legacy endpoint allow-list for one method and path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndpointRulesVerdict {
+    /// A rule allows the request, or no rules are defined.
+    Allowed,
+    /// No rule for the method matches the path.
+    NoRuleMatched,
+    /// A path-specific rule applies to the method and the path is ambiguous,
+    /// so it was refused before matching.
+    AmbiguousPath,
+}
+
 /// Result of evaluating a compiled endpoint policy.
 #[derive(Debug)]
 pub enum EndpointPolicyOutcome<'a> {
@@ -1412,8 +1427,14 @@ impl CompiledEndpointRules {
     /// for every reading of the path, so there is no boundary to bypass.
     #[must_use]
     pub fn is_allowed(&self, method: &str, path: &str) -> bool {
+        self.check(method, path) == EndpointRulesVerdict::Allowed
+    }
+
+    /// Like [`Self::is_allowed`], but says why a request is refused.
+    #[must_use]
+    pub fn check(&self, method: &str, path: &str) -> EndpointRulesVerdict {
         if self.rules.is_empty() {
-            return true;
+            return EndpointRulesVerdict::Allowed;
         }
         let mut for_method = self
             .rules
@@ -1421,18 +1442,22 @@ impl CompiledEndpointRules {
             .filter(|r| method_applies(&r.method, method))
             .peekable();
         if for_method.peek().is_none() {
-            return false;
+            return EndpointRulesVerdict::NoRuleMatched;
         }
         if for_method.all(|r| r.catch_all) {
-            return true;
+            return EndpointRulesVerdict::Allowed;
         }
         if path_is_ambiguous(path) {
-            return false;
+            return EndpointRulesVerdict::AmbiguousPath;
         }
         let normalized = normalize_path(path);
-        self.rules.iter().any(|r| {
+        if self.rules.iter().any(|r| {
             method_applies(&r.method, method) && (r.catch_all || r.matcher.is_match(&normalized))
-        })
+        }) {
+            EndpointRulesVerdict::Allowed
+        } else {
+            EndpointRulesVerdict::NoRuleMatched
+        }
     }
 }
 
@@ -1522,9 +1547,9 @@ impl CompiledEndpointPolicy {
     /// `true` when the outcome for `method` is the same for every possible
     /// path, so no reading of an ambiguous path can change it: every rule
     /// that applies to the method is an unconditional catch-all `/**`, or no
-    /// rule applies and the default allows. Rules with `operations` and the
-    /// `approve` default are excluded because their outcome or approval scope
-    /// can still depend on the request.
+    /// rule applies and the default allows or denies. Rules with `operations`
+    /// and the `approve` default are excluded because their outcome or
+    /// approval scope can still depend on the request.
     fn verdict_ignores_path(&self, method: &str) -> bool {
         let mut any_rule = false;
         for rule in self.deny.iter().chain(&self.approve).chain(&self.allow) {
@@ -1536,7 +1561,30 @@ impl CompiledEndpointPolicy {
             }
             any_rule = true;
         }
-        any_rule || self.default.decision == EndpointPolicyDecision::Allow
+        any_rule || self.default.decision != EndpointPolicyDecision::Approve
+    }
+
+    /// `true` when this policy refuses `path` for `method` as ambiguous: the
+    /// path is ambiguous and the policy's outcome for the method can depend
+    /// on how the path is read.
+    #[must_use]
+    pub fn refuses_ambiguous_path(&self, method: &str, path: &str) -> bool {
+        !self.allows_all_without_l7()
+            && path_is_ambiguous(path)
+            && !self.verdict_ignores_path(method)
+    }
+
+    /// The denial for a path refused as ambiguous.
+    #[must_use]
+    pub fn ambiguous_path_denial() -> EndpointPolicyOutcome<'static> {
+        EndpointPolicyOutcome::Deny {
+            reason: Some(
+                "request path contains segments an upstream may resolve differently \
+                 than the endpoint policy matcher (path parameters, encoded \
+                 separators, or double-encoding); refusing to forward",
+            ),
+            rule_label: AMBIGUOUS_PATH_RULE_LABEL.to_string(),
+        }
     }
 
     /// Evaluate a request using deny, approve, allow, default precedence.
@@ -1548,18 +1596,8 @@ impl CompiledEndpointPolicy {
             operation,
         } = *req;
         let operation = operation.unwrap_or(UNKNOWN_OPERATION);
-        if !self.allows_all_without_l7()
-            && path_is_ambiguous(path)
-            && !self.verdict_ignores_path(method)
-        {
-            return EndpointPolicyOutcome::Deny {
-                reason: Some(
-                    "request path contains segments an upstream may resolve differently \
-                     than the endpoint policy matcher (path parameters, encoded \
-                     separators, or double-encoding); refusing to forward",
-                ),
-                rule_label: "endpoint_policy.ambiguous_path".to_string(),
-            };
+        if self.refuses_ambiguous_path(method, path) {
+            return Self::ambiguous_path_denial();
         }
         let normalized = normalize_path(path);
         if let Some(rule) = first_policy_match(&self.deny, method, &normalized, operation) {
@@ -1898,12 +1936,14 @@ fn path_is_ambiguous(path: &str) -> bool {
         .any(|c| c == ';' || c == '\\' || c == '%' || c.is_control())
 }
 
-/// Why an endpoint allow-list refused `path`, for denial logs. An ambiguous
-/// path is refused before rule matching whenever a rule for the method is
-/// path-specific, which "no rule matched" would misreport.
+/// Why an endpoint allow-list refused a request, for denial logs.
+/// `ambiguous_path` is the matcher's own verdict (a denial labelled
+/// [`AMBIGUOUS_PATH_RULE_LABEL`] or [`EndpointRulesVerdict::AmbiguousPath`]),
+/// not a property of the path alone: a method no rule names is "no rule
+/// matched" whatever the path.
 #[must_use]
-pub fn endpoint_rules_denial_cause(path: &str) -> &'static str {
-    if path_is_ambiguous(path) {
+pub fn endpoint_rules_denial_cause(ambiguous_path: bool) -> &'static str {
+    if ambiguous_path {
         "ambiguous path (encoded separator or dot, path parameter, backslash, \
          double-encoding, or control character) is only allowed where every rule \
          for the method is /**"
@@ -2883,24 +2923,20 @@ mod tests {
             "GET",
         );
 
-        // No rule for the method and a default that is not a plain allow.
-        for decision in [
-            EndpointPolicyDecision::Deny,
-            EndpointPolicyDecision::Approve,
-        ] {
-            expect_ambiguous(
-                &EndpointPolicyConfig {
-                    default: EndpointPolicyDefault {
-                        decision,
-                        backend: None,
-                        timeout_secs: None,
-                    },
-                    allow: vec![policy_rule("POST", "/**")],
-                    ..EndpointPolicyConfig::default()
+        // No rule for the method and an `approve` default, whose approval
+        // scope names the path.
+        expect_ambiguous(
+            &EndpointPolicyConfig {
+                default: EndpointPolicyDefault {
+                    decision: EndpointPolicyDecision::Approve,
+                    backend: None,
+                    timeout_secs: None,
                 },
-                "GET",
-            );
-        }
+                allow: vec![policy_rule("POST", "/**")],
+                ..EndpointPolicyConfig::default()
+            },
+            "GET",
+        );
     }
 
     // A catch-all deny or approve keeps its verdict for ambiguous paths; it
@@ -2954,8 +2990,41 @@ mod tests {
 
     #[test]
     fn test_endpoint_rules_denial_cause_names_ambiguity() {
-        assert_eq!(endpoint_rules_denial_cause("/a/b"), "no rule matched");
-        assert!(endpoint_rules_denial_cause("/a%2fb").starts_with("ambiguous path"));
+        assert_eq!(endpoint_rules_denial_cause(false), "no rule matched");
+        assert!(endpoint_rules_denial_cause(true).starts_with("ambiguous path"));
+
+        // The matcher blames ambiguity only when it was the cause: a method
+        // no rule names is "no rule matched" even for an ambiguous path.
+        let rules = vec![EndpointRule {
+            method: "GET".to_string(),
+            path: "/repos/**".into(),
+        }];
+        let legacy = CompiledEndpointRules::compile(&rules).unwrap();
+        assert_eq!(
+            legacy.check("GET", "/repos%2fx"),
+            EndpointRulesVerdict::AmbiguousPath
+        );
+        assert_eq!(
+            legacy.check("POST", "/repos%2fx"),
+            EndpointRulesVerdict::NoRuleMatched
+        );
+        assert_eq!(
+            legacy.check("GET", "/other"),
+            EndpointRulesVerdict::NoRuleMatched
+        );
+        let policy = CompiledEndpointPolicy::compile(None, &rules).unwrap();
+        match policy.evaluate("GET", "/repos%2fx") {
+            EndpointPolicyOutcome::Deny { rule_label, .. } => {
+                assert_eq!(rule_label, AMBIGUOUS_PATH_RULE_LABEL);
+            }
+            other => panic!("expected Deny, got {other:?}"),
+        }
+        match policy.evaluate("POST", "/repos%2fx") {
+            EndpointPolicyOutcome::Deny { rule_label, .. } => {
+                assert_eq!(rule_label, "endpoint_policy.default");
+            }
+            other => panic!("expected Deny, got {other:?}"),
+        }
     }
 
     #[test]

@@ -516,8 +516,22 @@ pub(crate) async fn select_intercept_route<'a>(
     let mut catchall_passthrough: Vec<(&str, &crate::route::LoadedRoute)> = Vec::new();
     let mut has_endpoint_only_route = false;
     let mut endpoint_authorized = false;
+    let mut ambiguous_path_refused = false;
     let mut endpoint_approvals: Vec<crate::endpoint_approval::PendingApproval<'_>> = Vec::new();
     let mut credential_approvals: Vec<crate::endpoint_approval::PendingApproval<'_>> = Vec::new();
+    // The catch-all exemption for ambiguous paths is decided per route, but
+    // credential selection spans routes: a clean path that matches two
+    // credential routes is rejected as ambiguous, and one that matches only a
+    // path-specific route gets that route's credential. If any eligible
+    // credential route refuses this path as ambiguous, how the upstream reads
+    // it could change which credential applies, so no route is exempt.
+    let credential_route_refuses_ambiguous_path = candidates.iter().any(|(_, route)| {
+        route.requires_managed_credential
+            && request
+                .websocket_path
+                .is_none_or(|upgrade_path| route.upgrade_rules.matches(upgrade_path))
+            && route.endpoint_policy.refuses_ambiguous_path(method, path)
+    });
     for (prefix, route) in &candidates {
         if request
             .websocket_path
@@ -545,13 +559,18 @@ pub(crate) async fn select_intercept_route<'a>(
             .operation
             .filter(|_| resolves_operation)
             .map(|op| op.protocol.as_str());
-        match route
-            .endpoint_policy
-            .evaluate_request(&crate::config::EndpointRequest {
-                method,
-                path,
-                operation: operation_name,
-            }) {
+        let outcome = if credential_route_refuses_ambiguous_path {
+            crate::config::CompiledEndpointPolicy::ambiguous_path_denial()
+        } else {
+            route
+                .endpoint_policy
+                .evaluate_request(&crate::config::EndpointRequest {
+                    method,
+                    path,
+                    operation: operation_name,
+                })
+        };
+        match outcome {
             EndpointPolicyOutcome::Allow { rule_label } => {
                 audit::log_l7_policy_decision(
                     audit_log,
@@ -661,6 +680,8 @@ pub(crate) async fn select_intercept_route<'a>(
                 if !route.endpoint_policy.is_explicit() {
                     if !route.requires_managed_credential {
                         has_endpoint_only_route = true;
+                        ambiguous_path_refused |=
+                            rule_label == crate::config::AMBIGUOUS_PATH_RULE_LABEL;
                     }
                     continue;
                 }
@@ -701,7 +722,7 @@ pub(crate) async fn select_intercept_route<'a>(
             "endpoint rules denied {} {}: {} on {}:{}",
             method,
             path,
-            crate::config::endpoint_rules_denial_cause(path),
+            crate::config::endpoint_rules_denial_cause(ambiguous_path_refused),
             host,
             port
         );
@@ -2858,50 +2879,116 @@ mod tests {
     /// Two managed-credential routes sharing one upstream with disjoint
     /// `endpoint_rules` must each authorize their own path and inject their own
     /// credential; a path covered by neither is an un-credentialed passthrough.
+    fn cred_route(prefix: &str, path: &str) -> crate::config::RouteConfig {
+        crate::config::RouteConfig {
+            redeem_phantoms: Vec::new(),
+            prefix: prefix.to_string(),
+            upstream: "https://example.com".to_string(),
+            credential_key: Some(format!("env://{}_TOKEN", prefix.to_uppercase())),
+            inject_mode: crate::config::InjectMode::Header,
+            inject_header: "Authorization".to_string(),
+            credential_format: Some("Bearer {}".to_string()),
+            path_pattern: None,
+            path_replacement: None,
+            query_param_name: None,
+            proxy: None,
+            env_var: None,
+            phantom_format: None,
+            endpoint_rules: vec![crate::config::EndpointRule {
+                method: "GET".to_string(),
+                path: path.into(),
+            }],
+            tls_ca: None,
+            tls_client_cert: None,
+            tls_client_key: None,
+            oauth2: None,
+            aws_auth: None,
+            endpoint_policy: None,
+            spiffe: None,
+            upgrades: vec![],
+            rate_limit: None,
+        }
+    }
+
+    fn req<'a>(method: &'a str, path: &'a str) -> InterceptRouteRequest<'a> {
+        InterceptRouteRequest {
+            method,
+            path,
+            websocket_path: None,
+            operation: None,
+        }
+    }
+
+    /// #1956 review: the catch-all exemption for ambiguous paths must not
+    /// change credential selection. A `/**` credential route overlapping a
+    /// path-specific one is rejected for clean paths matching both, so an
+    /// ambiguous path (which the upstream may read as such a path) must not
+    /// get the `/**` route's credential on its own.
+    #[tokio::test]
+    async fn select_intercept_route_ambiguous_path_keeps_credential_selection_fail_closed() {
+        let ambiguous = "/other%2f..%2frepos%2fx";
+
+        let routes = vec![cred_route("all", "/**"), cred_route("repos", "/repos/**")];
+        let store = RouteStore::load(&routes).await.unwrap();
+        // Controls: a clean path matching both is rejected; one matching only
+        // the catch-all selects it.
+        assert!(matches!(
+            select_intercept_route(
+                &store,
+                "example.com",
+                443,
+                req("GET", "/repos/x"),
+                None,
+                None
+            )
+            .await,
+            RouteSelection::Rejected(_)
+        ));
+        match select_intercept_route(&store, "example.com", 443, req("GET", "/other"), None, None)
+            .await
+        {
+            RouteSelection::Selected(Some(selected)) => assert_eq!(selected.id, "all"),
+            _ => panic!("/other must select the catch-all route"),
+        }
+        if let RouteSelection::Selected(Some(selected)) = select_intercept_route(
+            &store,
+            "example.com",
+            443,
+            req("GET", ambiguous),
+            None,
+            None,
+        )
+        .await
+        {
+            panic!(
+                "ambiguous path must not inject a credential, selected route '{}'",
+                selected.id
+            );
+        }
+
+        // A lone catch-all credential route has no selection to change: the
+        // exemption applies.
+        let routes = vec![cred_route("all", "/**")];
+        let store = RouteStore::load(&routes).await.unwrap();
+        match select_intercept_route(
+            &store,
+            "example.com",
+            443,
+            req("GET", ambiguous),
+            None,
+            None,
+        )
+        .await
+        {
+            RouteSelection::Selected(Some(selected)) => assert_eq!(selected.id, "all"),
+            _ => panic!("a lone /** credential route must admit the ambiguous path"),
+        }
+    }
+
     /// Regression test: a sibling route's legacy default-deny must not
     /// hard-deny (403) a request another route on the same upstream allows.
     #[tokio::test]
     async fn select_intercept_route_disjoint_credential_routes_do_not_cross_deny() {
-        fn cred_route(prefix: &str, path: &str) -> crate::config::RouteConfig {
-            crate::config::RouteConfig {
-                redeem_phantoms: Vec::new(),
-                prefix: prefix.to_string(),
-                upstream: "https://example.com".to_string(),
-                credential_key: Some(format!("env://{}_TOKEN", prefix.to_uppercase())),
-                inject_mode: crate::config::InjectMode::Header,
-                inject_header: "Authorization".to_string(),
-                credential_format: Some("Bearer {}".to_string()),
-                path_pattern: None,
-                path_replacement: None,
-                query_param_name: None,
-                proxy: None,
-                env_var: None,
-                phantom_format: None,
-                endpoint_rules: vec![crate::config::EndpointRule {
-                    method: "GET".to_string(),
-                    path: path.into(),
-                }],
-                tls_ca: None,
-                tls_client_cert: None,
-                tls_client_key: None,
-                oauth2: None,
-                aws_auth: None,
-                endpoint_policy: None,
-                spiffe: None,
-                upgrades: vec![],
-                rate_limit: None,
-            }
-        }
-
-        fn req<'a>(method: &'a str, path: &'a str) -> InterceptRouteRequest<'a> {
-            InterceptRouteRequest {
-                method,
-                path,
-                websocket_path: None,
-                operation: None,
-            }
-        }
-
         let routes = vec![cred_route("foo", "/foo"), cred_route("bar", "/bar")];
         let store = RouteStore::load(&routes).await.unwrap();
 

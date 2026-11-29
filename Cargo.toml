@@ -14,7 +14,6 @@ rust-version = "1.95"
 authors = ["Luke Hinds"]
 license = "Apache-2.0"
 repository = "https://github.com/nolabs-ai/nono"
-homepage = "https://github.com/nolabs-ai/nono"
 
 [workspace.dependencies]
 # Error handling

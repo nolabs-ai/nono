@@ -6,7 +6,6 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "CLI for nono capability-based sandbox"
 readme = "README.md"
 keywords = ["sandbox", "security", "cli", "landlock", "seatbelt"]
@@ -113,10 +112,6 @@ security-framework-sys = "2"
 core-foundation = "0.10"
 core-foundation-sys = "0.8"
 x509-parser = "0.18"
-
-[build-dependencies]
-toml.workspace = true
-serde.workspace = true
 
 [dev-dependencies]
 # Path-only on purpose: `cargo package` strips a versionless path

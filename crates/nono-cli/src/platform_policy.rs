@@ -574,11 +574,10 @@ fn prepare_start_inner(args: &mut SandboxArgs, silent: bool) -> Result<()> {
         let root = load(&state)?
             .trust_root
             .ok_or_else(|| NonoError::ConfigParse("missing policy trust root".into()))?;
-        let assigned =
-            profile::bundle::ManagedProfile::from_sources(&policy_sources(policy, &root)?)?;
+        let (assigned, policy) = profile::bundle::parse_sources(&policy_sources(policy, &root)?)?;
         let local_name = args.profile.clone().unwrap_or_default();
         let mut layered =
-            profile::load_profile_over_assigned(&local_name, &args.extends, &assigned.profile)?;
+            profile::load_profile_over_assigned(&local_name, &args.extends, &assigned, &policy)?;
         if !layered.packs.is_empty() {
             return Err(NonoError::ProfileParse(
                 "a local layer over the platform policy cannot depend on packs".into(),
@@ -589,7 +588,7 @@ fn prepare_start_inner(args: &mut SandboxArgs, silent: bool) -> Result<()> {
         session.policy_source = "platform+local".into();
         args.managed_profile = Some(profile::bundle::ManagedProfile {
             profile: layered,
-            policy: assigned.policy,
+            policy,
         });
     }
     if !silent {

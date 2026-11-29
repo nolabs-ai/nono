@@ -3482,11 +3482,25 @@ fn missing_package_prompt_enabled() -> bool {
 /// (which then runs the migration prompt) and `load_profile_no_migrate`
 /// (which surfaces a not-found error directly).
 fn load_profile_inner(name_or_path: &str, cli_extends: &[String]) -> Result<Option<Profile>> {
+    let Some(source) = load_profile_source(name_or_path)? else {
+        return Ok(None);
+    };
+    let mut profile = resolve_profile_source(source, cli_extends, &mut load_base_profile_raw)?;
     if is_registry_ref(name_or_path) {
-        return load_registry_profile(name_or_path, cli_extends).map(Some);
+        resolve_store_pack_session_hooks(&mut profile, name_or_path)?;
+    }
+    finalize_profile(profile).map(Some)
+}
+
+/// Load the selected source without inheritance or finalization. Keep source
+/// identity and package provenance shared by local and platform-layered loads.
+fn load_profile_source(name_or_path: &str) -> Result<Option<ResolvedBase>> {
+    if is_registry_ref(name_or_path) {
+        return load_base_profile_raw(name_or_path, None, None).map(Some);
     }
     if is_file_path_ref(name_or_path) {
-        return load_profile_from_path_impl(Path::new(name_or_path), cli_extends).map(Some);
+        let (profile, path) = parse_file_backed_profile(Path::new(name_or_path))?;
+        return Ok(Some(ResolvedBase::Sibling(profile, path)));
     }
     if !is_valid_profile_name(name_or_path) {
         return Err(NonoError::ProfileParse(format!(
@@ -3497,21 +3511,13 @@ fn load_profile_inner(name_or_path: &str, cli_extends: &[String]) -> Result<Opti
     let profile_path = resolve_user_profile_path(name_or_path)?;
     if profile_path.exists() {
         tracing::info!("Loading user profile from: {}", profile_path.display());
-        return load_profile_from_path_impl(&profile_path, cli_extends).map(Some);
+        let (profile, path) = parse_file_backed_profile(&profile_path)?;
+        return Ok(Some(ResolvedBase::Sibling(profile, path)));
     }
-    if cli_extends.is_empty() {
-        if let Some(profile) = builtin::get_builtin(name_or_path) {
-            tracing::info!("Using built-in profile: {}", name_or_path);
-            return Ok(Some(profile));
-        }
-    } else {
-        let policy = crate::policy::load_embedded_policy()?;
-        if let Some(def) = policy.profiles.get(name_or_path) {
-            tracing::info!("Using built-in profile: {}", name_or_path);
-            let mut profile = def.to_raw_profile();
-            prepend_cli_extends(&mut profile, cli_extends);
-            return resolve_and_finalize_profile(profile).map(Some);
-        }
+    let policy = crate::policy::load_embedded_policy()?;
+    if let Some(def) = policy.profiles.get(name_or_path) {
+        tracing::info!("Using built-in profile: {}", name_or_path);
+        return Ok(Some(ResolvedBase::Global(def.to_raw_profile())));
     }
     Ok(None)
 }
@@ -3625,20 +3631,6 @@ fn ensure_pack_profile_available(name: &str) -> Result<PathBuf> {
             Err(NonoError::ProfileNotFound(package_ref.key()))
         }
     }
-}
-
-/// Load the public profile from one exact registry package.
-fn load_registry_profile(name_or_path: &str, cli_extends: &[String]) -> Result<Profile> {
-    let package_ref = crate::package::parse_package_ref(name_or_path)?;
-    let profile_path = ensure_pack_profile_available(name_or_path)?;
-    tracing::info!("Loading registry profile from: {}", profile_path.display());
-    let mut profile = load_from_file(&profile_path, cli_extends)?;
-    let pack_key = package_ref.key();
-    resolve_store_pack_session_hooks(&mut profile, &pack_key)?;
-    if !profile.packs.contains(&pack_key) {
-        profile.packs.push(pack_key);
-    }
-    finalize_profile(profile)
 }
 
 /// Load a profile from a direct file path.
@@ -3879,14 +3871,39 @@ pub(crate) fn parse_profile_bytes(content: &[u8]) -> Result<Profile> {
 /// (#1565). Drafts resolve `extends` the same way as `resolve_and_finalize_profile`
 /// (user profiles → packs → builtins).
 fn load_from_file(path: &Path, cli_extends: &[String]) -> Result<Profile> {
-    let (mut profile, source_path) = parse_file_backed_profile(path)?;
-    prepend_cli_extends(&mut profile, cli_extends);
-    let context_dir = if is_under_user_profile_draft_dir(&source_path) {
-        None
-    } else {
-        source_path.parent()
+    let (profile, source_path) = parse_file_backed_profile(path)?;
+    resolve_profile_source(
+        ResolvedBase::Sibling(profile, source_path),
+        cli_extends,
+        &mut load_base_profile_raw,
+    )
+}
+
+fn resolve_profile_source<F>(
+    source: ResolvedBase,
+    cli_extends: &[String],
+    loader: &mut F,
+) -> Result<Profile>
+where
+    F: FnMut(&str, Option<&Path>, Option<&Path>) -> Result<ResolvedBase>,
+{
+    let (mut profile, source_path) = match source {
+        ResolvedBase::Sibling(profile, path) => (profile, Some(path)),
+        ResolvedBase::Global(profile) => (profile, None),
     };
-    resolve_extends(profile, &mut Vec::new(), 0, context_dir, Some(&source_path))
+    prepend_cli_extends(&mut profile, cli_extends);
+    let context_dir = source_path
+        .as_deref()
+        .filter(|path| !is_under_user_profile_draft_dir(path))
+        .and_then(Path::parent);
+    resolve_extends_with(
+        profile,
+        &mut Vec::new(),
+        0,
+        context_dir,
+        source_path.as_deref(),
+        loader,
+    )
 }
 
 fn prepend_cli_extends(profile: &mut Profile, cli_extends: &[String]) {
@@ -4028,19 +4045,31 @@ enum ResolvedBase {
 /// prefix is reserved for future built-in extenders.
 pub(crate) const PLATFORM_ASSIGNED_BASE: &str = "@platform";
 
-thread_local! {
-    static ASSIGNED_BASE: std::cell::RefCell<Option<Profile>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Whether a profile's declared bases (or the CLI `--extends` list) name the
-/// platform-assigned profile.
+/// Inspect the normal inheritance graph without installing packages. Errors are
+/// left to the launch loader; this preview only selects platform-layered loading.
 pub(crate) fn extends_platform_assigned(name_or_path: &str, cli_extends: &[String]) -> bool {
-    cli_extends
+    if cli_extends
         .iter()
         .any(|base| base == PLATFORM_ASSIGNED_BASE)
-        || load_profile_extends(name_or_path)
-            .is_some_and(|bases| bases.iter().any(|base| base == PLATFORM_ASSIGNED_BASE))
+    {
+        return true;
+    }
+    let _suppress = crate::deprecation_warnings::WarningSuppressionGuard::begin();
+    let mut found = false;
+    let _ = with_missing_package_prompt(false, || -> Result<()> {
+        if let Some(source) = load_profile_source(name_or_path)? {
+            resolve_profile_source(source, cli_extends, &mut |name, context, source| {
+                if name == PLATFORM_ASSIGNED_BASE {
+                    found = true;
+                    Ok(ResolvedBase::Global(Profile::default()))
+                } else {
+                    load_base_profile_raw(name, context, source)
+                }
+            })?;
+        }
+        Ok(())
+    });
+    found
 }
 
 /// Load a local profile whose `extends` may name the platform-assigned profile,
@@ -4049,15 +4078,28 @@ pub(crate) fn load_profile_over_assigned(
     name_or_path: &str,
     cli_extends: &[String],
     assigned: &Profile,
+    policy: &crate::policy::Policy,
 ) -> Result<Profile> {
-    let previous = ASSIGNED_BASE.with(|slot| slot.replace(Some(assigned.clone())));
     // A managed session never installs packages, so no auto-pull prompt.
-    let result = with_missing_package_prompt(false, || {
-        load_profile_inner(name_or_path, cli_extends)?
-            .ok_or_else(|| NonoError::ProfileNotFound(name_or_path.to_string()))
-    });
-    ASSIGNED_BASE.with(|slot| *slot.borrow_mut() = previous);
-    result
+    with_missing_package_prompt(false, || {
+        let source = load_profile_source(name_or_path)?
+            .ok_or_else(|| NonoError::ProfileNotFound(name_or_path.to_string()))?;
+        let mut used_platform = false;
+        let profile = resolve_profile_source(source, cli_extends, &mut |name, context, source| {
+            if name == PLATFORM_ASSIGNED_BASE {
+                used_platform = true;
+                Ok(ResolvedBase::Global(assigned.clone()))
+            } else {
+                load_base_profile_raw(name, context, source)
+            }
+        })?;
+        if !used_platform {
+            return Err(NonoError::ProfileInheritance(format!(
+                "profile no longer extends '{PLATFORM_ASSIGNED_BASE}'; retry startup"
+            )));
+        }
+        finalize_profile_with_policy(profile, policy)
+    })
 }
 
 /// Load a base profile by name WITHOUT applying implicit default-group merging.
@@ -4079,14 +4121,9 @@ fn load_base_profile_raw(
                 "unknown reserved base '{name}'; '{PLATFORM_ASSIGNED_BASE}' is the only reserved base"
             )));
         }
-        return ASSIGNED_BASE
-            .with(|slot| slot.borrow().clone())
-            .map(ResolvedBase::Global)
-            .ok_or_else(|| {
-                NonoError::ProfileInheritance(format!(
-                    "'{PLATFORM_ASSIGNED_BASE}' is available only to an advisory session with a fresh verified platform assignment"
-                ))
-            });
+        return Err(NonoError::ProfileInheritance(format!(
+            "'{PLATFORM_ASSIGNED_BASE}' requires advisory mode and a fresh verified platform assignment"
+        )));
     }
     if !is_valid_profile_name(name) && !is_registry_ref(name) {
         return Err(NonoError::ProfileInheritance(format!(
@@ -5729,9 +5766,13 @@ mod tests {
         assert!(load_profile_with_extends("thin", &[]).is_err());
 
         let assigned: Profile = serde_json::from_str(
-            r#"{ "meta": { "name": "assigned" }, "filesystem": { "read": ["/tmp/assigned"] } }"#,
+            r#"{ "meta": { "name": "assigned" }, "groups":{"include":["tenant-required"]}, "filesystem": { "read": ["/tmp/assigned"] } }"#,
         )?;
-        let merged = load_profile_over_assigned("thin", &[], &assigned)?;
+        let policy = crate::policy::delivered_policy(&std::collections::BTreeMap::from([(
+            "tenant-required".into(),
+            serde_json::json!({"description":"required protection", "required":true}),
+        )]))?;
+        let merged = load_profile_over_assigned("thin", &[], &assigned, &policy)?;
         assert!(
             merged
                 .filesystem
@@ -5739,6 +5780,61 @@ mod tests {
                 .contains(&"/tmp/assigned".to_string())
         );
         assert!(merged.filesystem.read.contains(&"/tmp/local".to_string()));
+        assert!(
+            merged
+                .groups
+                .include
+                .contains(&"tenant-required".to_string())
+        );
+        assert!(load_profile_over_assigned("default", &[], &assigned, &policy).is_err());
+
+        std::fs::write(
+            profiles_dir.join("first.json"),
+            r#"{"meta":{"name":"first"},"binary":"/bin/first"}"#,
+        )?;
+        std::fs::write(
+            profiles_dir.join("last.json"),
+            r#"{"meta":{"name":"last"},"binary":"/bin/last"}"#,
+        )?;
+        std::fs::write(
+            profiles_dir.join("project.json"),
+            r#"{"extends":["first","thin","last"],"meta":{"name":"project"}}"#,
+        )?;
+        assert!(extends_platform_assigned("project", &[]));
+        let merged = load_profile_over_assigned("project", &[], &assigned, &policy)?;
+        assert_eq!(merged.binary.as_deref(), Some("/bin/last"));
+        assert!(
+            merged
+                .filesystem
+                .read
+                .contains(&"/tmp/assigned".to_string())
+        );
+        assert!(merged.filesystem.read.contains(&"/tmp/local".to_string()));
+        assert!(extends_platform_assigned("last", &["thin".into()]));
+        let merged = load_profile_over_assigned(
+            "last",
+            &["@platform".into(), "first".into()],
+            &assigned,
+            &policy,
+        )?;
+        assert_eq!(merged.binary.as_deref(), Some("/bin/last"));
+        assert!(
+            merged
+                .filesystem
+                .read
+                .contains(&"/tmp/assigned".to_string())
+        );
+
+        // Exclusions inherited from a local base obey the delivered group's
+        // required flag, even when the local policy has no such group.
+        std::fs::write(
+            profiles_dir.join("first.json"),
+            r#"{"groups":{"exclude":["tenant-required"]}}"#,
+        )?;
+        let error = load_profile_over_assigned("project", &[], &assigned, &policy)
+            .expect_err("cannot exclude a platform-required group");
+        assert!(error.to_string().contains("Cannot exclude required groups"));
+        assert!(error.to_string().contains("tenant-required"));
 
         // The base does not leak into later loads.
         assert!(load_profile_with_extends("thin", &[]).is_err());

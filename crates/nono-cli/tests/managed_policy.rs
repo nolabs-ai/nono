@@ -78,6 +78,14 @@ impl Client {
     }
 
     fn with_pack(profile: Option<serde_json::Value>, include_pack: bool) -> Self {
+        Self::with_sources(profile, include_pack, json!({}))
+    }
+
+    fn with_sources(
+        profile: Option<serde_json::Value>,
+        include_pack: bool,
+        groups: serde_json::Value,
+    ) -> Self {
         let test = nono_test!("managed-policy");
         let allowed = test.root().join("allowed.txt");
         let denied = test.root().join("denied.txt");
@@ -144,6 +152,14 @@ impl Client {
                 .output().expect("export");
             assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
             let mut export: UnsignedBundle = serde_json::from_slice(&output.stdout).expect("exported files");
+            if groups != json!({}) {
+                let bytes = serde_json::to_vec(&groups).expect("groups");
+                export.files.insert("groups.json".into(), STANDARD.encode(&bytes));
+                let inventory = export.statement["subject"].as_array_mut().expect("inventory");
+                let entry = inventory.iter_mut().find(|entry| entry["name"] == "groups.json").expect("groups entry");
+                entry["digest"]["sha256"] = json!(digest(&bytes).trim_start_matches("sha256:"));
+                entry["annotations"]["size"] = json!(bytes.len().to_string());
+            }
             export.statement["predicate"]["revision"] = json!(1);
             let payload = serde_json::to_vec(&export.statement).expect("manifest");
             let typ = nono::trust::IN_TOTO_PAYLOAD_TYPE;
@@ -2072,24 +2088,8 @@ fn advisory_local_layer_extends_the_assigned_profile_and_fails_closed_offline() 
         .test
         .write_profile("thin", r#"{"extends":"@platform","meta":{"name":"thin"}}"#);
     let run = |client: &Client| {
-        client
-            .test
-            .command()
-            .args([
-                "run",
-                "--profile",
-                client
-                    .test
-                    .home()
-                    .join("thin.json")
-                    .to_str()
-                    .expect("utf8 path"),
-                "--no-rollback",
-                "--no-diagnostics",
-                "--",
-                "/bin/echo",
-                "LAYERED",
-            ])
+        local_layer_command(&client.test, "thin")
+            .args(["--", "/bin/echo", "LAYERED"])
             .output()
             .expect("run")
     };
@@ -2109,4 +2109,187 @@ fn advisory_local_layer_extends_the_assigned_profile_and_fails_closed_offline() 
     let offline = run(&client);
     assert!(!offline.status.success());
     assert!(!String::from_utf8_lossy(&offline.stdout).contains("LAYERED"));
+    assert!(String::from_utf8_lossy(&offline.stderr).contains("could not be refreshed"));
+}
+
+fn local_layer_command(test: &NonoTest, name: &str) -> std::process::Command {
+    let mut command = test.command();
+    command
+        .args(["run", "--no-rollback", "--no-diagnostics", "--profile"])
+        .arg(test.home().join(format!("{name}.json")));
+    command
+}
+
+#[test]
+fn advisory_local_layer_merges_indirect_bases_and_preserves_local_binary() {
+    let client = Client::new(Some(static_profile()));
+    client.test.write_profile(
+        "shared",
+        &json!({"extends":"@platform", "filesystem":{"read_file":[client.denied]}}).to_string(),
+    );
+    client.test.write_profile(
+        "before",
+        r#"{"environment":{"set_vars":{"LAYER_ORDER":"before"}}}"#,
+    );
+    client.test.write_profile(
+        "after",
+        r#"{"environment":{"set_vars":{"LAYER_ORDER":"after"}}}"#,
+    );
+    client.test.write_profile(
+        "thin",
+        &json!({
+            "meta":{"name":"thin"}, "extends":["before","shared","after"],
+            "binary":"/bin/sh",
+            "command_args":["-c", "printf '%s\\n' \"$LAYER_ORDER\"; cat \"$1\" \"$2\"", "probe", client.allowed, client.denied]
+        }).to_string(),
+    );
+    // No trailing program: the selected local profile supplies its binary.
+    let output = local_layer_command(&client.test, "thin")
+        .output()
+        .expect("run");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("after\n"), "{stdout}");
+    assert!(stdout.contains("ASSIGNED_ACCESS"), "{stdout}");
+    assert!(stdout.contains("UNGRANTED_ACCESS"), "{stdout}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Platform + local layer"));
+    assert_eq!(
+        sessions(&client)[0]["policy"]["policy_source"],
+        "platform+local"
+    );
+}
+
+#[test]
+fn advisory_local_layer_accepts_cli_bases_and_keeps_ungranted_paths_denied() {
+    let client = Client::new(Some(static_profile()));
+    let local = client.test.root().join("local.txt");
+    fs::write(&local, "LOCAL_ACCESS").expect("local file");
+    client
+        .test
+        .write_profile("thin", r#"{"meta":{"name":"thin"}}"#);
+    client.test.write_profile(
+        "shared",
+        &json!({"filesystem":{"read_file":[local]}}).to_string(),
+    );
+    let output = local_layer_command(&client.test, "thin")
+        .args([
+            "--extends",
+            "@platform",
+            "--extends",
+            "shared",
+            "--",
+            "/bin/cat",
+        ])
+        .arg(&client.allowed)
+        .arg(&local)
+        .arg(&client.denied)
+        .output()
+        .expect("run");
+    assert!(!output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("ASSIGNED_ACCESS"), "{stdout}");
+    assert!(stdout.contains("LOCAL_ACCESS"), "{stdout}");
+    assert!(!stdout.contains("UNGRANTED_ACCESS"), "{stdout}");
+}
+
+#[test]
+fn platform_base_requires_enrollment_and_advisory_assignment() {
+    let unenrolled = nono_test!("platform-base-unenrolled");
+    let audit_only = Client::new(None);
+    let enforced = Client::new(Some(static_profile()));
+    enforced.platform.mode.store(2, Ordering::SeqCst);
+    for (test, reason) in [
+        (&unenrolled, "requires advisory mode"),
+        (&audit_only.test, "requires advisory mode"),
+        (&enforced.test, "enforced platform policy"),
+    ] {
+        test.write_profile("thin", r#"{"extends":"@platform"}"#);
+        let output = local_layer_command(test, "thin")
+            .args(["--", "/bin/echo", "MUST_NOT_RUN"])
+            .output()
+            .expect("run");
+        assert!(!output.status.success());
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("MUST_NOT_RUN"));
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(reason),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn advisory_local_layer_disables_local_hooks_and_rejects_packs() {
+    let client = Client::new(Some(static_profile()));
+    let hook = client.test.root().join("hook.sh");
+    let marker = client.test.root().join("HOOK_EXECUTED");
+    fs::write(&hook, format!("touch '{}'\n", marker.display())).expect("hook");
+    client.test.write_profile(
+        "thin",
+        &json!({
+            "extends":"@platform",
+            "session_hooks":{"before":{"script":hook},"after":{"script":hook}}
+        })
+        .to_string(),
+    );
+    let output = local_layer_command(&client.test, "thin")
+        .args(["--", "/bin/echo", "LAYERED"])
+        .output()
+        .expect("run");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!marker.exists());
+
+    client.test.write_profile(
+        "thin",
+        r#"{"extends":"@platform","packs":["acme/missing"]}"#,
+    );
+    let output = local_layer_command(&client.test, "thin")
+        .args(["--", "/bin/echo", "MUST_NOT_RUN"])
+        .output()
+        .expect("run");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot depend on packs"));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("MUST_NOT_RUN"));
+}
+
+#[test]
+fn advisory_local_layer_cannot_exclude_delivered_required_groups() {
+    let client = Client::with_sources(
+        Some(
+            json!({"meta":{"name":"required-group"}, "groups":{"include":["tenant-required"]}, "network":{"block":true}}),
+        ),
+        false,
+        json!({"tenant-required":{"description":"required protection", "required":true}}),
+    );
+    client.test.write_profile(
+        "exclusions",
+        r#"{"groups":{"exclude":["tenant-required"]}}"#,
+    );
+    for bases in [json!("@platform"), json!(["@platform", "exclusions"])] {
+        let mut profile = json!({"extends":bases});
+        if bases.is_string() {
+            profile["groups"] = json!({"exclude":["tenant-required"]});
+        }
+        client.test.write_profile("thin", &profile.to_string());
+        let output = local_layer_command(&client.test, "thin")
+            .args(["--", "/bin/echo", "MUST_NOT_RUN"])
+            .output()
+            .expect("run");
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("Cannot exclude required groups"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("tenant-required"), "{stderr}");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("MUST_NOT_RUN"));
+    }
 }

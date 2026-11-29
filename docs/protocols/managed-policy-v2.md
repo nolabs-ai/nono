@@ -35,16 +35,35 @@ thin layer on top. The session runs as a managed session using the delivered
 group policy; startup reports `Source: Platform + local layer` and records
 `policy_source: platform+local` with the usual `profile` override.
 
+For example, a profile selected with `nono run --profile ./project.json -- <command>`
+can combine local bases and the assignment:
+
+```json
+{
+  "extends": ["local-common", "@platform", "local-project"],
+  "filesystem": { "read": ["$HOME/extra"] }
+}
+```
+
+Bases merge left to right, then the selected profile is applied. CLI `--extends`
+bases precede the profile's declared bases. A local base may itself extend
+`@platform`; the same rules apply throughout the inheritance graph. Local launch
+settings, including `binary` and `command_args`, keep their normal meaning.
+
 * `@` is a reserved namespace for built-in bases and cannot be a profile name;
   `@platform` is the only one defined, and any other `@` name is an error.
-* Advisory mode only. In `audit_only` the reserved name fails to resolve, and
-  `enforced` never consults local profiles.
+* Advisory mode only. An unenrolled client, a missing assignment or `audit_only`
+  cannot resolve the reserved name. `enforced` rejects local profile selection
+  before consulting local files. These cases fail startup with an error.
 * It needs this launch's fresh verified assignment. There is no cache or
   offline fallback, so an unreachable platform stops the session instead of
   silently dropping the base. Without `@platform`, an explicit local
   profile still replaces the assignment and keeps its offline fallback.
 * The layer cannot depend on packs, and its hooks stay inert, as for delivered
-  hooks. Advisory mode lets the layer widen as well as narrow the base.
+  hooks. Advisory mode lets the layer widen as well as narrow the base, subject
+  to normal inheritance rules. In particular, delivered groups marked
+  `required: true` cannot be excluded, including through inherited local bases;
+  an attempted exclusion fails startup and names the required groups.
 
 Mode is the strictest applicable subject, group or ancestor-unit assignment,
 resolved independently of profile precedence. Assignment mode and content come

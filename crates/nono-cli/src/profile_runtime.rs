@@ -709,7 +709,7 @@ fn prepare_profile_with_options(
         let resolved_command_binaries = validate_command_policy_runtime_support(&profile)?;
 
         // For direct registry refs the pack key may not yet be in packs if
-        // load_registry_profile found the pack installed but the profile JSON
+        // package loading found the pack installed but the profile JSON
         // predates the injection convention. Guard with a fallback.
         if profile::is_registry_ref(profile_name) {
             let key = profile_name

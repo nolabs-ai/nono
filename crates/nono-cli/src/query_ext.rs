@@ -621,10 +621,6 @@ fn endpoint_path_result(
 
 use nono_proxy::config::EndpointRulesVerdict;
 
-/// A method name no rule names, standing for every method that only `*`
-/// rules apply to.
-const QUERY_WILDCARD_ONLY_METHOD: &str = "NONO-WHY-ANY-OTHER-METHOD";
-
 /// `true` if the proxy would allow `path` for at least one method.
 #[cfg(test)]
 fn path_matches_endpoint_rules(
@@ -646,35 +642,46 @@ fn endpoint_rules_verdict(
     if rules.is_empty() {
         return EndpointRulesVerdict::Allowed;
     }
-    let proxy_rules: Vec<nono_proxy::config::EndpointRule> = rules
-        .iter()
-        .map(|r| nono_proxy::config::EndpointRule {
+    let to_proxy_rule =
+        |r: &crate::sandbox_state::EndpointRuleState| nono_proxy::config::EndpointRule {
             method: r.method.clone(),
             path: r.path.clone(),
-        })
+        };
+    let all_rules: Vec<_> = rules.iter().map(to_proxy_rule).collect();
+    // The rules seen by a method no rule names: the `*` rules alone.
+    // Evaluated on their own so no probe method name can collide with a
+    // method a rule does name.
+    let wildcard_rules: Vec<_> = rules
+        .iter()
+        .filter(|r| r.method == "*")
+        .map(to_proxy_rule)
         .collect();
     // Rules that do not compile authorize nothing.
-    let Ok(compiled) = nono_proxy::config::CompiledEndpointRules::compile(&proxy_rules) else {
+    let (Ok(compiled), Ok(wildcard_only)) = (
+        nono_proxy::config::CompiledEndpointRules::compile(&all_rules),
+        nono_proxy::config::CompiledEndpointRules::compile(&wildcard_rules),
+    ) else {
         return EndpointRulesVerdict::NoRuleMatched;
     };
     // Methods fall into classes with one verdict each: every method a rule
     // names, plus all the methods that only `*` rules apply to. The second
     // class matters: with `* /**` and `GET /x`, an ambiguous path is refused
     // for GET but allowed for HEAD.
-    let mut verdict = EndpointRulesVerdict::NoRuleMatched;
-    for rule in rules {
-        let method = if rule.method == "*" {
-            QUERY_WILDCARD_ONLY_METHOD
-        } else {
-            rule.method.as_str()
-        };
-        match compiled.check(method, path) {
-            EndpointRulesVerdict::Allowed => return EndpointRulesVerdict::Allowed,
-            EndpointRulesVerdict::AmbiguousPath => verdict = EndpointRulesVerdict::AmbiguousPath,
-            EndpointRulesVerdict::NoRuleMatched => {}
-        }
+    let mut verdicts: Vec<EndpointRulesVerdict> = rules
+        .iter()
+        .filter(|r| r.method != "*")
+        .map(|r| compiled.check(&r.method, path))
+        .collect();
+    if !wildcard_only.is_empty() {
+        verdicts.push(wildcard_only.check("*", path));
     }
-    verdict
+    if verdicts.contains(&EndpointRulesVerdict::Allowed) {
+        EndpointRulesVerdict::Allowed
+    } else if verdicts.contains(&EndpointRulesVerdict::AmbiguousPath) {
+        EndpointRulesVerdict::AmbiguousPath
+    } else {
+        EndpointRulesVerdict::NoRuleMatched
+    }
 }
 
 /// Query whether a Landlock scope is requested and enforced.
@@ -1700,6 +1707,16 @@ mod tests {
         // GET is path-sensitive and refuses the ambiguous path, but HEAD and
         // others fall under `* /**` alone and are allowed.
         let rules = vec![rule("*", "/**"), rule("GET", "/metadata")];
+        assert_eq!(
+            endpoint_rules_verdict("/a%2fb", &rules),
+            EndpointRulesVerdict::Allowed
+        );
+
+        // No probe method name can collide with a method a rule names.
+        let rules = vec![
+            rule("*", "/**"),
+            rule("NONO-WHY-ANY-OTHER-METHOD", "/metadata"),
+        ];
         assert_eq!(
             endpoint_rules_verdict("/a%2fb", &rules),
             EndpointRulesVerdict::Allowed

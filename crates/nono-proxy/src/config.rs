@@ -1246,6 +1246,8 @@ pub struct CompiledEndpointRules {
 struct CompiledRule {
     method: String,
     matcher: globset::GlobMatcher,
+    /// The pattern is the catch-all `/**` (see [`is_catch_all_path`]).
+    catch_all: bool,
 }
 
 /// Compiled explicit endpoint policy for the request hot path.
@@ -1261,6 +1263,8 @@ struct CompiledPolicyRule {
     method: String,
     path: EndpointPath,
     matcher: globset::GlobMatcher,
+    /// The pattern is the catch-all `/**` (see [`is_catch_all_path`]).
+    catch_all: bool,
     backend: Option<String>,
     reason: Option<String>,
     timeout_secs: Option<u64>,
@@ -1390,6 +1394,7 @@ impl CompiledEndpointRules {
             compiled.push(CompiledRule {
                 method: rule.method.clone(),
                 matcher: glob.compile_matcher(),
+                catch_all: is_catch_all_path(&rule.path),
             });
         }
         Ok(Self { rules: compiled })
@@ -1402,10 +1407,23 @@ impl CompiledEndpointRules {
     }
 
     /// `true` if method+path matches a rule, or if no rules are defined.
-    /// Ambiguous paths (see [`path_is_ambiguous`]) never match.
+    /// Ambiguous paths (see [`path_is_ambiguous`]) never match, unless every
+    /// rule for `method` is the catch-all `/**`: the verdict is then the same
+    /// for every reading of the path, so there is no boundary to bypass.
     #[must_use]
     pub fn is_allowed(&self, method: &str, path: &str) -> bool {
         if self.rules.is_empty() {
+            return true;
+        }
+        let mut for_method = self
+            .rules
+            .iter()
+            .filter(|r| method_applies(&r.method, method))
+            .peekable();
+        if for_method.peek().is_none() {
+            return false;
+        }
+        if for_method.all(|r| r.catch_all) {
             return true;
         }
         if path_is_ambiguous(path) {
@@ -1413,8 +1431,7 @@ impl CompiledEndpointRules {
         }
         let normalized = normalize_path(path);
         self.rules.iter().any(|r| {
-            (r.method == "*" || r.method.eq_ignore_ascii_case(method))
-                && r.matcher.is_match(&normalized)
+            method_applies(&r.method, method) && (r.catch_all || r.matcher.is_match(&normalized))
         })
     }
 }
@@ -1465,7 +1482,7 @@ impl CompiledEndpointPolicy {
 
     /// Evaluate method+path using deny, approve, allow, default precedence.
     /// Ambiguous paths (see [`path_is_ambiguous`]) are denied whenever the
-    /// policy constrains endpoints at all.
+    /// policy's outcome for the method can depend on the path.
     #[must_use]
     pub fn evaluate<'a>(&'a self, method: &str, path: &str) -> EndpointPolicyOutcome<'a> {
         self.evaluate_request(&EndpointRequest {
@@ -1502,6 +1519,26 @@ impl CompiledEndpointPolicy {
         self.default.decision == EndpointPolicyDecision::Allow
     }
 
+    /// `true` when the outcome for `method` is the same for every possible
+    /// path, so no reading of an ambiguous path can change it: every rule
+    /// that applies to the method is an unconditional catch-all `/**`, or no
+    /// rule applies and the default allows. Rules with `operations` and the
+    /// `approve` default are excluded because their outcome or approval scope
+    /// can still depend on the request.
+    fn verdict_ignores_path(&self, method: &str) -> bool {
+        let mut any_rule = false;
+        for rule in self.deny.iter().chain(&self.approve).chain(&self.allow) {
+            if !method_applies(&rule.method, method) {
+                continue;
+            }
+            if !rule.catch_all || rule.operations.is_some() {
+                return false;
+            }
+            any_rule = true;
+        }
+        any_rule || self.default.decision == EndpointPolicyDecision::Allow
+    }
+
     /// Evaluate a request using deny, approve, allow, default precedence.
     #[must_use]
     pub fn evaluate_request<'a>(&'a self, req: &EndpointRequest<'_>) -> EndpointPolicyOutcome<'a> {
@@ -1511,7 +1548,10 @@ impl CompiledEndpointPolicy {
             operation,
         } = *req;
         let operation = operation.unwrap_or(UNKNOWN_OPERATION);
-        if !self.allows_all_without_l7() && path_is_ambiguous(path) {
+        if !self.allows_all_without_l7()
+            && path_is_ambiguous(path)
+            && !self.verdict_ignores_path(method)
+        {
             return EndpointPolicyOutcome::Deny {
                 reason: Some(
                     "request path contains segments an upstream may resolve differently \
@@ -1586,6 +1626,7 @@ fn compile_policy_rules(rules: &[EndpointPolicyRule]) -> Result<Vec<CompiledPoli
             method: rule.method.clone(),
             path: rule.path.clone(),
             matcher: glob.compile_matcher(),
+            catch_all: is_catch_all_path(&rule.path),
             backend: rule.backend.clone(),
             reason: rule.reason.clone(),
             timeout_secs: rule.timeout_secs,
@@ -1726,6 +1767,18 @@ pub fn validate_operation_pattern(p: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// `true` if a rule written for `rule_method` applies to a request `method`.
+fn method_applies(rule_method: &str, method: &str) -> bool {
+    rule_method == "*" || rule_method.eq_ignore_ascii_case(method)
+}
+
+/// `true` for the catch-all pattern `/**`, which matches every request path.
+/// Such a rule is matched without consulting the glob, so its verdict cannot
+/// depend on how a path is decoded or normalized.
+fn is_catch_all_path(pattern: &EndpointPath) -> bool {
+    pattern.as_str() == "/**"
+}
+
 fn first_policy_match<'a>(
     rules: &'a [CompiledPolicyRule],
     method: &str,
@@ -1733,8 +1786,8 @@ fn first_policy_match<'a>(
     operation: &str,
 ) -> Option<&'a CompiledPolicyRule> {
     rules.iter().find(|r| {
-        (r.method == "*" || r.method.eq_ignore_ascii_case(method))
-            && r.matcher.is_match(normalized_path)
+        method_applies(&r.method, method)
+            && (r.catch_all || r.matcher.is_match(normalized_path))
             && r.operations
                 .as_ref()
                 .is_none_or(|set| set.is_match(operation))
@@ -1843,6 +1896,20 @@ fn path_is_ambiguous(path: &str) -> bool {
     decoded
         .chars()
         .any(|c| c == ';' || c == '\\' || c == '%' || c.is_control())
+}
+
+/// Why an endpoint allow-list refused `path`, for denial logs. An ambiguous
+/// path is refused before rule matching whenever a rule for the method is
+/// path-specific, which "no rule matched" would misreport.
+#[must_use]
+pub fn endpoint_rules_denial_cause(path: &str) -> &'static str {
+    if path_is_ambiguous(path) {
+        "ambiguous path (encoded separator or dot, path parameter, backslash, \
+         double-encoding, or control character) is only allowed where every rule \
+         for the method is /**"
+    } else {
+        "no rule matched"
+    }
 }
 
 fn default_inject_header() -> String {
@@ -2691,6 +2758,204 @@ mod tests {
         // Empty rules remain allow-all (no boundary to bypass).
         let empty = CompiledEndpointRules::compile(&[]).unwrap();
         assert!(empty.is_allowed("GET", "/repos/..;x/admin"));
+    }
+
+    fn policy_rule(method: &str, path: &str) -> EndpointPolicyRule {
+        EndpointPolicyRule {
+            method: method.to_string(),
+            path: path.into(),
+            backend: None,
+            reason: None,
+            timeout_secs: None,
+            operations: None,
+        }
+    }
+
+    // Paths that `path_is_ambiguous` flags, one per ambiguity class.
+    const AMBIGUOUS_PATHS: [&str; 7] = [
+        "/@mozilla%2ffirefox-devtools-mcp",
+        "/api/v4/projects/group%2Fproject",
+        "/a/%2e%2e/b",
+        "/a/%252e%252e/b",
+        "/a/..;x/b",
+        "/a/%5c/b",
+        "/a/%0a%00/b",
+    ];
+
+    // #1956: a method whose only rule is `/**` has no path boundary, so
+    // encoded separators (npm scoped packages, GitLab project IDs) pass.
+    #[test]
+    fn test_catch_all_method_admits_ambiguous_paths() {
+        let rules = vec![
+            EndpointRule {
+                method: "GET".to_string(),
+                path: "/**".into(),
+            },
+            EndpointRule {
+                method: "POST".to_string(),
+                path: "/**/git-upload-pack".into(),
+            },
+        ];
+        let policy = CompiledEndpointPolicy::compile(None, &rules).unwrap();
+        let legacy = CompiledEndpointRules::compile(&rules).unwrap();
+
+        for path in AMBIGUOUS_PATHS {
+            assert!(
+                matches!(
+                    policy.evaluate("get", path),
+                    EndpointPolicyOutcome::Allow { .. }
+                ),
+                "GET {path} must be allowed by GET /**"
+            );
+            assert!(legacy.is_allowed("GET", path), "GET {path}");
+
+            // POST has a path-specific rule: the ambiguity check still applies.
+            let post = format!("{path}/git-upload-pack");
+            match policy.evaluate("POST", &post) {
+                EndpointPolicyOutcome::Deny { rule_label, .. } => {
+                    assert_eq!(rule_label, "endpoint_policy.ambiguous_path");
+                }
+                other => panic!("expected Deny for POST {post}, got {other:?}"),
+            }
+            assert!(!legacy.is_allowed("POST", &post), "POST {post}");
+
+            // No rule names DELETE: default deny, whatever the path.
+            assert!(matches!(
+                policy.evaluate("DELETE", path),
+                EndpointPolicyOutcome::Deny { .. }
+            ));
+            assert!(!legacy.is_allowed("DELETE", path), "DELETE {path}");
+        }
+
+        // The root and clean paths are unaffected.
+        assert!(legacy.is_allowed("GET", "/"));
+        assert!(legacy.is_allowed("GET", "/a/b"));
+        assert!(legacy.is_allowed("POST", "/org/repo/git-upload-pack"));
+        assert!(!legacy.is_allowed("POST", "/org/repo/other"));
+    }
+
+    // The exemption must not apply as soon as any rule for the method could
+    // decide differently for two readings of the path.
+    #[test]
+    fn test_catch_all_exemption_requires_path_independent_verdict() {
+        let expect_ambiguous = |policy: &EndpointPolicyConfig, method: &str| {
+            let compiled = CompiledEndpointPolicy::compile(Some(policy), &[]).unwrap();
+            for path in AMBIGUOUS_PATHS {
+                match compiled.evaluate(method, path) {
+                    EndpointPolicyOutcome::Deny { rule_label, .. } => {
+                        assert_eq!(rule_label, "endpoint_policy.ambiguous_path", "{path}");
+                    }
+                    other => panic!("expected Deny for {method} {path}, got {other:?}"),
+                }
+            }
+        };
+
+        // A path-specific deny beside the catch-all allow (same or `*` method).
+        for deny_method in ["GET", "*"] {
+            expect_ambiguous(
+                &EndpointPolicyConfig {
+                    deny: vec![policy_rule(deny_method, "/v1/secrets/**")],
+                    allow: vec![policy_rule("GET", "/**")],
+                    ..EndpointPolicyConfig::default()
+                },
+                "GET",
+            );
+        }
+
+        // A second, path-specific allow rule for the method.
+        expect_ambiguous(
+            &EndpointPolicyConfig {
+                approve: vec![policy_rule("GET", "/admin/**")],
+                allow: vec![policy_rule("*", "/**")],
+                ..EndpointPolicyConfig::default()
+            },
+            "GET",
+        );
+
+        // A catch-all rule constrained by operations.
+        let mut with_ops = policy_rule("GET", "/**");
+        with_ops.operations = Some(vec!["Get*".to_string()]);
+        expect_ambiguous(
+            &EndpointPolicyConfig {
+                allow: vec![with_ops],
+                ..EndpointPolicyConfig::default()
+            },
+            "GET",
+        );
+
+        // No rule for the method and a default that is not a plain allow.
+        for decision in [
+            EndpointPolicyDecision::Deny,
+            EndpointPolicyDecision::Approve,
+        ] {
+            expect_ambiguous(
+                &EndpointPolicyConfig {
+                    default: EndpointPolicyDefault {
+                        decision,
+                        backend: None,
+                        timeout_secs: None,
+                    },
+                    allow: vec![policy_rule("POST", "/**")],
+                    ..EndpointPolicyConfig::default()
+                },
+                "GET",
+            );
+        }
+    }
+
+    // A catch-all deny or approve keeps its verdict for ambiguous paths; it
+    // never falls through to an allowing default.
+    #[test]
+    fn test_catch_all_deny_and_approve_hold_for_ambiguous_paths() {
+        let allow_default = EndpointPolicyDefault {
+            decision: EndpointPolicyDecision::Allow,
+            backend: None,
+            timeout_secs: None,
+        };
+        let deny = CompiledEndpointPolicy::compile(
+            Some(&EndpointPolicyConfig {
+                default: allow_default.clone(),
+                deny: vec![policy_rule("POST", "/**")],
+                ..EndpointPolicyConfig::default()
+            }),
+            &[],
+        )
+        .unwrap();
+        let approve = CompiledEndpointPolicy::compile(
+            Some(&EndpointPolicyConfig {
+                default: allow_default,
+                approve: vec![policy_rule("POST", "/**")],
+                ..EndpointPolicyConfig::default()
+            }),
+            &[],
+        )
+        .unwrap();
+        for path in AMBIGUOUS_PATHS.into_iter().chain(["/", "/a/b"]) {
+            assert!(
+                matches!(
+                    deny.evaluate("POST", path),
+                    EndpointPolicyOutcome::Deny { .. }
+                ),
+                "POST {path}"
+            );
+            match approve.evaluate("POST", path) {
+                EndpointPolicyOutcome::Approve { rule_label, .. } => {
+                    assert_eq!(rule_label, "endpoint_policy.approve[POST /**]", "{path}");
+                }
+                other => panic!("expected Approve for POST {path}, got {other:?}"),
+            }
+            // GET has no rule and the default allows: path-independent.
+            assert!(matches!(
+                deny.evaluate("GET", path),
+                EndpointPolicyOutcome::Allow { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn test_endpoint_rules_denial_cause_names_ambiguity() {
+        assert_eq!(endpoint_rules_denial_cause("/a/b"), "no rule matched");
+        assert!(endpoint_rules_denial_cause("/a%2fb").starts_with("ambiguous path"));
     }
 
     #[test]

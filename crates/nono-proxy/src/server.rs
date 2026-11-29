@@ -2689,8 +2689,12 @@ async fn enforce_forward_http_endpoint_rules(
     // `select_intercept_route`).
     if has_endpoint_only_route && !endpoint_authorized {
         let reason = format!(
-            "endpoint rules denied {} {}: no rule matched on {}:{}",
-            method, path, host, port
+            "endpoint rules denied {} {}: {} on {}:{}",
+            method,
+            path,
+            crate::config::endpoint_rules_denial_cause(path),
+            host,
+            port
         );
         log_forward_endpoint_denial(state, host, port, None, &reason).await;
         return true;

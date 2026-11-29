@@ -698,8 +698,12 @@ pub(crate) async fn select_intercept_route<'a>(
     // gated the request but failed authorization. Mirrors `route::select_route`.
     if has_endpoint_only_route && !endpoint_authorized {
         let reason = format!(
-            "endpoint rules denied {} {}: no rule matched on {}:{}",
-            method, path, host, port
+            "endpoint rules denied {} {}: {} on {}:{}",
+            method,
+            path,
+            crate::config::endpoint_rules_denial_cause(path),
+            host,
+            port
         );
         warn!("tls_intercept: {}", reason);
         audit::log_denied(

@@ -24,12 +24,13 @@ use nono::{NonoError, Result};
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::num::NonZeroU16;
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::timeouts;
 
@@ -124,7 +125,7 @@ enum AttachedClient {
     /// Initial terminal attached to the current process.
     Terminal { read_fd: RawFd, write_fd: RawFd },
     /// Reattached client over the session Unix socket.
-    Socket(OwnedFd),
+    Socket { fd: OwnedFd, output_open: bool },
 }
 
 enum ReadFdOutcome {
@@ -172,20 +173,23 @@ impl AttachedClient {
     }
 
     fn socket(socket: OwnedFd) -> Self {
-        Self::Socket(socket)
+        Self::Socket {
+            fd: socket,
+            output_open: true,
+        }
     }
 
     fn read_fd(&self) -> RawFd {
         match self {
             Self::Terminal { read_fd, .. } => *read_fd,
-            Self::Socket(socket) => socket.as_raw_fd(),
+            Self::Socket { fd, .. } => fd.as_raw_fd(),
         }
     }
 
-    fn write_fd(&self) -> RawFd {
+    fn write_fd(&self) -> Option<RawFd> {
         match self {
-            Self::Terminal { write_fd, .. } => *write_fd,
-            Self::Socket(socket) => socket.as_raw_fd(),
+            Self::Terminal { write_fd, .. } => Some(*write_fd),
+            Self::Socket { fd, output_open } => output_open.then(|| fd.as_raw_fd()),
         }
     }
 
@@ -385,12 +389,15 @@ pub struct PtyProxy {
     pending_detach_match_len: usize,
     /// Buffered enhanced key report bytes for the current detach key.
     pending_detach_escape: Vec<u8>,
+    /// Input we still owe the child, even if the user detaches. After a short
+    /// write, everything before `written` has been delivered and erased.
+    input: Zeroizing<Vec<u8>>,
+    written: usize,
     /// In-band detach requested from the attached client.
     detach_requested: bool,
     /// Ctrl-Z suspension requested from a terminal client.
     suspension_requested: bool,
-    /// The pty's foreground process group as of an interrupt byte its line
-    /// discipline will act on..
+    /// Foreground group sampled for an interrupt byte the PTY accepted.
     interrupt_requested: Option<Pid>,
     /// A quit byte, recorded and forwarded on exactly the same terms as
     /// `interrupt_requested`.
@@ -413,6 +420,14 @@ pub fn open_pty() -> Result<PtyPair> {
     let OpenptyResult { master, slave } = openpty(winsize.as_ref(), None)
         .map_err(|e| NonoError::SandboxInit(format!("openpty() failed: {}", e)))?;
 
+    // Nono must be able to read the child's output while its input queue is
+    // full. Leave the child's end blocking so programs see an ordinary terminal.
+    if !set_nonblocking(master.as_raw_fd()) {
+        return Err(NonoError::SandboxInit(format!(
+            "could not set PTY master nonblocking: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
     Ok(PtyPair { master, slave })
 }
 
@@ -531,6 +546,8 @@ impl PtyProxy {
                 .map_or_else(|| DEFAULT_DETACH_SEQUENCE.to_vec(), ToOwned::to_owned),
             pending_detach_match_len: 0,
             pending_detach_escape: Vec::new(),
+            input: Default::default(),
+            written: 0,
             detach_requested: false,
             suspension_requested: false,
             interrupt_requested: None,
@@ -569,6 +586,8 @@ impl PtyProxy {
         self.resize_notifier = None;
         self.pending_detach_match_len = 0;
         self.pending_detach_escape.clear();
+        self.detach_requested = false;
+        self.suspension_requested = false;
         self.persist_attachment_state(crate::session::SessionAttachment::Detached);
         match detached_client_kind {
             Some(kind) => info!(
@@ -622,6 +641,8 @@ impl PtyProxy {
         self.resize_notifier = None;
         self.pending_detach_match_len = 0;
         self.pending_detach_escape.clear();
+        self.detach_requested = false;
+        self.suspension_requested = false;
         self.persist_attachment_state(crate::session::SessionAttachment::Detached);
         true
     }
@@ -705,6 +726,23 @@ impl PtyProxy {
 
                 match request_kind[0] {
                     ATTACH_REQUEST_ATTACH => {
+                        // A full PTY pauses reads from the old client, including EOF.
+                        // Allow a replacement once the old socket has no more input.
+                        if !self.input.is_empty()
+                            && let Some(AttachedClient::Socket { fd, .. }) = &self.client
+                        {
+                            let peek = socket2::SockRef::from(fd).recv_with_flags(
+                                &mut [std::mem::MaybeUninit::uninit()],
+                                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                            );
+                            let disconnected = match peek {
+                                Ok(n) => n == 0,
+                                Err(err) => is_socket_disconnect(&err),
+                            };
+                            if disconnected {
+                                self.detach();
+                            }
+                        }
                         if self.client.is_some() {
                             let _ = stream.write_all(&[ATTACH_ACK_BUSY]);
                             debug!("PTY proxy: rejected attach while another client is active");
@@ -830,19 +868,31 @@ impl PtyProxy {
         }
     }
 
-    /// Get poll fds for the supervisor loop.
-    ///
-    /// Returns (master_fd, client_read_fd, attach_listener_fd, resize_fd).
-    /// client_read_fd is -1 if no client is attached.
-    pub fn poll_fds(&self) -> (RawFd, RawFd, RawFd, RawFd) {
-        let client_fd = self.client.as_ref().map_or(-1, AttachedClient::read_fd);
-        let resize_fd = self.resize_notifier.as_ref().map_or(-1, AsRawFd::as_raw_fd);
-        (
-            self.master.as_raw_fd(),
-            client_fd,
-            self.attach_listener.as_raw_fd(),
-            resize_fd,
-        )
+    /// Poll the master, input source, attach listener and resize channel in that order.
+    pub(crate) fn poll_fds(proxy: Option<&Self>) -> [libc::pollfd; 4] {
+        let mut fds = [libc::pollfd {
+            fd: -1,
+            events: libc::POLLIN,
+            revents: 0,
+        }; 4];
+        if let Some(pty) = proxy {
+            fds[0].fd = pty.master.as_raw_fd();
+            // If the child stops reading halfway through a paste, keep just the
+            // batch we already have. Remembering the first unwritten byte lets
+            // us resume in order. Reading ahead would only leave Nono holding
+            // more of the user's input in memory.
+            if pty.input.is_empty() {
+                fds[1].fd = pty.client.as_ref().map_or(-1, AttachedClient::read_fd);
+            } else {
+                // If the client disconnects now, poll will keep waking up to
+                // report that hangup, even with events=0. A negative fd lets
+                // poll ignore the connection until we're ready to read again.
+                fds[0].events |= libc::POLLOUT;
+            }
+            fds[2].fd = pty.attach_listener.as_raw_fd();
+            fds[3].fd = pty.resize_notifier.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+        }
+        fds
     }
 
     /// Borrow the PTY master fd for ioctl operations (e.g. tcgetpgrp).
@@ -862,11 +912,9 @@ impl PtyProxy {
     }
 
     fn proxy_master_to_client_once(&mut self) -> MasterProxyOutcome {
-        let client = self
-            .client
-            .as_ref()
-            .map(|c| (c.write_fd(), c.is_terminal()));
-
+        // Read one 4 KiB chunk per turn so the user can still type or detach
+        // while the child prints continuously. Larger chunks and extra reads
+        // per turn didn't consistently improve scrolling throughput.
         let mut buf = [0u8; 4096];
         let n = match read_fd_once(self.master.as_raw_fd(), &mut buf) {
             Ok(ReadFdOutcome::Data(n)) => n,
@@ -880,21 +928,32 @@ impl PtyProxy {
 
         self.record_output(&buf[..n]);
 
+        // Writing directly to the display means a stalled display can hold up
+        // this loop. A second queue would need a size limit and a decision about
+        // what to do with output the user hasn't seen when they detach.
         if self.approval_view.frame.is_none()
-            && let Some((write_fd, is_terminal)) = client
-            && let Err(err) = write_all_fd(write_fd, &buf[..n])
+            && let Some(client) = &mut self.client
+            && let Some(fd) = client.write_fd()
+            && let Err(err) = write_all_fd(fd, &buf[..n])
         {
-            if is_terminal {
-                warn!(
-                    "PTY proxy: terminal output write failed for session {}: {}; detaching terminal client",
-                    self.session_id, err
-                );
-                self.detach();
-                return MasterProxyOutcome::Data;
-            } else {
-                debug!("PTY proxy: attached socket client disconnected: {}", err);
-                self.detach();
-                return MasterProxyOutcome::Data;
+            match client {
+                AttachedClient::Terminal { .. } => {
+                    warn!(
+                        "PTY proxy: terminal output write failed for session {}: {}; detaching terminal client",
+                        self.session_id, err
+                    );
+                    self.detach();
+                }
+                AttachedClient::Socket { output_open, .. } => {
+                    // Someone can paste into an attached terminal and then close
+                    // the window. We may still have several reads of their input
+                    // waiting on this socket even though we can't send it output.
+                    debug!(
+                        "PTY proxy: attached socket stopped receiving output: {}",
+                        err
+                    );
+                    *output_open = false;
+                }
             }
         }
 
@@ -990,6 +1049,8 @@ impl PtyProxy {
     /// Returns false if the PTY master became unavailable.
     #[must_use = "false indicates the PTY master is no longer usable"]
     pub fn proxy_client_to_master(&mut self) -> bool {
+        // Reading another batch here would overwrite input we still owe the child.
+        debug_assert!(self.input.is_empty());
         let client = match self.client.as_ref() {
             Some(c) => (c.read_fd(), c.is_terminal()),
             None => return true,
@@ -1027,46 +1088,91 @@ impl PtyProxy {
             }
         };
 
-        if self.approval_view.frame.is_some() {
-            if buf[..n] == [0x1b] {
-                self.approval_view.dismiss();
-                self.hide_approval_view();
-            } else {
-                // Keep detach and signal controls available; other keystrokes
-                // belong to this view and must never answer an agent prompt.
-                let controls: Vec<u8> = self
-                    .filter_client_input(&buf[..n])
-                    .into_iter()
-                    .filter(|byte| matches!(*byte, 3 | 28))
-                    .collect();
-                if !controls.is_empty() {
-                    let _ = write_all_fd(self.master.as_raw_fd(), &controls);
-                }
-            }
+        let in_approval_view = self.approval_view.frame.is_some();
+        if in_approval_view && buf[..n] == [0x1b] {
+            self.approval_view.dismiss();
+            self.hide_approval_view();
             return true;
         }
-        let forwarded = self.filter_client_input(&buf[..n]);
-        self.capture_input(&forwarded);
-        if !forwarded.is_empty()
-            && let Err(err) = write_all_fd(self.master.as_raw_fd(), &forwarded)
-        {
-            warn!(
-                "PTY proxy: failed forwarding client input to PTY master for session {}: {}",
-                self.session_id, err
-            );
-            return false;
+        let mut forwarded = Zeroizing::new(self.filter_client_input(&buf[..n]));
+        if in_approval_view {
+            // A reply typed into the approval view must never answer the prompt
+            // underneath it. Interrupt and quit still need to reach the child.
+            forwarded.retain(|byte| matches!(*byte, 3 | 28));
+        } else {
+            // Record once, under the client that supplied these bytes. A retry
+            // can run after an entirely different client has attached.
+            self.capture_input(&forwarded);
         }
+        if forwarded.is_empty() {
+            return true;
+        }
+        self.input = forwarded;
+        self.write_input()
+    }
 
+    /// Try one master write. Partial delivery yields to output and control events.
+    pub(crate) fn write_input(&mut self) -> bool {
+        let bytes = &self.input[self.written..];
+        if bytes.is_empty() {
+            return true;
+        }
+        // While a paste is waiting, the shell can start a new foreground job
+        // or change which keys send signals. Use the settings for this write
+        // and count a signal key only if the kernel actually accepts its byte.
+        let chars = self.pty_signal_chars();
+        let position = |key: Option<u8>| key.and_then(|key| bytes.iter().position(|&b| b == key));
+        let intr = position(chars.as_ref().and_then(|c| c.interrupt));
+        let quit = position(chars.as_ref().and_then(|c| c.quit));
+        let group = if intr.is_some() || quit.is_some() {
+            tcgetpgrp(&self.master).ok()
+        } else {
+            None
+        };
+        let n = match try_write(self.master.as_fd(), bytes) {
+            Ok(n) => n,
+            Err(err) => {
+                warn!(
+                    "PTY proxy: failed forwarding client input to PTY master for session {}: {}",
+                    self.session_id, err
+                );
+                return false;
+            }
+        };
+        if intr.is_some_and(|i| i < n) {
+            self.interrupt_requested = self.interrupt_requested.or(group);
+        }
+        if quit.is_some_and(|i| i < n) {
+            self.quit_requested = self.quit_requested.or(group);
+        }
+        // Typed input may be private. Wipe bytes as soon as the kernel takes
+        // them, and release the buffer once there's nothing left to send.
+        if n == bytes.len() {
+            self.input = Zeroizing::default();
+            self.written = 0;
+        } else {
+            self.input[self.written..self.written + n].zeroize();
+            self.written += n;
+        }
         true
     }
 
-    /// Returns true once for each in-band detach request.
+    /// If text and a detach shortcut arrive together, let the child receive
+    /// the text first. Ctrl-Z waits for the same reason. Detaching the client
+    /// separately cancels both pending actions.
     pub fn take_detach_request(&mut self) -> bool {
-        std::mem::take(&mut self.detach_requested)
+        self.input.is_empty() && std::mem::take(&mut self.detach_requested)
     }
 
+    /// Once input drains, consume the old client's Ctrl-Z even if it has
+    /// detached. A later terminal must never inherit that suspension.
     pub fn take_suspension_request(&mut self) -> bool {
-        std::mem::take(&mut self.suspension_requested)
+        self.input.is_empty()
+            && std::mem::take(&mut self.suspension_requested)
+            && self
+                .client
+                .as_ref()
+                .is_some_and(AttachedClient::is_terminal)
     }
 
     /// The process group to relay a seen interrupt to, once.
@@ -1163,19 +1269,17 @@ impl PtyProxy {
         if self.approval_view.frame.as_ref() == Some(&frame) && self.approval_view.size == size {
             return;
         }
-        let Some(client) = self.client.as_ref() else {
-            return;
-        };
-        let fd = client.write_fd();
-        if self.approval_view.frame.is_none() {
-            // Cancel any incomplete agent escape, then save keyboard reporting
-            // and give this view ordinary Esc/Ctrl keys.
-            let _ = write_all_fd(fd, b"\x18\x1b[>0u");
-            if !self.screen.alternate_screen_active() {
-                let _ = write_all_fd(fd, ENTER_ALT_SCREEN.as_bytes());
+        if let Some(fd) = self.client.as_ref().and_then(AttachedClient::write_fd) {
+            if self.approval_view.frame.is_none() {
+                // Cancel any incomplete agent escape, then save keyboard reporting
+                // and give this view ordinary Esc/Ctrl keys.
+                let _ = write_all_fd(fd, b"\x18\x1b[>0u");
+                if !self.screen.alternate_screen_active() {
+                    let _ = write_all_fd(fd, ENTER_ALT_SCREEN.as_bytes());
+                }
             }
+            let _ = write_all_fd(fd, &approval_frame(&frame, size));
         }
-        let _ = write_all_fd(fd, &approval_frame(&frame, size));
         self.approval_view.frame = Some(frame);
         self.approval_view.size = size;
     }
@@ -1184,8 +1288,7 @@ impl PtyProxy {
         if self.approval_view.frame.take().is_none() {
             return;
         }
-        if let Some(client) = self.client.as_ref() {
-            let fd = client.write_fd();
+        if let Some(fd) = self.client.as_ref().and_then(AttachedClient::write_fd) {
             let _ = write_all_fd(fd, b"\x18\x1b[<u\x1b[0m\x1b[?25h");
             if !self.screen.alternate_screen_active() {
                 let _ = write_all_fd(fd, EXIT_ALT_SCREEN.as_bytes());
@@ -1592,22 +1695,6 @@ impl PtyProxy {
             }
 
             forwarded.push(byte);
-        }
-        // Recorded and then forwarded.
-        if let Some(chars) = self.pty_signal_chars() {
-            let interrupt = chars
-                .interrupt
-                .is_some_and(|byte| forwarded.contains(&byte));
-            let quit = chars.quit.is_some_and(|byte| forwarded.contains(&byte));
-            if interrupt || quit {
-                let pgid = tcgetpgrp(&self.master).ok();
-                if interrupt {
-                    self.interrupt_requested = self.interrupt_requested.or(pgid);
-                }
-                if quit {
-                    self.quit_requested = self.quit_requested.or(pgid);
-                }
-            }
         }
         forwarded
     }
@@ -2492,6 +2579,18 @@ fn discard_late_terminal_input(fd: RawFd, max_wait: Duration) {
     }
 }
 
+/// If the queue is full or the write is interrupted, return `Ok(0)` so the
+/// caller can handle other events and try again. Treat a successful OS write
+/// of zero bytes as `WriteZero` to avoid retrying the same input forever.
+fn try_write(fd: BorrowedFd<'_>, bytes: &[u8]) -> std::io::Result<usize> {
+    match nix::unistd::write(fd, bytes) {
+        Ok(0) => Err(std::io::ErrorKind::WriteZero.into()),
+        Ok(n) => Ok(n),
+        Err(nix::errno::Errno::EAGAIN | nix::errno::Errno::EINTR) => Ok(0),
+        Err(e) => Err(e.into()),
+    }
+}
+
 fn write_all_fd(fd: RawFd, mut bytes: &[u8]) -> std::io::Result<()> {
     while !bytes.is_empty() {
         let written =
@@ -3173,6 +3272,7 @@ fn run_attach_loop(
 
 #[cfg(test)]
 mod tests {
+    mod backpressure;
     use super::remote_terminal_restore_escape;
 
     #[test]
@@ -3344,7 +3444,7 @@ mod tests {
     }
 
     fn build_test_proxy_with_master(master: OwnedFd, sequence: &[u8]) -> PtyProxy {
-        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let temp_dir = tempfile::tempdir_in("/tmp").expect("short socket directory");
         let attach_path = temp_dir.path().join("attach.sock");
         let attach_listener = UnixListener::bind(&attach_path).expect("bind attach socket");
 
@@ -3366,6 +3466,8 @@ mod tests {
             detach_sequence: sequence.to_vec(),
             pending_detach_match_len: 0,
             pending_detach_escape: Vec::new(),
+            input: Default::default(),
+            written: 0,
             detach_requested: false,
             suspension_requested: false,
             interrupt_requested: None,
@@ -4210,7 +4312,7 @@ mod tests {
     #[test]
     fn filter_client_input_raw_ctrl_c_from_terminal_sets_interrupt_and_forwards() {
         let (mut proxy, _slave) = build_test_proxy_over_pty_with_terminal(&DEFAULT_DETACH_SEQUENCE);
-        let forwarded = proxy.filter_client_input(b"\x03");
+        let forwarded = filter_and_deliver(&mut proxy, b"\x03");
         assert_eq!(
             forwarded, b"\x03",
             "the byte must still reach the pty, whose line discipline raises SIGINT \
@@ -4226,7 +4328,7 @@ mod tests {
         // so tcgetpgrp on it fails with ENOTTY.
         let foreground = tcgetpgrp(&proxy.master).expect("tcgetpgrp");
 
-        proxy.filter_client_input(b"\x03");
+        filter_and_deliver(&mut proxy, b"\x03");
 
         assert_eq!(
             proxy.take_interrupt_request(),
@@ -4240,7 +4342,7 @@ mod tests {
     fn filter_client_input_ctrl_c_from_socket_client_sets_interrupt() {
         let (mut proxy, _slave) = build_test_proxy_over_pty(&DEFAULT_DETACH_SEQUENCE);
         attach_socket_client(&mut proxy);
-        let forwarded = proxy.filter_client_input(b"\x03");
+        let forwarded = filter_and_deliver(&mut proxy, b"\x03");
         assert_eq!(forwarded, b"\x03");
         assert!(
             proxy.take_interrupt_request().is_some(),
@@ -4252,7 +4354,7 @@ mod tests {
     #[test]
     fn filter_client_input_raw_ctrl_backslash_from_terminal_sets_quit_and_forwards() {
         let (mut proxy, _slave) = build_test_proxy_over_pty_with_terminal(&DEFAULT_DETACH_SEQUENCE);
-        let forwarded = proxy.filter_client_input(b"\x1c");
+        let forwarded = filter_and_deliver(&mut proxy, b"\x1c");
         assert_eq!(
             forwarded, b"\x1c",
             "the byte must still reach the pty, whose line discipline raises SIGQUIT \
@@ -4266,7 +4368,7 @@ mod tests {
         let (mut proxy, slave) = build_test_proxy_over_pty_with_terminal(&DEFAULT_DETACH_SEQUENCE);
         edit_slave_termios(&slave, |attrs| attrs.local_flags.remove(LocalFlags::ISIG));
 
-        let forwarded = proxy.filter_client_input(b"\x03\x1c");
+        let forwarded = filter_and_deliver(&mut proxy, b"\x03\x1c");
 
         assert_eq!(forwarded, b"\x03\x1c");
         assert!(
@@ -4274,6 +4376,13 @@ mod tests {
             "with ISIG off the line discipline raises nothing for either byte, so a relay \
              would signal mediated children the kernel signalled nothing for"
         );
+    }
+
+    fn filter_and_deliver(proxy: &mut PtyProxy, bytes: &[u8]) -> Vec<u8> {
+        let filtered = proxy.filter_client_input(bytes);
+        proxy.input = zeroize::Zeroizing::new(filtered.clone());
+        assert!(proxy.write_input());
+        filtered
     }
 
     #[test]
@@ -4284,11 +4393,11 @@ mod tests {
         });
 
         assert!(
-            !proxy.filter_client_input(b"\x03").is_empty()
+            !filter_and_deliver(&mut proxy, b"\x03").is_empty()
                 && proxy.take_interrupt_request().is_none(),
             "0x03 is ordinary input once VINTR points elsewhere"
         );
-        proxy.filter_client_input(b"\x07");
+        filter_and_deliver(&mut proxy, b"\x07");
         assert!(
             proxy.take_interrupt_request().is_some(),
             "the byte the line discipline actually raises SIGINT for must be the one relayed"
@@ -4302,7 +4411,7 @@ mod tests {
             attrs.control_chars[SpecialCharacterIndices::VINTR as usize] = libc::_POSIX_VDISABLE;
         });
 
-        proxy.filter_client_input(&[0x03, libc::_POSIX_VDISABLE]);
+        filter_and_deliver(&mut proxy, &[0x03, libc::_POSIX_VDISABLE]);
 
         assert!(
             proxy.take_interrupt_request().is_none(),
@@ -4313,7 +4422,7 @@ mod tests {
     #[test]
     fn filter_client_input_ctrl_c_consumed_by_the_detach_sequence_requests_no_interrupt() {
         let (mut proxy, _slave) = build_test_proxy_over_pty_with_terminal(b"\x03");
-        let forwarded = proxy.filter_client_input(b"\x03");
+        let forwarded = filter_and_deliver(&mut proxy, b"\x03");
         assert!(forwarded.is_empty(), "the detach match swallows the byte");
         assert!(proxy.take_detach_request());
         assert!(

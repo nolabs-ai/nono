@@ -5051,7 +5051,6 @@ fn relay_pty_and_wait(child: &mut Child, master: OwnedFd, stdio: StdioFds) -> Re
     let stdin_fd = stdio.stdin.as_raw_fd();
     let stdout_fd = stdio.stdout.as_raw_fd();
     let _raw_guard = TerminalRawGuard::enter(stdin_fd);
-    set_nonblocking_fd(master_fd)?;
     let mut stdin_active = true;
     let mut master_active = true;
     let mut last_winsize = None;
@@ -5197,23 +5196,6 @@ fn write_all_fd(fd: i32, mut bytes: &[u8]) -> Result<()> {
         }
         return Err(NonoError::SandboxInit(format!(
             "command-mediation PTY fd write failed: {err}"
-        )));
-    }
-    Ok(())
-}
-
-fn set_nonblocking_fd(fd: i32) -> Result<()> {
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 {
-        return Err(NonoError::SandboxInit(format!(
-            "command-mediation fcntl(F_GETFL) failed: {}",
-            std::io::Error::last_os_error()
-        )));
-    }
-    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } != 0 {
-        return Err(NonoError::SandboxInit(format!(
-            "command-mediation fcntl(F_SETFL) failed: {}",
-            std::io::Error::last_os_error()
         )));
     }
     Ok(())

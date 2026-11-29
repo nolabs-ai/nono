@@ -1580,7 +1580,7 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
             };
 
             // Set up signal forwarding.
-            setup_signal_forwarding(child, pty_proxy.as_ref().map(|p| p.poll_fds().0));
+            setup_signal_forwarding(child, pty_proxy.as_ref().map(|p| p.master_fd().as_raw_fd()));
             let _signal_forwarding_guard = SignalForwardingGuard;
 
             // NOTE: peer_pid() is NOT called here. For socketpair() created
@@ -2233,41 +2233,12 @@ fn wait_for_child_with_pty(
     let startup_deadline = startup_timeout.map(|cfg| (Instant::now() + cfg.timeout, cfg));
 
     loop {
-        let (master_fd, client_fd, attach_fd, resize_fd) = pty.poll_fds();
-        let mut pfds = [
-            libc::pollfd {
-                fd: master_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: client_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: attach_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: resize_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
+        let mut pfds = crate::pty_proxy::PtyProxy::poll_fds(Some(pty));
 
         let ret = unsafe { libc::poll(pfds.as_mut_ptr(), 4, 200) };
 
         if ret > 0 {
-            if !handle_pty_poll_events(
-                pty,
-                pfds[0].revents,
-                pfds[1].revents,
-                pfds[2].revents,
-                pfds[3].revents,
-                "PTY wait loop",
-            ) {
+            if !handle_pty_poll_events(pty, pfds.map(|fd| fd.revents), "PTY wait loop") {
                 break;
             }
         } else if ret < 0 {
@@ -2551,21 +2522,35 @@ fn restore_terminal_after_detach(in_alt_screen: bool) {
     crate::pty_proxy::write_detach_notice(libc::STDERR_FILENO);
 }
 
-fn handle_pty_poll_events(
+/// Dispatch the four descriptors in the order defined by `PtyProxy::poll_fds`.
+pub(super) fn handle_pty_poll_events(
     pty: &mut crate::pty_proxy::PtyProxy,
-    master_revents: libc::c_short,
-    client_revents: libc::c_short,
-    attach_revents: libc::c_short,
-    resize_revents: libc::c_short,
+    events: [libc::c_short; 4],
     loop_name: &str,
 ) -> bool {
+    let [
+        master_revents,
+        client_revents,
+        attach_revents,
+        resize_revents,
+    ] = events;
+    // The child may be waiting for us to read its output before it reads any
+    // more input. Serve that output first or both sides can end up waiting.
+    // Handling both directions here also lets us detach or shut down without
+    // having to cancel a separate writer thread.
     if master_revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
         && !pty.proxy_master_to_client()
     {
         debug!("Stopping {loop_name} after PTY master relay failure");
         return false;
     }
-    if client_revents & libc::POLLIN != 0 && !pty.proxy_client_to_master() {
+    if master_revents & libc::POLLOUT != 0 && !pty.write_input() {
+        debug!("Stopping {loop_name} after PTY input write failure");
+        return false;
+    }
+    if client_revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+        && !pty.proxy_client_to_master()
+    {
         debug!("Stopping {loop_name} after PTY client relay failure");
         return false;
     }
@@ -2870,34 +2855,17 @@ fn run_supervisor_loop(
     let startup_deadline = startup_timeout.map(|cfg| (Instant::now() + cfg.timeout, cfg));
 
     loop {
-        let (pty_master, pty_client, pty_attach, pty_resize) =
-            pty.as_ref().map_or((-1, -1, -1, -1), |p| p.poll_fds());
+        let [master, client, attach, resize] = crate::pty_proxy::PtyProxy::poll_fds(pty.as_deref());
         let mut pfds = [
             libc::pollfd {
                 fd: sock_fd,
                 events: libc::POLLIN,
                 revents: 0,
             },
-            libc::pollfd {
-                fd: pty_master,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: pty_client,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: pty_attach,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: pty_resize,
-                events: libc::POLLIN,
-                revents: 0,
-            },
+            master,
+            client,
+            attach,
+            resize,
             libc::pollfd {
                 fd: listener_fd,
                 events: libc::POLLIN,
@@ -2950,10 +2918,7 @@ fn run_supervisor_loop(
             if let Some(ref mut p) = pty
                 && !handle_pty_poll_events(
                     p,
-                    pfds[1].revents,
-                    pfds[2].revents,
-                    pfds[3].revents,
-                    pfds[4].revents,
+                    std::array::from_fn(|i| pfds[1 + i].revents),
                     "supervisor loop",
                 )
             {
@@ -3264,28 +3229,7 @@ fn run_supervisor_loop_inner(
             idx
         });
         let pty_base_idx = pfds.len();
-        let (pty_master, pty_client, pty_attach, pty_resize) =
-            pty.as_ref().map_or((-1, -1, -1, -1), |p| p.poll_fds());
-        pfds.push(libc::pollfd {
-            fd: pty_master,
-            events: libc::POLLIN,
-            revents: 0,
-        });
-        pfds.push(libc::pollfd {
-            fd: pty_client,
-            events: libc::POLLIN,
-            revents: 0,
-        });
-        pfds.push(libc::pollfd {
-            fd: pty_attach,
-            events: libc::POLLIN,
-            revents: 0,
-        });
-        pfds.push(libc::pollfd {
-            fd: pty_resize,
-            events: libc::POLLIN,
-            revents: 0,
-        });
+        pfds.extend(crate::pty_proxy::PtyProxy::poll_fds(pty.as_deref()));
 
         let ret = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 200) };
 
@@ -3416,10 +3360,7 @@ fn run_supervisor_loop_inner(
                 if let Some(ref mut p) = pty
                     && !handle_pty_poll_events(
                         p,
-                        pfds[pty_base_idx].revents,
-                        pfds[pty_base_idx + 1].revents,
-                        pfds[pty_base_idx + 2].revents,
-                        pfds[pty_base_idx + 3].revents,
+                        std::array::from_fn(|i| pfds[pty_base_idx + i].revents),
                         "supervisor loop",
                     )
                 {
@@ -3651,26 +3592,19 @@ fn request_approval_with_relay(
             })?;
         let mut relay_open = true;
         while !worker.is_finished() {
-            let (master, client, attach, resize) = pty.poll_fds();
-            let mut fds =
-                [if relay_open { master } else { -1 }, client, attach, resize].map(|fd| {
-                    libc::pollfd {
-                        fd,
-                        events: libc::POLLIN,
-                        revents: 0,
-                    }
-                });
+            let mut fds = crate::pty_proxy::PtyProxy::poll_fds(Some(pty));
+            if !relay_open {
+                // A failed master cannot carry either data direction. Keep
+                // the attach and resize channels alive while the backend waits.
+                fds[0].fd = -1;
+                fds[1].fd = -1;
+            }
             // SAFETY: fds contains four initialized pollfd values, valid for
             // this synchronous call; descriptors are borrowed from the relay.
-            if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, 50) } > 0 {
-                relay_open = handle_pty_poll_events(
-                    pty,
-                    fds[0].revents,
-                    fds[1].revents,
-                    fds[2].revents,
-                    fds[3].revents,
-                    "approval wait",
-                );
+            if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, 50) } > 0
+                && !handle_pty_poll_events(pty, fds.map(|fd| fd.revents), "approval wait")
+            {
+                relay_open = false;
             }
             let pause_requested = drain_pause_pipe();
             if pause_requested {

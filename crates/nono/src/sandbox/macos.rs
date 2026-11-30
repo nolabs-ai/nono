@@ -928,6 +928,13 @@ fn generate_profile(caps: &CapabilitySet) -> Result<String> {
                 .to_string(),
         });
     }
+    // UDP port grants are rejected for the same reason as TCP port lists.
+    if caps.has_udp_ports() {
+        return Err(NonoError::NetworkFilterUnsupported {
+            platform: "macOS".to_string(),
+            reason: "UDP port grants are enforced only by Linux Landlock ABI V10+.".to_string(),
+        });
+    }
 
     Ok(profile)
 }
@@ -985,6 +992,19 @@ mod tests {
     use super::*;
     use crate::capability::{CapabilitySource, FsCapability};
     use std::path::PathBuf;
+
+    #[test]
+    fn test_generate_profile_rejects_udp_port_grants() {
+        for caps in [
+            CapabilitySet::new().allow_udp_connect(53),
+            CapabilitySet::new().block_network().allow_udp_bind(5353),
+        ] {
+            assert!(matches!(
+                generate_profile(&caps),
+                Err(NonoError::NetworkFilterUnsupported { .. })
+            ));
+        }
+    }
 
     #[test]
     fn test_generate_profile_empty() {

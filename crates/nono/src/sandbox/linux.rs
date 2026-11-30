@@ -128,6 +128,9 @@ enum StaticNetworkFilter {
     None,
     BlockAll,
     TcpOnly,
+    /// Like `TcpOnly`, but also permits Internet UDP datagram sockets for
+    /// policies with UDP port grants; Landlock V10+ enforces the ports.
+    TcpUdp,
 }
 
 /// A Landlock ruleset whose allocation and path opening happened in the
@@ -1073,15 +1076,80 @@ fn handled_fs_access(caps: &CapabilitySet, target_abi: ABI) -> Result<BitFlags<A
 ///
 /// Restricted modes (`Blocked`, `ProxyOnly`) handle every right the ABI
 /// offers, so V10 kernels deny UDP in the kernel rather than relying only on
-/// a seccomp socket filter. `AllowAll` with TCP port lists handles only TCP:
-/// those lists say nothing about UDP, which stays unrestricted.
+/// a seccomp socket filter. `AllowAll` handles a protocol only when the
+/// capability set lists ports for it: TCP port lists leave UDP unrestricted,
+/// and UDP port lists leave TCP unrestricted.
 fn handled_net_access(caps: &CapabilitySet, target_abi: ABI) -> BitFlags<AccessNet> {
     let available = AccessNet::from_all(target_abi);
-    if matches!(caps.network_mode(), NetworkMode::AllowAll) {
-        available & (AccessNet::BindTcp | AccessNet::ConnectTcp)
-    } else {
-        available
+    if !matches!(caps.network_mode(), NetworkMode::AllowAll) {
+        return available;
     }
+    let mut wanted = BitFlags::<AccessNet>::EMPTY;
+    if !caps.tcp_connect_ports().is_empty() || !caps.tcp_bind_ports().is_empty() {
+        wanted |= AccessNet::BindTcp | AccessNet::ConnectTcp;
+    }
+    if caps.has_udp_ports() {
+        wanted |= AccessNet::BindUdp | AccessNet::ConnectSendUdp;
+    }
+    available & wanted
+}
+
+/// Reject UDP port grants that this configuration cannot enforce exactly.
+///
+/// UDP grants need Landlock V10 port rules and nono-managed network
+/// enforcement. Proxy-only mode routes every Internet send through the
+/// supervisor's proxy checks, which have no UDP allowlist, so grants there
+/// are refused rather than silently ineffective.
+fn check_udp_grants(
+    caps: &CapabilitySet,
+    tcp_network: TcpNetworkEnforcement,
+    target_abi: ABI,
+) -> Result<()> {
+    if !caps.has_udp_ports() {
+        return Ok(());
+    }
+    if matches!(caps.network_mode(), NetworkMode::ProxyOnly { .. }) {
+        return Err(NonoError::SandboxInit(
+            "UDP port grants are not supported in proxy-only network mode".to_string(),
+        ));
+    }
+    if !tcp_network.handles_tcp() {
+        return Err(NonoError::SandboxInit(
+            "UDP port grants require nono-managed network enforcement; \
+             they cannot be combined with externally enforced networking"
+                .to_string(),
+        ));
+    }
+    if !AccessNet::from_all(target_abi).contains(AccessNet::ConnectSendUdp) {
+        return Err(NonoError::SandboxInit(format!(
+            "UDP port grants require Landlock ABI V10+ (UDP network filtering), \
+             but nono enforces {} on this kernel.",
+            abi_version_string(target_abi)
+        )));
+    }
+    Ok(())
+}
+
+/// UDP port rules as `(port, allowed_access)` pairs.
+///
+/// A connect grant needs `BindUdp` on port 0 as well: the kernel binds an
+/// unbound UDP socket to an ephemeral local port before connecting or
+/// sending, and Landlock checks that bind.
+fn udp_port_rules(caps: &CapabilitySet) -> Vec<(u16, BitFlags<AccessNet>)> {
+    let mut rules: Vec<(u16, BitFlags<AccessNet>)> = caps
+        .udp_connect_ports()
+        .iter()
+        .map(|port| (*port, BitFlags::from(AccessNet::ConnectSendUdp)))
+        .collect();
+    if !caps.udp_connect_ports().is_empty() {
+        rules.push((0, BitFlags::from(AccessNet::BindUdp)));
+    }
+    rules.extend(
+        caps.udp_bind_ports()
+            .iter()
+            .map(|port| (*port, BitFlags::from(AccessNet::BindUdp))),
+    );
+    rules
 }
 
 /// Open the inode that a pathname UNIX socket grant's `ResolveUnix` rule
@@ -1291,6 +1359,7 @@ fn prepare_with_abi_inner(
 ) -> Result<PreparedLandlockSandbox> {
     let target_abi = abi.enforced_abi();
     let scopes = requested_scopes(caps, abi)?;
+    check_udp_grants(caps, tcp_network, target_abi)?;
 
     if tcp_network.handles_tcp()
         && !matches!(caps.network_mode(), NetworkMode::AllowAll)
@@ -1306,7 +1375,8 @@ fn prepare_with_abi_inner(
     let needs_network_handling = tcp_network.handles_tcp()
         && (!matches!(caps.network_mode(), NetworkMode::AllowAll)
             || !caps.tcp_connect_ports().is_empty()
-            || !caps.tcp_bind_ports().is_empty());
+            || !caps.tcp_bind_ports().is_empty()
+            || caps.has_udp_ports());
 
     let mut fallback = SeccompNetFallback::None;
     let mut handled_net = BitFlags::<AccessNet>::EMPTY;
@@ -1356,6 +1426,14 @@ fn prepare_with_abi_inner(
             port: *port,
             allowed_access: bind,
         }));
+        net_rules.extend(
+            udp_port_rules(caps)
+                .into_iter()
+                .map(|(port, access)| PreparedNetRule {
+                    port,
+                    allowed_access: access.bits(),
+                }),
+        );
 
         if !matches!(caps.network_mode(), NetworkMode::AllowAll) {
             for port in caps.localhost_ports() {
@@ -1471,6 +1549,7 @@ fn apply_with_abi_inner(
         target_abi, abi.abi
     );
     let scopes = requested_scopes(caps, abi)?;
+    check_udp_grants(caps, tcp_network, target_abi)?;
 
     if tcp_network.handles_tcp()
         && !matches!(caps.network_mode(), NetworkMode::AllowAll)
@@ -1501,7 +1580,8 @@ fn apply_with_abi_inner(
     let needs_network_handling = tcp_network.handles_tcp()
         && (!matches!(caps.network_mode(), NetworkMode::AllowAll)
             || !caps.tcp_connect_ports().is_empty()
-            || !caps.tcp_bind_ports().is_empty());
+            || !caps.tcp_bind_ports().is_empty()
+            || caps.has_udp_ports());
 
     let mut seccomp_net_fallback = SeccompNetFallback::None;
     let mut landlock_network_active = false;
@@ -1652,6 +1732,12 @@ fn apply_with_abi_inner(
                         port, e
                     ))
                 })?;
+        }
+        for (port, access) in udp_port_rules(caps) {
+            debug!("Adding UDP rule {:?} for port {}", access, port);
+            ruleset = ruleset.add_rule(NetPort::new(port, access)).map_err(|e| {
+                NonoError::SandboxInit(format!("Cannot add UDP rule for port {}: {}", port, e))
+            })?;
         }
 
         // Add localhost IPC port rules (connect + bind per port).
@@ -1841,6 +1927,12 @@ fn apply_with_abi_inner(
                 ))
             })?;
             info!("Seccomp TCP-only network baseline enforced");
+        }
+        StaticNetworkFilter::TcpUdp => {
+            install_seccomp_tcp_udp_network().map_err(|e| {
+                NonoError::SandboxInit(format!("Failed to install seccomp TCP/UDP baseline: {}", e))
+            })?;
+            info!("Seccomp TCP/UDP network baseline enforced");
         }
     }
     // ProxyOnly is NOT installed here — it requires a notify fd that must
@@ -2723,6 +2815,74 @@ fn build_seccomp_tcp_only_network_filter() -> ArchGuarded<[SockFilterInsn; 29]> 
     prepend_seccomp_arch_guard::<23, 29>(filter, errno_ret)
 }
 
+/// Build the static baseline used when Landlock V10+ supplies TCP and UDP
+/// port decisions.
+///
+/// Same as [`build_seccomp_tcp_only_network_filter`], but Internet sockets
+/// may also be UDP datagram sockets (`SOCK_DGRAM` with protocol 0 or
+/// `IPPROTO_UDP`). ICMP datagram sockets, UDP-Lite, raw sockets, and other
+/// families stay denied.
+fn build_seccomp_tcp_udp_network_filter() -> ArchGuarded<[SockFilterInsn; 34]> {
+    let errno_ret = SECCOMP_RET_ERRNO | (libc::EPERM as u32);
+    let ld = |k: u32| SockFilterInsn {
+        code: BPF_LD | BPF_W | BPF_ABS,
+        jt: 0,
+        jf: 0,
+        k,
+    };
+    let jeq = |k: u32, jt: u8| SockFilterInsn {
+        code: BPF_JMP | BPF_JEQ | BPF_K,
+        jt,
+        jf: 0,
+        k,
+    };
+    let ret = |k: u32| SockFilterInsn {
+        code: BPF_RET | BPF_K,
+        jt: 0,
+        jf: 0,
+        k,
+    };
+
+    // Jump offsets are relative: target = index + 1 + jt.
+    let filter = [
+        ld(SECCOMP_DATA_NR_OFFSET),        // 0
+        jeq(SYS_SOCKET as u32, 4),         // 1: socket -> 6
+        jeq(SYS_SOCKETPAIR as u32, 21),    // 2: socketpair -> 24
+        jeq(SYS_IO_URING_SETUP as u32, 1), // 3: io_uring_setup -> 5
+        ret(SECCOMP_RET_ALLOW),            // 4: unrelated syscall
+        ret(errno_ret),                    // 5: deny
+        ld(SECCOMP_DATA_ARG0_OFFSET),      // 6: socket family
+        jeq(libc::AF_UNIX as u32, 19),     // 7: AF_UNIX -> 27
+        jeq(libc::AF_INET as u32, 2),      // 8: AF_INET -> 11
+        jeq(libc::AF_INET6 as u32, 1),     // 9: AF_INET6 -> 11
+        ret(errno_ret),                    // 10: other family
+        ld(SECCOMP_DATA_ARG1_OFFSET),      // 11: socket type
+        SockFilterInsn {
+            // 12: drop CLOEXEC/NONBLOCK
+            code: BPF_ALU | BPF_AND | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: SOCK_TYPE_MASK,
+        },
+        jeq(libc::SOCK_STREAM as u32, 2), // 13: stream -> 16
+        jeq(libc::SOCK_DGRAM as u32, 5),  // 14: datagram -> 20
+        ret(errno_ret),                   // 15: other type
+        ld(SECCOMP_DATA_ARG2_OFFSET),     // 16: stream protocol
+        jeq(0, 9),                        // 17: default (TCP) -> 27
+        jeq(libc::IPPROTO_TCP as u32, 8), // 18: TCP -> 27
+        ret(errno_ret),                   // 19: other stream protocol
+        ld(SECCOMP_DATA_ARG2_OFFSET),     // 20: datagram protocol
+        jeq(0, 5),                        // 21: default (UDP) -> 27
+        jeq(libc::IPPROTO_UDP as u32, 4), // 22: UDP -> 27
+        ret(errno_ret),                   // 23: ICMP, UDP-Lite, ...
+        ld(SECCOMP_DATA_ARG0_OFFSET),     // 24: socketpair family
+        jeq(libc::AF_UNIX as u32, 1),     // 25: AF_UNIX -> 27
+        ret(errno_ret),                   // 26: non-Unix socketpair
+        ret(SECCOMP_RET_ALLOW),           // 27: allow
+    ];
+    prepend_seccomp_arch_guard::<28, 34>(filter, errno_ret)
+}
+
 fn install_static_network_filter_raw(
     selected: StaticNetworkFilter,
 ) -> std::result::Result<(), RawSandboxError> {
@@ -2734,6 +2894,10 @@ fn install_static_network_filter_raw(
         }
         StaticNetworkFilter::TcpOnly => {
             let filter = build_seccomp_tcp_only_network_filter();
+            install_static_network_filter_program_raw(&filter)
+        }
+        StaticNetworkFilter::TcpUdp => {
+            let filter = build_seccomp_tcp_udp_network_filter();
             install_static_network_filter_program_raw(&filter)
         }
     }
@@ -2783,6 +2947,10 @@ pub fn install_seccomp_block_network() -> Result<()> {
 
 fn install_seccomp_tcp_only_network() -> Result<()> {
     install_static_network_filter(StaticNetworkFilter::TcpOnly, "TCP-only network baseline")
+}
+
+fn install_seccomp_tcp_udp_network() -> Result<()> {
+    install_static_network_filter(StaticNetworkFilter::TcpUdp, "TCP/UDP network baseline")
 }
 
 fn install_static_network_filter(selected: StaticNetworkFilter, label: &str) -> Result<()> {
@@ -3408,6 +3576,7 @@ pub fn seccomp_network_fallback_mode(caps: &CapabilitySet) -> SeccompNetFallback
         NetworkMode::Blocked => {
             if caps.tcp_connect_ports().is_empty()
                 && caps.tcp_bind_ports().is_empty()
+                && !caps.has_udp_ports()
                 && caps.localhost_ports().is_empty()
                 && caps.localhost_port_ranges().is_empty()
             {
@@ -3427,24 +3596,35 @@ pub fn seccomp_network_fallback_mode(caps: &CapabilitySet) -> SeccompNetFallback
 }
 
 fn static_network_baseline_filter(caps: &CapabilitySet) -> StaticNetworkFilter {
+    // Socket classes the policy needs; Landlock enforces the ports.
+    let inet = if caps.has_udp_ports() {
+        StaticNetworkFilter::TcpUdp
+    } else {
+        StaticNetworkFilter::TcpOnly
+    };
     match caps.network_mode() {
         NetworkMode::Blocked => {
             if caps.tcp_connect_ports().is_empty()
                 && caps.tcp_bind_ports().is_empty()
+                && !caps.has_udp_ports()
                 && caps.localhost_ports().is_empty()
                 && caps.localhost_port_ranges().is_empty()
             {
                 StaticNetworkFilter::BlockAll
             } else {
-                StaticNetworkFilter::TcpOnly
+                inet
             }
         }
+        // UDP grants are rejected in proxy-only mode by check_udp_grants.
         NetworkMode::ProxyOnly { .. } => StaticNetworkFilter::TcpOnly,
         NetworkMode::AllowAll => {
-            if caps.tcp_connect_ports().is_empty() && caps.tcp_bind_ports().is_empty() {
+            if caps.tcp_connect_ports().is_empty()
+                && caps.tcp_bind_ports().is_empty()
+                && !caps.has_udp_ports()
+            {
                 StaticNetworkFilter::None
             } else {
-                StaticNetworkFilter::TcpOnly
+                inet
             }
         }
     }
@@ -5839,6 +6019,246 @@ mod tests {
             ),
             denied
         );
+    }
+
+    #[test]
+    fn test_tcp_udp_baseline_adds_only_internet_udp() {
+        let filter = build_seccomp_tcp_udp_network_filter();
+        let denied = SECCOMP_RET_ERRNO | (libc::EPERM as u32);
+        let socket = |family: i32, socket_type: i32, protocol: i32| {
+            evaluate_static_bpf(
+                &filter,
+                SYS_SOCKET,
+                [family as u64, socket_type as u64, protocol as u64, 0, 0, 0],
+            )
+        };
+
+        for allowed in [
+            socket(libc::AF_UNIX, libc::SOCK_DGRAM, 0),
+            socket(libc::AF_INET, libc::SOCK_STREAM, 0),
+            socket(libc::AF_INET6, libc::SOCK_STREAM, libc::IPPROTO_TCP),
+            socket(libc::AF_INET, libc::SOCK_DGRAM, 0),
+            socket(
+                libc::AF_INET6,
+                libc::SOCK_DGRAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                libc::IPPROTO_UDP,
+            ),
+        ] {
+            assert_eq!(allowed, SECCOMP_RET_ALLOW);
+        }
+        for refused in [
+            socket(libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_ICMP),
+            socket(libc::AF_INET6, libc::SOCK_DGRAM, libc::IPPROTO_ICMPV6),
+            socket(libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_UDPLITE),
+            socket(libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_TCP),
+            socket(libc::AF_INET, libc::SOCK_STREAM, libc::IPPROTO_UDP),
+            socket(libc::AF_INET, libc::SOCK_STREAM, libc::IPPROTO_SCTP),
+            socket(libc::AF_INET6, libc::SOCK_RAW, 0),
+            socket(libc::AF_INET, libc::SOCK_SEQPACKET, 0),
+            socket(libc::AF_NETLINK, libc::SOCK_RAW, 0),
+            socket(libc::AF_PACKET, libc::SOCK_DGRAM, 0),
+        ] {
+            assert_eq!(refused, denied);
+        }
+        assert_eq!(
+            evaluate_static_bpf(
+                &filter,
+                SYS_SOCKETPAIR,
+                [libc::AF_UNIX as u64, 0, 0, 0, 0, 0]
+            ),
+            SECCOMP_RET_ALLOW
+        );
+        assert_eq!(
+            evaluate_static_bpf(
+                &filter,
+                SYS_SOCKETPAIR,
+                [libc::AF_INET as u64, 0, 0, 0, 0, 0]
+            ),
+            denied
+        );
+        assert_eq!(
+            evaluate_static_bpf(&filter, SYS_IO_URING_SETUP, [0; 6]),
+            denied
+        );
+        assert_eq!(
+            evaluate_static_bpf(&filter, libc::SYS_getpid as i32, [0; 6]),
+            SECCOMP_RET_ALLOW
+        );
+    }
+
+    #[test]
+    fn test_static_baseline_selects_tcp_udp_only_for_udp_grants() {
+        let blocked = CapabilitySet::new().block_network();
+        assert_eq!(
+            static_network_baseline_filter(&blocked),
+            StaticNetworkFilter::BlockAll
+        );
+        let blocked_udp = CapabilitySet::new().block_network().allow_udp_connect(53);
+        assert_eq!(
+            static_network_baseline_filter(&blocked_udp),
+            StaticNetworkFilter::TcpUdp
+        );
+        let blocked_tcp = CapabilitySet::new().block_network().allow_tcp_connect(443);
+        assert_eq!(
+            static_network_baseline_filter(&blocked_tcp),
+            StaticNetworkFilter::TcpOnly
+        );
+        let allow_udp = CapabilitySet::new().allow_udp_bind(5353);
+        assert_eq!(
+            static_network_baseline_filter(&allow_udp),
+            StaticNetworkFilter::TcpUdp
+        );
+        assert_eq!(
+            static_network_baseline_filter(&CapabilitySet::new()),
+            StaticNetworkFilter::None
+        );
+        assert!(matches!(
+            seccomp_network_fallback_mode(&blocked_udp),
+            SeccompNetFallback::None
+        ));
+    }
+
+    #[test]
+    fn test_udp_grants_rejected_where_unenforceable() {
+        let v10 = ABI::V10;
+        let blocked_udp = CapabilitySet::new().block_network().allow_udp_connect(53);
+        assert!(
+            check_udp_grants(&blocked_udp, TcpNetworkEnforcement::SeccompBaseline, v10).is_ok()
+        );
+        assert!(check_udp_grants(&blocked_udp, TcpNetworkEnforcement::LandlockOnly, v10).is_ok());
+
+        let err = check_udp_grants(&blocked_udp, TcpNetworkEnforcement::LandlockOnly, ABI::V9)
+            .expect_err("V9 cannot enforce UDP ports");
+        assert!(err.to_string().contains("require Landlock ABI V10+"));
+
+        for external in [
+            TcpNetworkEnforcement::External,
+            TcpNetworkEnforcement::ExternalWithBaseline,
+        ] {
+            assert!(check_udp_grants(&blocked_udp, external, v10).is_err());
+        }
+
+        let proxy_udp = CapabilitySet::new().proxy_only(8080).allow_udp_connect(53);
+        let err = check_udp_grants(&proxy_udp, TcpNetworkEnforcement::SeccompBaseline, v10)
+            .expect_err("proxy-only rejects UDP grants");
+        assert!(err.to_string().contains("proxy-only"));
+
+        // No grants: nothing to check on any ABI or mode.
+        let plain = CapabilitySet::new().proxy_only(8080);
+        assert!(check_udp_grants(&plain, TcpNetworkEnforcement::External, ABI::V1).is_ok());
+    }
+
+    #[test]
+    fn test_handled_net_access_allow_all_udp_grants_handle_only_udp() {
+        let caps = CapabilitySet::new().allow_udp_connect(53);
+        assert_eq!(
+            handled_net_access(&caps, ABI::V10),
+            AccessNet::BindUdp | AccessNet::ConnectSendUdp
+        );
+        let caps = caps.allow_tcp_connect(443);
+        assert_eq!(
+            handled_net_access(&caps, ABI::V10),
+            AccessNet::from_all(ABI::V10)
+        );
+    }
+
+    #[test]
+    fn test_prepared_udp_rules_include_ephemeral_bind() {
+        let caps = CapabilitySet::new()
+            .block_network()
+            .allow_udp_connect(53)
+            .allow_udp_connect(443)
+            .allow_udp_bind(5353);
+        let prepared = prepare_seccomp_with_abi(
+            &caps,
+            &DetectedAbi::new(ABI::V10),
+            SeccompOpts::network_baseline(),
+        )
+        .expect("prepare");
+        let connect = BitFlags::from(AccessNet::ConnectSendUdp).bits();
+        let bind = BitFlags::from(AccessNet::BindUdp).bits();
+        let rules: Vec<(u16, u64)> = prepared
+            .net_rules
+            .iter()
+            .map(|rule| (rule.port, rule.allowed_access))
+            .collect();
+        assert_eq!(
+            rules,
+            vec![(53, connect), (443, connect), (0, bind), (5353, bind)]
+        );
+        assert_eq!(prepared.static_network_filter, StaticNetworkFilter::TcpUdp);
+
+        let bind_only = CapabilitySet::new().block_network().allow_udp_bind(5353);
+        let prepared =
+            prepare_landlock_with_abi(&bind_only, &DetectedAbi::new(ABI::V10)).expect("prepare");
+        assert!(
+            prepared.net_rules.iter().all(|rule| rule.port != 0),
+            "a bind-only grant must not allow ephemeral binds"
+        );
+
+        assert!(
+            prepare_landlock_with_abi(&caps, &DetectedAbi::new(ABI::V9)).is_err(),
+            "UDP grants must fail closed below V10"
+        );
+    }
+
+    /// On V10+ kernels, a UDP connect grant allows sends to that port only,
+    /// through both the crate and the raw apply paths with the static
+    /// TCP/UDP seccomp baseline.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_v10_udp_connect_grant_allows_only_granted_port() {
+        let detected = match detect_abi() {
+            Ok(detected) if detected.has_udp() => detected,
+            _ => return,
+        };
+        let granted = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind granted");
+        let other = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind other");
+        let granted_addr = granted.local_addr().expect("granted addr");
+        let other_addr = other.local_addr().expect("other addr");
+        let caps = CapabilitySet::new()
+            .block_network()
+            .allow_udp_connect(granted_addr.port());
+        let prepared = prepare_seccomp_with_abi(&caps, &detected, SeccompOpts::network_baseline())
+            .expect("prepare");
+
+        for use_raw in [false, true] {
+            // SAFETY: fork is used in a test helper; child exits via _exit.
+            let child_pid = unsafe { libc::fork() };
+            assert!(child_pid >= 0, "fork() for UDP grant probe failed");
+            if child_pid == 0 {
+                let applied = if use_raw {
+                    prepared.apply_raw().is_ok()
+                } else {
+                    apply_seccomp_with_abi(&caps, &detected, SeccompOpts::network_baseline())
+                        .is_ok()
+                };
+                let send = |addr| match std::net::UdpSocket::bind("0.0.0.0:0")
+                    .and_then(|socket| socket.send_to(b"x", addr))
+                {
+                    Ok(_) => 0,
+                    Err(err) if err.raw_os_error() == Some(libc::EACCES) => 1,
+                    Err(_) => 2,
+                };
+                let code = if applied {
+                    send(granted_addr) | (send(other_addr) << 2)
+                } else {
+                    0xff
+                };
+                // SAFETY: _exit is async-signal-safe and ends the forked child.
+                unsafe { libc::_exit(code) };
+            }
+            let mut status = 0;
+            // SAFETY: child_pid is the pid returned by fork in the parent.
+            let waited = unsafe { libc::waitpid(child_pid, &mut status, 0) };
+            assert_eq!(waited, child_pid, "waitpid() for UDP grant probe failed");
+            assert!(
+                libc::WIFEXITED(status),
+                "UDP grant probe did not exit normally"
+            );
+            // granted send ok (0), other send EACCES (1 << 2).
+            assert_eq!(libc::WEXITSTATUS(status), 1 << 2, "raw={use_raw}");
+        }
     }
 
     #[test]

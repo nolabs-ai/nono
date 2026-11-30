@@ -964,6 +964,11 @@ pub struct CapabilitySet {
     tcp_connect_ports: Vec<u16>,
     /// Per-port TCP bind allowlist (Linux Landlock V4+ only).
     tcp_bind_ports: Vec<u16>,
+    /// Per-port UDP connect/send allowlist (Linux Landlock V10+ only).
+    /// Adding any entry blocks all other UDP.
+    udp_connect_ports: Vec<u16>,
+    /// Per-port UDP bind allowlist (Linux Landlock V10+ only).
+    udp_bind_ports: Vec<u16>,
     /// TCP ports allowed for bidirectional IPC (connect + bind).
     /// These apply regardless of NetworkMode.
     ///
@@ -1216,6 +1221,35 @@ impl CapabilitySet {
         self
     }
 
+    /// Allow UDP `connect(2)` and datagram sends to a specific remote port
+    /// (builder pattern).
+    ///
+    /// Linux Landlock V10+ only; applying the sandbox fails on older kernels
+    /// and on macOS. Adding any UDP port blocks all other UDP, even with
+    /// [`NetworkMode::AllowAll`], and is rejected in
+    /// [`NetworkMode::ProxyOnly`]. Landlock matches ports, not addresses, so
+    /// the grant applies to every destination host.
+    ///
+    /// The kernel binds an unbound UDP socket to an ephemeral local port
+    /// before its first send, so a connect grant also allows binding
+    /// ephemeral ports (Landlock port 0).
+    #[must_use]
+    pub fn allow_udp_connect(mut self, port: u16) -> Self {
+        self.udp_connect_ports.push(port);
+        self
+    }
+
+    /// Allow UDP `bind(2)` on a specific local port (builder pattern).
+    ///
+    /// Linux Landlock V10+ only; same restrictions as
+    /// [`Self::allow_udp_connect`]. Receiving datagrams on a bound socket
+    /// needs no further grant.
+    #[must_use]
+    pub fn allow_udp_bind(mut self, port: u16) -> Self {
+        self.udp_bind_ports.push(port);
+        self
+    }
+
     /// Allow bidirectional localhost TCP on a specific port (builder pattern).
     ///
     /// The sandboxed process can both connect to and bind/listen on
@@ -1424,6 +1458,18 @@ impl CapabilitySet {
     /// Add a TCP bind port to the allowlist (mutable)
     pub fn add_tcp_bind_port(&mut self, port: u16) {
         self.tcp_bind_ports.push(port);
+    }
+
+    /// Add a UDP connect/send port to the allowlist (mutable); see
+    /// [`Self::allow_udp_connect`].
+    pub fn add_udp_connect_port(&mut self, port: u16) {
+        self.udp_connect_ports.push(port);
+    }
+
+    /// Add a UDP bind port to the allowlist (mutable); see
+    /// [`Self::allow_udp_bind`].
+    pub fn add_udp_bind_port(&mut self, port: u16) {
+        self.udp_bind_ports.push(port);
     }
 
     /// Localhost IPC port; `0` is macOS-only (`localhost:*` TCP outbound).
@@ -1735,6 +1781,24 @@ impl CapabilitySet {
     #[must_use]
     pub fn tcp_bind_ports(&self) -> &[u16] {
         &self.tcp_bind_ports
+    }
+
+    /// Get UDP connect/send ports
+    #[must_use]
+    pub fn udp_connect_ports(&self) -> &[u16] {
+        &self.udp_connect_ports
+    }
+
+    /// Get UDP bind ports
+    #[must_use]
+    pub fn udp_bind_ports(&self) -> &[u16] {
+        &self.udp_bind_ports
+    }
+
+    /// Whether any UDP port grant is present.
+    #[must_use]
+    pub fn has_udp_ports(&self) -> bool {
+        !self.udp_connect_ports.is_empty() || !self.udp_bind_ports.is_empty()
     }
 
     /// Get localhost IPC ports
@@ -2123,6 +2187,18 @@ impl CapabilitySet {
         if !self.tcp_bind_ports.is_empty() {
             let ports: Vec<String> = self.tcp_bind_ports.iter().map(|p| p.to_string()).collect();
             lines.push(format!("  tcp bind ports: {}", ports.join(", ")));
+        }
+        if !self.udp_connect_ports.is_empty() {
+            let ports: Vec<String> = self
+                .udp_connect_ports
+                .iter()
+                .map(|p| p.to_string())
+                .collect();
+            lines.push(format!("  udp connect ports: {}", ports.join(", ")));
+        }
+        if !self.udp_bind_ports.is_empty() {
+            let ports: Vec<String> = self.udp_bind_ports.iter().map(|p| p.to_string()).collect();
+            lines.push(format!("  udp bind ports: {}", ports.join(", ")));
         }
 
         lines.join("\n")
@@ -3144,6 +3220,26 @@ mod tests {
             .allow_tcp_connect(443)
             .allow_tcp_connect(8443);
         assert_eq!(caps.tcp_connect_ports(), &[443, 8443]);
+    }
+
+    #[test]
+    fn test_udp_ports() {
+        let caps = CapabilitySet::new()
+            .allow_udp_connect(53)
+            .allow_udp_bind(5353);
+        assert_eq!(caps.udp_connect_ports(), &[53]);
+        assert_eq!(caps.udp_bind_ports(), &[5353]);
+        assert!(caps.has_udp_ports());
+        assert!(!CapabilitySet::new().has_udp_ports());
+
+        let mut caps = CapabilitySet::new();
+        caps.add_udp_connect_port(443);
+        caps.add_udp_bind_port(4433);
+        assert_eq!(caps.udp_connect_ports(), &[443]);
+        assert_eq!(caps.udp_bind_ports(), &[4433]);
+        let summary = caps.summary();
+        assert!(summary.contains("udp connect ports: 443"));
+        assert!(summary.contains("udp bind ports: 4433"));
     }
 
     #[test]

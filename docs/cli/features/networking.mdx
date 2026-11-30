@@ -48,7 +48,7 @@ remain unmediated unless the profile enables
 See [Localhost IPC](#localhost-ipc) for allowing specific TCP ports as
 exceptions.
 
-On Linux, the CLI installs a small static seccomp filter on every supported kernel, with Landlock layered underneath. The filter denies Internet socket creation and `io_uring_setup()`, closing the UDP gap in Landlock's TCP-only network controls. Consequently, programs using io_uring solely for file I/O also need to disable that feature when run with `--block-net`.
+On Linux, the CLI installs a small static seccomp filter on every supported kernel, with Landlock layered underneath. The filter denies Internet socket creation and `io_uring_setup()`, closing the UDP gap in Landlock's network controls, which cover TCP only before Landlock ABI V10 (Linux 7.2). On V10+ kernels Landlock denies UDP as well. Consequently, programs using io_uring solely for file I/O also need to disable that feature when run with `--block-net`.
 
 In a profile, set `network.block` to `true`:
 
@@ -590,6 +590,7 @@ Restricted CLI network modes always include a static seccomp baseline:
 
 - Plain `--block-net` denies every non-Unix socket plus `io_uring_setup()`.
 - Policies with port exceptions permit only Internet TCP stream sockets; Landlock V4+ then enforces the TCP connect/bind port allowlist.
+- On Landlock ABI V10+ (Linux 7.2+), Landlock also denies UDP bind, connect, and send in both restricted modes.
 - Proxy-only mode adds a seccomp user notification layer on top, checking the real destination address of every `connect()`. This layer is always active for proxy-only mode, on every Landlock ABI, because Landlock's own network rules have no destination-address component.
 
 Landlock rules match TCP ports, not IP addresses: a plain `--allow-connect-port`/`--open-port` grant for port 3000 permits that port on any destination, and a bind grant can listen on any local interface. The domain proxy doesn't share this gap — its destination-host enforcement comes from the seccomp layer above, not from Landlock's port rule alone. Use the domain proxy, not a raw port grant, when destination-host enforcement matters.

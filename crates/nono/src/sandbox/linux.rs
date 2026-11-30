@@ -1,7 +1,8 @@
 //! Linux sandbox implementation using Landlock LSM
 
 use crate::capability::{
-    AccessMode, CapabilitySet, IpcMode, NetworkMode, SignalMode, merge_port_ranges,
+    AccessMode, CapabilitySet, IpcMode, NetworkMode, SignalMode, SocketScope, UnixSocketCapability,
+    merge_port_ranges,
 };
 use crate::error::{NonoError, Result};
 use crate::sandbox::SupportInfo;
@@ -362,6 +363,12 @@ impl DetectedAbi {
         AccessFs::from_all(self.abi).contains(AccessFs::ResolveUnix)
     }
 
+    /// Whether UDP bind/connect/send filtering is supported (V10+).
+    #[must_use]
+    pub fn has_udp(&self) -> bool {
+        AccessNet::from_all(self.abi).contains(AccessNet::ConnectSendUdp)
+    }
+
     /// The ABI whose access rights and scopes nono enforces on this kernel.
     ///
     /// This is the detected ABI clamped to [`MAX_ENFORCED_ABI`]. Detection may
@@ -407,22 +414,20 @@ impl DetectedAbi {
             features.push("Signal and abstract UNIX socket scoping".to_string());
         }
         if self.has_audit_log_flags() {
-            features.push(format!("Audit logging flags {NOT_YET_ENFORCED}"));
+            features.push("Audit logging flags (LOG_*)".to_string());
         }
         if self.has_tsync() {
-            features.push(format!("All-thread enforcement (TSYNC) {NOT_YET_ENFORCED}"));
+            features.push("All-thread enforcement (TSYNC)".to_string());
         }
         if self.has_resolve_unix() {
-            features.push(format!(
-                "Pathname UNIX socket control (ResolveUnix) {NOT_YET_ENFORCED}"
-            ));
+            features.push("Pathname UNIX socket control (ResolveUnix)".to_string());
+        }
+        if self.has_udp() {
+            features.push("UDP network filtering".to_string());
         }
         features
     }
 }
-
-/// Suffix for detected kernel features above [`MAX_ENFORCED_ABI`].
-const NOT_YET_ENFORCED: &str = "[detected, not yet enforced by nono]";
 
 fn abi_version_string(abi: ABI) -> &'static str {
     match abi {
@@ -435,6 +440,7 @@ fn abi_version_string(abi: ABI) -> &'static str {
         ABI::V7 => "V7",
         ABI::V8 => "V8",
         ABI::V9 => "V9",
+        ABI::V10 => "V10",
         _ => "unknown",
     }
 }
@@ -481,14 +487,18 @@ impl std::fmt::Display for DetectedAbi {
 ///
 /// Detection reports the kernel's ABI up to the newest the `landlock` crate
 /// knows, but handled access rights are derived from this cap. A newer ABI can
-/// add rights that are denied by default once handled: V9's
-/// `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` would block every pathname UNIX socket
-/// connect unless nono also emits allow rules for it. Raise this only together
-/// with the capability and rule mapping for the new ABI's features.
-pub const MAX_ENFORCED_ABI: ABI = ABI::V6;
+/// add rights that are denied by default once handled, so raise this only
+/// together with the capability and rule mapping for the new ABI's features.
+///
+/// V9's `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` is handled only when the capability
+/// set restricts pathname UNIX sockets; see [`handled_fs_access`]. V10's UDP
+/// rights are handled only in restricted network modes; see
+/// [`handled_net_access`].
+pub const MAX_ENFORCED_ABI: ABI = ABI::V10;
 
 /// ABI probe order: highest to lowest.
-const ABI_PROBE_ORDER: [ABI; 9] = [
+const ABI_PROBE_ORDER: [ABI; 10] = [
+    ABI::V10,
     ABI::V9,
     ABI::V8,
     ABI::V7,
@@ -1039,6 +1049,116 @@ fn unsupported_filesystem_dev(path: &Path) -> Option<u64> {
     }
 }
 
+/// Filesystem access rights to handle for these capabilities at `target_abi`.
+///
+/// `ResolveUnix` (V9) is handled only when the capability set restricts
+/// pathname UNIX sockets. Once handled, the kernel denies every pathname socket
+/// `connect(2)` and addressed `sendmsg(2)` outside the granted paths, so
+/// handling it unconditionally would break all undeclared socket clients.
+fn handled_fs_access(caps: &CapabilitySet, target_abi: ABI) -> Result<BitFlags<AccessFs>> {
+    let mut handled = AccessFs::from_all(target_abi);
+    if !caps.restricts_pathname_unix_sockets() {
+        handled.remove(AccessFs::ResolveUnix);
+    } else if !handled.contains(AccessFs::ResolveUnix) {
+        return Err(NonoError::SandboxInit(format!(
+            "Pathname UNIX socket restriction requires Landlock ABI V9+ \
+             (LANDLOCK_ACCESS_FS_RESOLVE_UNIX), but nono enforces {} on this kernel.",
+            abi_version_string(target_abi)
+        )));
+    }
+    Ok(handled)
+}
+
+/// Network access rights to handle at `target_abi` when nono manages TCP.
+///
+/// Restricted modes (`Blocked`, `ProxyOnly`) handle every right the ABI
+/// offers, so V10 kernels deny UDP in the kernel rather than relying only on
+/// a seccomp socket filter. `AllowAll` with TCP port lists handles only TCP:
+/// those lists say nothing about UDP, which stays unrestricted.
+fn handled_net_access(caps: &CapabilitySet, target_abi: ABI) -> BitFlags<AccessNet> {
+    let available = AccessNet::from_all(target_abi);
+    if matches!(caps.network_mode(), NetworkMode::AllowAll) {
+        available & (AccessNet::BindTcp | AccessNet::ConnectTcp)
+    } else {
+        available
+    }
+}
+
+/// Open the inode that a pathname UNIX socket grant's `ResolveUnix` rule
+/// attaches to.
+///
+/// A `File` grant attaches to the socket inode itself, so a socket that is
+/// replaced after launch is no longer granted (fail closed). Directory grants
+/// attach to the directory; Landlock rules are recursive, so `DirChildren`
+/// cannot be narrower than `DirSubtree` here.
+///
+/// Returns `Ok(None)` when no rule can be attached: the path does not exist
+/// yet, or a `File` grant names something other than a socket. Connects to
+/// that path are then denied, except to sockets bound inside the sandbox,
+/// which Landlock always allows.
+fn open_unix_socket_rule(
+    cap: &UnixSocketCapability,
+    root: Option<BorrowedFd<'_>>,
+) -> Result<Option<OwnedFd>> {
+    use std::os::unix::fs::FileTypeExt;
+
+    let opened = match root {
+        None => open(
+            &cap.resolved,
+            OFlag::O_PATH | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        ),
+        Some(root) => open_in_root(root, &cap.resolved),
+    };
+    let path_fd = match opened {
+        Ok(fd) => fd,
+        Err(nix::errno::Errno::ENOENT) => {
+            debug!(
+                "UNIX socket grant {} does not exist; no ResolveUnix rule added",
+                cap.resolved.display()
+            );
+            return Ok(None);
+        }
+        Err(e) => {
+            return Err(NonoError::SandboxInit(format!(
+                "Cannot open UNIX socket grant path {}: {}",
+                cap.resolved.display(),
+                e
+            )));
+        }
+    };
+    let file = std::fs::File::from(path_fd);
+    let metadata = file.metadata().map_err(|e| {
+        NonoError::SandboxInit(format!(
+            "Cannot inspect opened UNIX socket grant path {}: {}",
+            cap.resolved.display(),
+            e
+        ))
+    })?;
+
+    match cap.scope {
+        SocketScope::File => {
+            if metadata.is_dir() {
+                return Err(NonoError::ExpectedUnixSocket(cap.resolved.clone()));
+            }
+            if !metadata.file_type().is_socket() {
+                debug!(
+                    "UNIX socket grant {} is not a socket; no ResolveUnix rule added",
+                    cap.resolved.display()
+                );
+                return Ok(None);
+            }
+        }
+        SocketScope::DirChildren | SocketScope::DirSubtree => {
+            if !metadata.is_dir() {
+                return Err(NonoError::ExpectedDirectory(cap.resolved.clone()));
+            }
+        }
+    }
+
+    Ok(Some(file.into()))
+}
+
 /// Determine which Landlock scopes must be enabled for these capabilities.
 ///
 /// `SignalMode::AllowSameSandbox` has an exact Landlock mapping.
@@ -1182,7 +1302,7 @@ fn prepare_with_abi_inner(
         ));
     }
 
-    let handled_fs = AccessFs::from_all(target_abi);
+    let handled_fs = handled_fs_access(caps, target_abi)?;
     let needs_network_handling = tcp_network.handles_tcp()
         && (!matches!(caps.network_mode(), NetworkMode::AllowAll)
             || !caps.tcp_connect_ports().is_empty()
@@ -1191,7 +1311,7 @@ fn prepare_with_abi_inner(
     let mut fallback = SeccompNetFallback::None;
     let mut handled_net = BitFlags::<AccessNet>::EMPTY;
     if needs_network_handling {
-        handled_net = AccessNet::from_all(target_abi);
+        handled_net = handled_net_access(caps, target_abi);
         if handled_net.is_empty() {
             if tcp_network.allows_seccomp_fallback() {
                 fallback = seccomp_network_fallback_mode(caps);
@@ -1278,6 +1398,25 @@ fn prepare_with_abi_inner(
             allowed_access: opened.access.effective.bits(),
         });
     }
+    if handled_fs.contains(AccessFs::ResolveUnix) {
+        let resolve_unix = BitFlags::from(AccessFs::ResolveUnix).bits();
+        for cap in caps.unix_socket_capabilities() {
+            let Some(path_fd) = open_unix_socket_rule(cap, root)? else {
+                continue;
+            };
+            let path_fd = move_fd_above_stdio(path_fd).map_err(|e| {
+                NonoError::SandboxInit(format!(
+                    "Cannot reserve Landlock rule descriptor for UNIX socket grant {}: {}",
+                    cap.resolved.display(),
+                    e
+                ))
+            })?;
+            path_rules.push(PreparedPathRule {
+                path_fd,
+                allowed_access: resolve_unix,
+            });
+        }
+    }
 
     Ok(PreparedLandlockSandbox {
         attr: RawLandlockRulesetAttr {
@@ -1343,8 +1482,8 @@ fn apply_with_abi_inner(
         ));
     }
 
-    // Determine which access rights to handle based on ABI
-    let handled_fs = AccessFs::from_all(target_abi);
+    // Determine which access rights to handle based on ABI and capabilities
+    let handled_fs = handled_fs_access(caps, target_abi)?;
 
     debug!("Handling filesystem access: {:?}", handled_fs);
 
@@ -1368,7 +1507,7 @@ fn apply_with_abi_inner(
     let mut landlock_network_active = false;
 
     let ruleset_builder = if needs_network_handling {
-        let handled_net = AccessNet::from_all(target_abi);
+        let handled_net = handled_net_access(caps, target_abi);
         if !handled_net.is_empty() {
             debug!("Handling network access: {:?}", handled_net);
             landlock_network_active = true;
@@ -1572,11 +1711,9 @@ fn apply_with_abi_inner(
     // Failing silently would violate the principle of least surprise and
     // fail-secure design.
     //
-    // Pathname AF_UNIX socket grants currently enter Linux enforcement only
-    // through their implied FsCapability. Landlock PathBeneath is recursive for
-    // directory grants, so SocketScope::DirChildren and SocketScope::DirSubtree
-    // are not distinguishable on this Linux path until the seccomp AF_UNIX
-    // allowlist work enforces UnixSocketCapability::covers().
+    // Pathname AF_UNIX socket grants get their own ResolveUnix rules below
+    // when the capability set restricts pathname sockets (V9+). Filesystem
+    // grants never carry ResolveUnix.
     // Track device IDs of mounts already warned about to emit one warning
     // per mount, not one per capability path.
     let mut warned_unsupported_devs: std::collections::HashSet<u64> =
@@ -1635,6 +1772,32 @@ fn apply_with_abi_inner(
                     e
                 ))
             })?;
+    }
+
+    // ResolveUnix rules for explicit pathname AF_UNIX socket grants. Landlock
+    // PathBeneath is recursive, so SocketScope::DirChildren is enforced here
+    // as a subtree; the CLI's seccomp AF_UNIX mediation narrows it to direct
+    // children.
+    if handled_fs.contains(AccessFs::ResolveUnix) {
+        for cap in caps.unix_socket_capabilities() {
+            let Some(path_fd) = open_unix_socket_rule(cap, None)? else {
+                continue;
+            };
+            debug!(
+                "Adding ResolveUnix rule for UNIX socket grant {} ({})",
+                cap.resolved.display(),
+                cap.scope.label()
+            );
+            ruleset = ruleset
+                .add_rule(PathBeneath::new(path_fd, AccessFs::ResolveUnix))
+                .map_err(|e| {
+                    NonoError::SandboxInit(format!(
+                        "Cannot add Landlock ResolveUnix rule for {}: {}",
+                        cap.resolved.display(),
+                        e
+                    ))
+                })?;
+        }
     }
 
     // Apply the ruleset - THIS IS IRREVERSIBLE
@@ -4965,14 +5128,44 @@ mod tests {
 
     #[test]
     fn test_enforced_abi_is_clamped() {
-        assert_eq!(DetectedAbi::new(ABI::V1).enforced_abi(), ABI::V1);
-        assert_eq!(DetectedAbi::new(ABI::V6).enforced_abi(), ABI::V6);
-        for abi in [ABI::V7, ABI::V8, ABI::V9] {
+        for abi in ABI_PROBE_ORDER {
             let detected = DetectedAbi::new(abi);
-            assert_eq!(detected.enforced_abi(), MAX_ENFORCED_ABI);
-            assert!(!AccessFs::from_all(detected.enforced_abi()).contains(AccessFs::ResolveUnix));
+            assert_eq!(
+                detected.enforced_abi(),
+                abi.min(MAX_ENFORCED_ABI),
+                "{abi:?}"
+            );
         }
-        assert_eq!(DetectedAbi::new(ABI::V9).enforced_version_string(), "V6");
+        assert_eq!(DetectedAbi::new(ABI::V9).enforced_version_string(), "V9");
+    }
+
+    #[test]
+    fn test_handled_fs_access_excludes_resolve_unix_unless_restricted() {
+        let mut caps = CapabilitySet::new();
+        let handled = handled_fs_access(&caps, ABI::V9).expect("unrestricted V9");
+        assert!(!handled.contains(AccessFs::ResolveUnix));
+        assert_eq!(
+            handled | AccessFs::ResolveUnix,
+            AccessFs::from_all(ABI::V9),
+            "only ResolveUnix may be left unhandled"
+        );
+
+        caps.set_restrict_pathname_unix_sockets(true);
+        let handled = handled_fs_access(&caps, ABI::V9).expect("restricted V9");
+        assert_eq!(handled, AccessFs::from_all(ABI::V9));
+    }
+
+    #[test]
+    fn test_pathname_unix_restriction_fails_closed_below_v9() {
+        let mut caps = CapabilitySet::new();
+        caps.set_restrict_pathname_unix_sockets(true);
+        for abi in ABI_PROBE_ORDER.into_iter().filter(|abi| *abi < ABI::V9) {
+            let err = handled_fs_access(&caps, abi).expect_err("must require V9");
+            assert!(
+                err.to_string().contains("requires Landlock ABI V9+"),
+                "{abi:?}"
+            );
+        }
     }
 
     #[test]
@@ -4985,23 +5178,21 @@ mod tests {
     }
 
     #[test]
-    fn test_detected_abi_features_above_enforced_are_marked() {
+    fn test_detected_abi_v7_to_v9_feature_names() {
         let v6 = DetectedAbi::new(ABI::V6);
         assert!(!v6.has_audit_log_flags() && !v6.has_tsync() && !v6.has_resolve_unix());
-        assert!(
-            !v6.feature_names()
-                .iter()
-                .any(|n| n.contains(NOT_YET_ENFORCED))
-        );
+        assert_eq!(v6.feature_names().len(), 6);
 
         let v9 = DetectedAbi::new(ABI::V9);
         assert!(v9.has_audit_log_flags() && v9.has_tsync() && v9.has_resolve_unix());
-        let marked = v9
-            .feature_names()
-            .into_iter()
-            .filter(|n| n.contains(NOT_YET_ENFORCED))
-            .count();
-        assert_eq!(marked, 3);
+        let names = v9.feature_names();
+        for expected in [
+            "Audit logging flags (LOG_*)",
+            "All-thread enforcement (TSYNC)",
+            "Pathname UNIX socket control (ResolveUnix)",
+        ] {
+            assert!(names.iter().any(|n| n == expected), "missing {expected}");
+        }
     }
 
     #[test]
@@ -5036,8 +5227,98 @@ mod tests {
     }
 
     #[test]
+    fn test_detect_abi_v10_reports_udp() {
+        let v9 = detect_abi_with(Some(9), probe_always_succeeds).expect("simulated V9");
+        assert!(!v9.has_udp());
+        let v10 = detect_abi_with(Some(10), probe_always_succeeds).expect("simulated V10");
+        assert_eq!(v10.abi, ABI::V10);
+        assert!(v10.has_udp());
+        assert_eq!(v10.enforced_version_string(), "V10");
+        assert!(
+            v10.feature_names()
+                .iter()
+                .any(|n| n == "UDP network filtering")
+        );
+    }
+
+    #[test]
+    fn test_handled_net_access_udp_only_in_restricted_modes() {
+        let tcp = AccessNet::BindTcp | AccessNet::ConnectTcp;
+        let udp = AccessNet::BindUdp | AccessNet::ConnectSendUdp;
+
+        let blocked = CapabilitySet::new().block_network();
+        assert_eq!(handled_net_access(&blocked, ABI::V10), tcp | udp);
+        assert_eq!(handled_net_access(&blocked, ABI::V9), tcp);
+        assert!(handled_net_access(&blocked, ABI::V3).is_empty());
+
+        let proxy = CapabilitySet::new().proxy_only(8080);
+        assert_eq!(handled_net_access(&proxy, ABI::V10), tcp | udp);
+
+        let mut allow_all = CapabilitySet::new();
+        allow_all.add_tcp_connect_port(443);
+        assert_eq!(handled_net_access(&allow_all, ABI::V10), tcp);
+    }
+
+    #[test]
+    fn test_prepared_v10_blocked_handles_udp_without_rules() {
+        let udp = (AccessNet::BindUdp | AccessNet::ConnectSendUdp).bits();
+        let caps = CapabilitySet::new().block_network();
+        let prepared =
+            prepare_landlock_with_abi(&caps, &DetectedAbi::new(ABI::V10)).expect("prepare");
+        assert_eq!(prepared.attr.handled_access_net & udp, udp);
+        assert!(
+            prepared
+                .net_rules
+                .iter()
+                .all(|rule| rule.allowed_access & udp == 0)
+        );
+    }
+
+    /// On V10+ kernels, Blocked mode denies UDP in Landlock itself; AllowAll
+    /// with a TCP port list leaves UDP alone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_v10_udp_denied_only_in_restricted_modes() {
+        let detected = match detect_abi() {
+            Ok(detected) if detected.has_udp() => detected,
+            _ => return,
+        };
+        let udp_bind_result = |caps: CapabilitySet| -> i32 {
+            // SAFETY: fork is used in a test helper; child exits via _exit.
+            let child_pid = unsafe { libc::fork() };
+            assert!(child_pid >= 0, "fork() for UDP probe failed");
+            if child_pid == 0 {
+                let code = match apply_landlock_with_abi(&caps, &detected) {
+                    Ok(()) => match std::net::UdpSocket::bind("127.0.0.1:0") {
+                        Ok(_) => 0,
+                        Err(err) if err.raw_os_error() == Some(libc::EACCES) => 1,
+                        Err(_) => 2,
+                    },
+                    Err(_) => 3,
+                };
+                // SAFETY: _exit is async-signal-safe and ends the forked child.
+                unsafe { libc::_exit(code) };
+            }
+            let mut status = 0;
+            // SAFETY: child_pid is the pid returned by fork in the parent.
+            let waited = unsafe { libc::waitpid(child_pid, &mut status, 0) };
+            assert_eq!(waited, child_pid, "waitpid() for UDP probe failed");
+            assert!(
+                libc::WIFEXITED(status),
+                "UDP probe child did not exit normally"
+            );
+            libc::WEXITSTATUS(status)
+        };
+
+        assert_eq!(udp_bind_result(CapabilitySet::new().block_network()), 1);
+        let mut allow_all = CapabilitySet::new();
+        allow_all.add_tcp_connect_port(443);
+        assert_eq!(udp_bind_result(allow_all), 0);
+    }
+
+    #[test]
     fn test_detect_abi_kernel_newer_than_crate_saturates() {
-        let detected = detect_abi_with(Some(10), probe_always_succeeds).expect("simulated V10");
+        let detected = detect_abi_with(Some(11), probe_always_succeeds).expect("simulated V11");
         assert_eq!(detected.abi, ABI_PROBE_ORDER[0]);
     }
 
@@ -5059,9 +5340,9 @@ mod tests {
         assert!(detect_abi_with(None, probe_always_succeeds).is_err());
     }
 
-    /// Detection above [`MAX_ENFORCED_ABI`] must not handle newer access
-    /// rights. On a V9+ kernel, handling `ResolveUnix` without allow rules
-    /// would deny this pathname UNIX socket connect with EACCES.
+    /// Without pathname UNIX socket restriction, V9+ must not handle
+    /// `ResolveUnix`: handling it without allow rules would deny this pathname
+    /// UNIX socket connect with EACCES.
     #[cfg(target_os = "linux")]
     #[test]
     fn test_pathname_unix_connect_unaffected_by_unenforced_resolve_unix() {
@@ -5105,6 +5386,242 @@ mod tests {
             0,
             "pathname connect failed under detected {detected} (1=EACCES, 2=other, 3=apply)"
         );
+    }
+
+    /// Bind a pathname listener at `dir/name`.
+    #[cfg(target_os = "linux")]
+    fn bind_listener(dir: &Path, name: &str) -> (PathBuf, std::os::unix::net::UnixListener) {
+        let path = dir.join(name);
+        let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind pathname socket");
+        (path, listener)
+    }
+
+    /// Fork, apply `apply` in the child, then connect to each target and
+    /// return one result code per target: 0 connected, 1 EACCES, 2 other
+    /// error. Code 3 for every target means apply failed.
+    #[cfg(target_os = "linux")]
+    fn connect_results_after_apply(targets: &[&Path], apply: impl FnOnce() -> bool) -> Vec<i32> {
+        assert!(targets.len() <= 4, "result encoding holds four targets");
+        // SAFETY: fork is used in a test helper; child exits via _exit.
+        let child_pid = unsafe { libc::fork() };
+        assert!(child_pid >= 0, "fork() for ResolveUnix probe failed");
+        if child_pid == 0 {
+            let code = if apply() {
+                targets.iter().enumerate().fold(0, |acc, (i, target)| {
+                    let result = match std::os::unix::net::UnixStream::connect(target) {
+                        Ok(_) => 0,
+                        Err(err) if err.raw_os_error() == Some(libc::EACCES) => 1,
+                        Err(_) => 2,
+                    };
+                    acc | (result << (2 * i))
+                })
+            } else {
+                0xff
+            };
+            // SAFETY: _exit is async-signal-safe and ends the forked child.
+            unsafe { libc::_exit(code) };
+        }
+        let mut status = 0;
+        // SAFETY: child_pid is the pid returned by fork in the parent.
+        let waited = unsafe { libc::waitpid(child_pid, &mut status, 0) };
+        assert_eq!(waited, child_pid, "waitpid() for probe child failed");
+        assert!(libc::WIFEXITED(status), "probe child did not exit normally");
+        let code = libc::WEXITSTATUS(status);
+        if code == 0xff {
+            return vec![3; targets.len()];
+        }
+        (0..targets.len())
+            .map(|i| (code >> (2 * i)) & 0b11)
+            .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn restricted_socket_caps(grants: Vec<UnixSocketCapability>) -> CapabilitySet {
+        let mut caps = CapabilitySet::new()
+            .set_signal_mode(SignalMode::AllowAll)
+            .set_ipc_mode(IpcMode::Full);
+        caps.set_restrict_pathname_unix_sockets(true);
+        for grant in grants {
+            caps.add_unix_socket(grant);
+        }
+        caps
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_resolve_unix_allows_only_granted_socket() {
+        let detected = match detect_abi() {
+            Ok(detected) if detected.has_resolve_unix() => detected,
+            _ => return,
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (granted, _l1) = bind_listener(dir.path(), "granted.sock");
+        let (other, _l2) = bind_listener(dir.path(), "other.sock");
+        let caps = restricted_socket_caps(vec![
+            UnixSocketCapability::new_file(&granted, crate::UnixSocketMode::Connect)
+                .expect("socket grant"),
+        ]);
+
+        let results = connect_results_after_apply(&[&granted, &other], || {
+            apply_auto_with_abi(&caps, &detected).is_ok()
+        });
+        assert_eq!(
+            results,
+            vec![0, 1],
+            "0=connected, 1=EACCES, 2=other, 3=apply"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_resolve_unix_directory_grant_covers_subtree() {
+        let detected = match detect_abi() {
+            Ok(detected) if detected.has_resolve_unix() => detected,
+            _ => return,
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let granted_dir = dir.path().join("granted");
+        std::fs::create_dir_all(granted_dir.join("nested")).expect("mkdir");
+        let (child, _l1) = bind_listener(&granted_dir, "child.sock");
+        let (nested, _l2) = bind_listener(&granted_dir.join("nested"), "nested.sock");
+        let (outside, _l3) = bind_listener(dir.path(), "outside.sock");
+        // DirChildren is enforced as a subtree by Landlock alone.
+        let caps = restricted_socket_caps(vec![
+            UnixSocketCapability::new_dir(&granted_dir, crate::UnixSocketMode::Connect)
+                .expect("dir grant"),
+        ]);
+
+        let results = connect_results_after_apply(&[&child, &nested, &outside], || {
+            apply_auto_with_abi(&caps, &detected).is_ok()
+        });
+        assert_eq!(
+            results,
+            vec![0, 0, 1],
+            "0=connected, 1=EACCES, 2=other, 3=apply"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_resolve_unix_prepared_raw_apply_matches() {
+        let detected = match detect_abi() {
+            Ok(detected) if detected.has_resolve_unix() => detected,
+            _ => return,
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (granted, _l1) = bind_listener(dir.path(), "granted.sock");
+        let (other, _l2) = bind_listener(dir.path(), "other.sock");
+        let caps = restricted_socket_caps(vec![
+            UnixSocketCapability::new_file(&granted, crate::UnixSocketMode::Connect)
+                .expect("socket grant"),
+        ]);
+        let prepared = prepare_landlock_with_abi(&caps, &detected).expect("prepare");
+
+        let results =
+            connect_results_after_apply(&[&granted, &other], || prepared.apply_raw().is_ok());
+        assert_eq!(
+            results,
+            vec![0, 1],
+            "0=connected, 1=EACCES, 2=other, 3=apply"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_resolve_unix_allows_sockets_bound_inside_sandbox() {
+        let detected = match detect_abi() {
+            Ok(detected) if detected.has_resolve_unix() => detected,
+            _ => return,
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let inner = dir.path().join("inner.sock");
+        let mut caps = restricted_socket_caps(Vec::new());
+        caps.add_fs(
+            crate::FsCapability::new_dir(dir.path(), AccessMode::ReadWrite).expect("fs grant"),
+        );
+
+        let results = connect_results_after_apply(&[&inner], || {
+            if apply_auto_with_abi(&caps, &detected).is_err() {
+                return false;
+            }
+            // Leak the listener so it outlives the connect in this child.
+            std::os::unix::net::UnixListener::bind(&inner)
+                .map(std::mem::forget)
+                .is_ok()
+        });
+        assert_eq!(
+            results,
+            vec![0],
+            "0=connected, 1=EACCES, 2=other, 3=apply/bind"
+        );
+    }
+
+    #[test]
+    fn test_prepared_resolve_unix_rules_follow_socket_grants() {
+        use std::os::unix::net::UnixListener;
+
+        let detected = DetectedAbi::new(ABI::V9);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("granted.sock");
+        let _listener = UnixListener::bind(&socket).expect("bind unix socket");
+        let regular = dir.path().join("regular");
+        std::fs::write(&regular, b"").expect("write regular file");
+        let missing = dir.path().join("missing.sock");
+        let grants = vec![
+            UnixSocketCapability::new_file(&socket, crate::UnixSocketMode::Connect)
+                .expect("socket grant"),
+            UnixSocketCapability::new_dir(dir.path(), crate::UnixSocketMode::Connect)
+                .expect("dir grant"),
+            UnixSocketCapability::new_file(&missing, crate::UnixSocketMode::ConnectBind)
+                .expect("missing bind grant"),
+            UnixSocketCapability {
+                original: regular.clone(),
+                resolved: regular,
+                scope: SocketScope::File,
+                mode: crate::UnixSocketMode::Connect,
+                source: Default::default(),
+            },
+        ];
+        let resolve_unix = BitFlags::from(AccessFs::ResolveUnix).bits();
+
+        let mut caps = CapabilitySet::new();
+        for grant in grants.clone() {
+            caps.add_unix_socket(grant);
+        }
+        let unrestricted = prepare_landlock_with_abi(&caps, &detected).expect("prepare");
+        assert_eq!(unrestricted.attr.handled_access_fs & resolve_unix, 0);
+        assert!(unrestricted.path_rules.is_empty());
+
+        caps.set_restrict_pathname_unix_sockets(true);
+        let restricted = prepare_landlock_with_abi(&caps, &detected).expect("prepare");
+        assert_eq!(
+            restricted.attr.handled_access_fs & resolve_unix,
+            resolve_unix
+        );
+        // Only the existing socket and the directory get rules.
+        assert_eq!(restricted.path_rules.len(), 2);
+        assert!(
+            restricted
+                .path_rules
+                .iter()
+                .all(|rule| rule.allowed_access == resolve_unix)
+        );
+    }
+
+    #[test]
+    fn test_unix_socket_file_grant_on_directory_is_rejected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cap = UnixSocketCapability {
+            original: dir.path().to_path_buf(),
+            resolved: dir.path().to_path_buf(),
+            scope: SocketScope::File,
+            mode: crate::UnixSocketMode::Connect,
+            source: Default::default(),
+        };
+        assert!(matches!(
+            open_unix_socket_rule(&cap, None),
+            Err(NonoError::ExpectedUnixSocket(_))
+        ));
     }
 
     #[test]

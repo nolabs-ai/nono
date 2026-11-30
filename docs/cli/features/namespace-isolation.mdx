@@ -41,7 +41,7 @@ Every request also creates a **user namespace**. It maps your own uid and gid to
 | UTS | `uts` | Hostname changes inside the sandbox do not affect the host. |
 | Mount | `mounts` | Host IPC endpoints such as the D-Bus session bus and `docker.sock` are masked, and the sandbox gets a private `/tmp`. See [Mount masks](#mount-masks). |
 
-Network isolation closes some of the same classes as Landlock's scoping and network rules, but it does so on every kernel nono supports. Landlock abstract-socket scoping needs ABI V6 (Linux 6.12), and Landlock network rules cover TCP only.
+Network isolation closes some of the same classes as Landlock's scoping and network rules, but it does so on every kernel nono supports. Landlock abstract-socket scoping needs ABI V6 (Linux 6.12), and Landlock network rules cover TCP only before ABI V10 (Linux 7.2).
 
 <Note>
   Pathname Unix sockets (such as `/run/user/1000/bus` or

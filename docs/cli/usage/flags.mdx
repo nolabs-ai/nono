@@ -362,7 +362,9 @@ nono run --allow . --block-net -- cargo build
 
 On Linux this always installs a static seccomp filter that denies non-Unix
 sockets and `io_uring_setup()`, with Landlock layered underneath. This closes
-Landlock's UDP gap, but also breaks programs using io_uring only for file I/O.
+Landlock's UDP gap on kernels before Landlock ABI V10 (Linux 7.2), where
+Landlock filters only TCP, but also breaks programs using io_uring only for
+file I/O. On V10+ kernels Landlock denies UDP as well.
 Pathname Unix sockets are unaffected unless the active profile enables
 `linux.af_unix_mediation = "pathname"`.
 
@@ -1239,7 +1241,7 @@ Profiles can set this via `capability_elevation` in their security config. The C
 | Value | Behaviour |
 |-------|-----------|
 | `auto` | Landlock plus a static seccomp baseline for restricted networking, with automatic fallback when the kernel ABI lacks network support (< v4). **Default.** |
-| `landlock` | Landlock only. Returns an error at startup if the running kernel cannot satisfy TCP restrictions via Landlock alone. Because Landlock network rules cover TCP only, this explicit mode does not block UDP. |
+| `landlock` | Landlock only. Returns an error at startup if the running kernel cannot satisfy TCP restrictions via Landlock alone. Below Landlock ABI V10 (Linux 7.2), Landlock network rules cover TCP only, so this explicit mode does not block UDP there. On V10+ kernels it blocks UDP in restricted network modes. |
 | `external` | Delegate TCP network lockdown to the deployment. nono still installs filesystem/process sandboxing, but skips its own localhost/proxy-port network enforcement. Use only when infrastructure such as iptables, cgroups, systemd units, or container policy forces egress through the proxy. |
 
 ```bash

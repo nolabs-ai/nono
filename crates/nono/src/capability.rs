@@ -1003,6 +1003,10 @@ pub struct CapabilitySet {
     /// When set, the generated Seatbelt profile emits `(debug deny)` so
     /// sandboxd records denial events in the unified log.
     seatbelt_debug_deny: bool,
+    /// Restrict `connect(2)`/`sendmsg(2)` to pathname AF_UNIX sockets to the
+    /// explicit [`UnixSocketCapability`] grants. On Linux this handles
+    /// Landlock `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` (ABI V9+).
+    restrict_pathname_unix_sockets: bool,
     /// Resource ceilings (memory and max processes) for the sandboxed tree.
     /// Plumbed through here so they ride the serialization layer like other
     /// policy; enforced by the supervisor via cgroup v2 on Linux.
@@ -1463,6 +1467,24 @@ impl CapabilitySet {
         self.seatbelt_debug_deny = enabled;
     }
 
+    /// Restrict pathname AF_UNIX socket `connect(2)` and addressed
+    /// `sendmsg(2)` to the explicit [`UnixSocketCapability`] grants.
+    ///
+    /// On Linux this makes Landlock handle `LANDLOCK_ACCESS_FS_RESOLVE_UNIX`
+    /// and grant it only beneath each socket grant: a `File` grant attaches
+    /// to the socket inode, and `DirChildren`/`DirSubtree` grants attach to
+    /// the directory. Landlock rules are recursive, so `DirChildren` is
+    /// enforced as a subtree by Landlock alone. Filesystem grants never
+    /// imply socket access. Applying a sandbox with this set fails on
+    /// kernels older than Landlock ABI V9; check `DetectedAbi::has_resolve_unix`
+    /// first. Sockets bound inside the sandbox remain reachable from it.
+    ///
+    /// macOS ignores this flag: Seatbelt derives socket rules from the
+    /// network mode.
+    pub fn set_restrict_pathname_unix_sockets(&mut self, enabled: bool) {
+        self.restrict_pathname_unix_sockets = enabled;
+    }
+
     /// Add to allowed commands list
     pub fn add_allowed_command(&mut self, cmd: impl Into<String>) {
         self.allowed_commands.push(cmd.into());
@@ -1737,6 +1759,13 @@ impl CapabilitySet {
     #[must_use]
     pub fn seatbelt_debug_deny(&self) -> bool {
         self.seatbelt_debug_deny
+    }
+
+    /// Check whether pathname AF_UNIX sockets are restricted to explicit
+    /// grants; see [`Self::set_restrict_pathname_unix_sockets`].
+    #[must_use]
+    pub fn restricts_pathname_unix_sockets(&self) -> bool {
+        self.restrict_pathname_unix_sockets
     }
 
     /// Get allowed commands

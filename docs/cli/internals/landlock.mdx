@@ -45,8 +45,17 @@ Landlock capabilities have evolved across kernel versions:
 | 6.7+ | v4 | TCP `bind` and `connect` filtering |
 | 6.10+ | v5 | `IOCTL_DEV` - device ioctl filtering |
 | 6.12+ | v6 | Signal and abstract UNIX socket scoping |
+| 6.15+ | v7 | Audit logging flags for `landlock_restrict_self()` |
+| 7.0+ | v8 | `TSYNC` - enforce a ruleset on every thread of a process |
+| 7.1+ | v9 | `RESOLVE_UNIX` - pathname UNIX socket `connect` and addressed `sendmsg` control |
+| 7.2+ | v10 | UDP `bind`, `connect`, and `sendmsg` filtering |
 
-nono automatically detects the highest available ABI and uses it. On older kernels, some features are unavailable but core filesystem sandboxing still works.
+nono automatically detects the highest available ABI and uses it, up to v10. On older kernels, some features are unavailable but core filesystem sandboxing still works. `nono setup` lists the detected ABI and the features it enables.
+
+Two newer access rights would deny traffic that earlier ABIs left alone, so nono handles them only where the policy asks for that restriction:
+
+- **v9 `RESOLVE_UNIX`** is handled only when pathname UNIX sockets are restricted to explicit grants. Filesystem grants never imply socket access.
+- **v10 UDP rights** are handled only in restricted network modes (`--block-net` and proxy-only). With network access allowed, UDP is unaffected, including when TCP port lists are set.
 
 ## Access Rights Mapping
 
@@ -87,12 +96,16 @@ Both read and write access rights combined.
 
 ## Network Filtering
 
-Landlock ABI v4 (kernel 6.7+) added TCP network filtering:
+Landlock ABI v4 (kernel 6.7+) added TCP network filtering, and ABI v10 (kernel 7.2+) added UDP:
 
 ```rust
-AccessNet::BindTcp   // Control which ports can be bound
-AccessNet::ConnectTcp // Control outbound connections
+AccessNet::BindTcp        // Control which TCP ports can be bound
+AccessNet::ConnectTcp     // Control outbound TCP connections
+AccessNet::BindUdp        // Control which UDP ports can be bound (v10+)
+AccessNet::ConnectSendUdp // Control UDP connect and datagram destinations (v10+)
 ```
+
+In restricted network modes on v10+ kernels, nono handles both UDP rights without allow rules, so the kernel denies all UDP. The CLI's static seccomp baseline, which denies UDP socket creation in these modes, stays in place on every kernel.
 
 <Warning>
   Network filtering requires kernel 6.7+. On older kernels, nono cannot enforce network restrictions via Landlock and will warn you.
@@ -135,10 +148,11 @@ nono why --scope abstract-unix-socket --profile nolabs-ai/claude
 ## Pathname Unix Socket Mediation
 
 Landlock filesystem rules and pathname Unix socket IPC are separate security
-surfaces. A pathname is used as the socket address, but Landlock does not treat
-AF_UNIX `connect(2)` or `bind(2)` as file access. Filesystem allow and deny
+surfaces. A pathname is used as the socket address, but before ABI v9 Landlock
+does not treat AF_UNIX `connect(2)` as file access. Filesystem allow and deny
 decisions therefore do not determine whether a Linux process can communicate
-through that socket.
+through that socket. ABI v9 adds the `RESOLVE_UNIX` access right for this;
+filesystem grants never carry it.
 
 For compatibility, this mediation is off by default. Turning on proxy-only
 network mode (for example with `network.allow_domain`) does not enable it: the
@@ -223,7 +237,7 @@ cat /sys/kernel/security/lsm
 
 # Check kernel version
 uname -r
-# 5.13+ required, 6.7+ for network filtering
+# 5.13+ required, 6.7+ for TCP filtering, 7.2+ for UDP filtering
 ```
 
 ### Enabling Landlock
@@ -277,14 +291,15 @@ If a command fails with permission errors:
 
 - Basic sandboxing requires kernel 5.13+
 - Full filesystem control requires kernel 6.2+
-- Network filtering requires kernel 6.7+
+- TCP network filtering requires kernel 6.7+
 - Signal and abstract UNIX socket scoping requires Landlock ABI v6
+- UDP network filtering requires Landlock ABI v10 (kernel 7.2+)
 
 ### No Network Filtering on Older Kernels
 
 Without ABI v4 (kernel 6.7+), Landlock cannot filter TCP connections. nono will warn if you use `--block-net` on an older kernel. On kernels 6.7+, nono uses Landlock's `AccessNet::BindTcp` and `AccessNet::ConnectTcp` to block TCP traffic.
 
-Note: DNS resolution (UDP) is not blocked by Landlock, only TCP connections.
+Before ABI v10 (kernel 7.2), Landlock filters only TCP; UDP, including DNS resolution, is not blocked by Landlock. In restricted network modes the CLI's static seccomp baseline denies UDP socket creation on every kernel, and on v10+ kernels Landlock denies UDP as well.
 
 ### Bind Mounts
 

@@ -95,6 +95,11 @@ impl Collector {
         }
         let mut references = Vec::new();
         for name in raw.extends.unwrap_or_default() {
+            if name == super::PLATFORM_ASSIGNED_BASE {
+                return Err(NonoError::ProfileInheritance(
+                    "'@platform' depends on a device assignment and cannot be exported in a policy bundle".into(),
+                ));
+            }
             let (base, base_path, identity) =
                 match load_base_profile_raw(&name, source.and_then(Path::parent), source)? {
                     ResolvedBase::Sibling(_, path) => {

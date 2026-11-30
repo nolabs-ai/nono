@@ -7,6 +7,7 @@
 pub(crate) mod builtin;
 pub(crate) mod bundle;
 mod credential_provider;
+pub(crate) mod inspection;
 
 pub use credential_provider::{
     CredentialProviderDef, CredentialProviderRequestBodyFormat,
@@ -3441,11 +3442,8 @@ fn load_profile_impl(name_or_path: &str, cli_extends: &[String]) -> Result<Profi
     })
 }
 
-/// Same precedence as `load_profile` but never triggers the auto-pull
-/// migration prompt — neither for the top-level miss nor for missing
-/// `extends:` bases. Inspection commands (`profile show`, `profile diff`,
-/// `profile validate`) use this so reading what's there never surprises
-/// the user with a network operation.
+/// Load without an assignment or an auto-pull prompt.
+#[cfg(test)]
 pub fn load_profile_no_migrate(name_or_path: &str) -> Result<Profile> {
     with_missing_package_prompt(false, || {
         if let Some(profile) = load_profile_inner(name_or_path, &[])? {
@@ -3482,14 +3480,27 @@ fn missing_package_prompt_enabled() -> bool {
 /// (which then runs the migration prompt) and `load_profile_no_migrate`
 /// (which surfaces a not-found error directly).
 fn load_profile_inner(name_or_path: &str, cli_extends: &[String]) -> Result<Option<Profile>> {
+    resolve_named_profile(name_or_path, cli_extends, &mut load_base_profile_raw)?
+        .map(finalize_profile)
+        .transpose()
+}
+
+fn resolve_named_profile<F>(
+    name_or_path: &str,
+    cli_extends: &[String],
+    loader: &mut F,
+) -> Result<Option<Profile>>
+where
+    F: FnMut(&str, Option<&Path>, Option<&Path>) -> Result<ResolvedBase> + ?Sized,
+{
     let Some(source) = load_profile_source(name_or_path)? else {
         return Ok(None);
     };
-    let mut profile = resolve_profile_source(source, cli_extends, &mut load_base_profile_raw)?;
+    let mut profile = resolve_profile_source(source, cli_extends, loader)?;
     if is_registry_ref(name_or_path) {
         resolve_store_pack_session_hooks(&mut profile, name_or_path)?;
     }
-    finalize_profile(profile).map(Some)
+    Ok(Some(profile))
 }
 
 /// Load the selected source without inheritance or finalization. Keep source
@@ -3637,20 +3648,9 @@ fn ensure_pack_profile_available(name: &str) -> Result<PathBuf> {
 ///
 /// The path must exist and point to a valid JSON profile file.
 /// Base groups are merged automatically.
+#[cfg(test)]
 pub fn load_profile_from_path(path: &Path) -> Result<Profile> {
-    load_profile_from_path_impl(path, &[])
-}
-
-fn load_profile_from_path_impl(path: &Path, cli_extends: &[String]) -> Result<Profile> {
-    if !path.exists() {
-        return Err(NonoError::ProfileRead {
-            path: path.to_path_buf(),
-            source: std::io::Error::new(std::io::ErrorKind::NotFound, "profile file not found"),
-        });
-    }
-
-    tracing::info!("Loading profile from path: {}", path.display());
-    finalize_profile(load_from_file(path, cli_extends)?)
+    finalize_profile(load_from_file(path, &[])?)
 }
 
 /// Load a raw profile from a direct file path without resolving inheritance.
@@ -3870,6 +3870,7 @@ pub(crate) fn parse_profile_bytes(content: &[u8]) -> Result<Profile> {
 /// base and make `show`/`validate` disagree with post-`promote` resolution
 /// (#1565). Drafts resolve `extends` the same way as `resolve_and_finalize_profile`
 /// (user profiles → packs → builtins).
+#[cfg(test)]
 fn load_from_file(path: &Path, cli_extends: &[String]) -> Result<Profile> {
     let (profile, source_path) = parse_file_backed_profile(path)?;
     resolve_profile_source(
@@ -3885,7 +3886,7 @@ fn resolve_profile_source<F>(
     loader: &mut F,
 ) -> Result<Profile>
 where
-    F: FnMut(&str, Option<&Path>, Option<&Path>) -> Result<ResolvedBase>,
+    F: FnMut(&str, Option<&Path>, Option<&Path>) -> Result<ResolvedBase> + ?Sized,
 {
     let (mut profile, source_path) = match source {
         ResolvedBase::Sibling(profile, path) => (profile, Some(path)),
@@ -3972,7 +3973,7 @@ fn resolve_extends_with<F>(
     loader: &mut F,
 ) -> Result<Profile>
 where
-    F: FnMut(&str, Option<&Path>, Option<&Path>) -> Result<ResolvedBase>,
+    F: FnMut(&str, Option<&Path>, Option<&Path>) -> Result<ResolvedBase> + ?Sized,
 {
     let base_names = match child.extends {
         Some(ref names) => names.clone(),
@@ -4045,6 +4046,18 @@ enum ResolvedBase {
 /// prefix is reserved for future built-in extenders.
 pub(crate) const PLATFORM_ASSIGNED_BASE: &str = "@platform";
 
+fn platform_base_loader(
+    mut load_assigned: impl FnMut() -> Result<Profile>,
+) -> impl FnMut(&str, Option<&Path>, Option<&Path>) -> Result<ResolvedBase> {
+    move |name, context, source| {
+        if name == PLATFORM_ASSIGNED_BASE {
+            load_assigned().map(ResolvedBase::Global)
+        } else {
+            load_base_profile_raw(name, context, source)
+        }
+    }
+}
+
 /// Inspect the normal inheritance graph without installing packages. Errors are
 /// left to the launch loader; this preview only selects platform-layered loading.
 pub(crate) fn extends_platform_assigned(name_or_path: &str, cli_extends: &[String]) -> bool {
@@ -4058,14 +4071,14 @@ pub(crate) fn extends_platform_assigned(name_or_path: &str, cli_extends: &[Strin
     let mut found = false;
     let _ = with_missing_package_prompt(false, || -> Result<()> {
         if let Some(source) = load_profile_source(name_or_path)? {
-            resolve_profile_source(source, cli_extends, &mut |name, context, source| {
-                if name == PLATFORM_ASSIGNED_BASE {
+            resolve_profile_source(
+                source,
+                cli_extends,
+                &mut platform_base_loader(|| {
                     found = true;
-                    Ok(ResolvedBase::Global(Profile::default()))
-                } else {
-                    load_base_profile_raw(name, context, source)
-                }
-            })?;
+                    Ok(Profile::default())
+                }),
+            )?;
         }
         Ok(())
     });
@@ -4085,21 +4098,32 @@ pub(crate) fn load_profile_over_assigned(
         let source = load_profile_source(name_or_path)?
             .ok_or_else(|| NonoError::ProfileNotFound(name_or_path.to_string()))?;
         let mut used_platform = false;
-        let profile = resolve_profile_source(source, cli_extends, &mut |name, context, source| {
-            if name == PLATFORM_ASSIGNED_BASE {
+        let profile = resolve_profile_source(
+            source,
+            cli_extends,
+            &mut platform_base_loader(|| {
                 used_platform = true;
-                Ok(ResolvedBase::Global(assigned.clone()))
-            } else {
-                load_base_profile_raw(name, context, source)
-            }
-        })?;
+                Ok(assigned.clone())
+            }),
+        )?;
         if !used_platform {
             return Err(NonoError::ProfileInheritance(format!(
                 "profile no longer extends '{PLATFORM_ASSIGNED_BASE}'; retry startup"
             )));
         }
-        finalize_profile_with_policy(profile, policy)
+        finalize_platform_layer(profile, policy)
     })
+}
+
+fn finalize_platform_layer(profile: Profile, policy: &crate::policy::Policy) -> Result<Profile> {
+    let mut profile = finalize_profile_with_policy(profile, policy)?;
+    if !profile.packs.is_empty() {
+        return Err(NonoError::ProfileParse(
+            "a local layer over the platform policy cannot depend on packs".into(),
+        ));
+    }
+    bundle::disable_hooks(&mut profile);
+    Ok(profile)
 }
 
 /// Load a base profile by name WITHOUT applying implicit default-group merging.

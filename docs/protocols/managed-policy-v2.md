@@ -50,6 +50,10 @@ bases precede the profile's declared bases. A local base may itself extend
 `@platform`; the same rules apply throughout the inheritance graph. Local launch
 settings, including `binary` and `command_args`, keep their normal meaning.
 
+Profile inspection and draft promotion use a fresh verified advisory assignment
+when inheritance reaches `@platform`. Policy bundle exports require
+self-contained sources and reject this device-specific reference.
+
 * `@` is a reserved namespace for built-in bases and cannot be a profile name;
   `@platform` is the only one defined, and any other `@` name is an error.
 * Advisory mode only. An unenrolled client, a missing assignment or `audit_only`

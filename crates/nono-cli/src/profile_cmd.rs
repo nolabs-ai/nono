@@ -11,11 +11,13 @@ use crate::cli::{
 };
 use crate::config::embedded;
 use crate::policy::{self, AllowOps, DenyOps, Group};
+use crate::profile::inspection::Inspection;
 use crate::profile::{self, Profile, WorkdirAccess};
 use crate::theme;
 use colored::Colorize;
 use nono::{NonoError, Result};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Write};
@@ -123,9 +125,9 @@ fn cmd_init(args: ProfileInitArgs) -> Result<()> {
         }
     }
 
-    // Validate --extends against user profiles, fully-qualified installed
-    // packages, and built-ins.
+    // A generated layer can be authored before a device is enrolled.
     if let Some(ref base) = args.extends
+        && base != profile::PLATFORM_ASSIGNED_BASE
         && !profile_exists(base)
     {
         return Err(NonoError::ProfileParse(extends_target_not_found_message(
@@ -692,6 +694,7 @@ fn profile_source(name: &str) -> &'static str {
 
 pub(crate) fn cmd_list(args: ProfileListArgs) -> Result<()> {
     let builtin_names = profile::builtin::list_builtin();
+    let inspection = Inspection::default();
     let all_names = profile::list_profiles();
     let pack_profiles: std::collections::HashSet<String> = profile::list_pack_store_profiles()
         .into_iter()
@@ -703,10 +706,7 @@ pub(crate) fn cmd_list(args: ProfileListArgs) -> Result<()> {
     let mut pack_entries: Vec<(String, Result<Profile>)> = Vec::new();
 
     for name in &all_names {
-        // Use the no-migrate loader so listing never triggers an
-        // install prompt for pack-provided profiles whose pack happens
-        // to be installed via the resolver self-heal path.
-        let p = profile::load_profile_no_migrate(name);
+        let p = inspection.named(name, &[]).map(|(profile, _)| profile);
         // Categorize by actual source. Bare user profiles may override
         // built-ins; fully-qualified package names cannot be shadowed.
         if profile::is_user_override(name) {
@@ -896,13 +896,14 @@ pub(crate) fn cmd_show(args: ProfileShowArgs) -> Result<()> {
     // DO NOT swap or merge these two calls without preserving that
     // suppression scope, or warnings will double-emit.
     let raw_extends = profile::load_profile_extends(&args.profile);
-    let profile = profile::load_profile_no_migrate(&args.profile)?;
+    let inspection = Inspection::default();
+    let (profile, assigned_policy) = inspection.named(&args.profile, &[])?;
 
     if matches!(args.format, Some(crate::cli::ProfileShowFormat::Manifest)) {
         let workdir = std::env::current_dir().map_err(|e| {
             NonoError::ConfigParse(format!("cannot determine working directory: {e}"))
         })?;
-        let manifest = resolve_to_manifest(&profile, &workdir)?;
+        let manifest = resolve_to_manifest(&profile, &workdir, assigned_policy)?;
         let json = manifest.to_json()?;
         println!("{json}");
         return Ok(());
@@ -1506,8 +1507,9 @@ fn profile_to_json(
 
 #[allow(deprecated)] // reads commands.{allow,deny} (deprecated v0.33.0)
 pub(crate) fn cmd_diff(args: ProfileDiffArgs) -> Result<()> {
-    let p1 = profile::load_profile_no_migrate(&args.profile1)?;
-    let p2 = profile::load_profile_no_migrate(&args.profile2)?;
+    let inspection = Inspection::default();
+    let (p1, _) = inspection.named(&args.profile1, &[])?;
+    let (p2, _) = inspection.named(&args.profile2, &[])?;
 
     if args.json {
         let val = diff_to_json(&args.profile1, &args.profile2, &p1, &p2);
@@ -2515,7 +2517,6 @@ fn resolve_validate_draft_target(input: &std::path::Path) -> Result<std::path::P
 }
 
 pub(crate) fn cmd_validate(args: ProfileValidateArgs) -> Result<()> {
-    let pol = policy::load_embedded_policy()?;
     let mut errors: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
@@ -2539,15 +2540,17 @@ pub(crate) fn cmd_validate(args: ProfileValidateArgs) -> Result<()> {
     // matches exactly the number of deprecation lines printed — no
     // dedupe or state walking required.
     let guard = crate::deprecation_warnings::WarningCounterGuard::begin();
-    let profile = match profile::load_profile_from_path(&target_path) {
-        Ok(p) => Some(p),
+    let inspection = Inspection::default();
+    let (profile, assigned_policy) = match inspection.path(&target_path) {
+        Ok((p, policy)) => (Some(p), policy),
         Err(e) => {
             let label = classify_profile_error(&e);
             errors.push(format!("{}: {}", label, e));
-            None
+            (None, None)
         }
     };
     let deprecation_count = guard.finish();
+    let pol = policy_for_inspection(assigned_policy)?;
 
     if let Some(ref profile) = profile {
         // Step 2: Check group references
@@ -2723,8 +2726,12 @@ pub(crate) fn cmd_promote(args: ProfilePromoteArgs) -> Result<()> {
             raw_profile.meta.name, args.name
         )));
     }
-    let resolved_profile = profile::resolve_and_finalize_profile(raw_profile)?;
-    validate_promote_profile(&resolved_profile)?;
+    let inspection = Inspection::default();
+    let (resolved_profile, assigned_policy) = inspection.draft(raw_profile)?;
+    validate_promote_profile(
+        &resolved_profile,
+        policy_for_inspection(assigned_policy)?.as_ref(),
+    )?;
 
     let target_exists = regular_file_exists(&target_path, "target profile")?;
     let current_bytes = if target_exists {
@@ -2769,8 +2776,7 @@ pub(crate) fn cmd_promote(args: ProfilePromoteArgs) -> Result<()> {
     Ok(())
 }
 
-fn validate_promote_profile(profile: &Profile) -> Result<()> {
-    let pol = policy::load_embedded_policy()?;
+fn validate_promote_profile(profile: &Profile, pol: &policy::Policy) -> Result<()> {
     let mut errors = Vec::new();
 
     for group_name in &profile.groups.include {
@@ -3049,6 +3055,13 @@ fn emit_deprecation_summary(count: usize) {
 // Profile → Manifest compilation
 // ---------------------------------------------------------------------------
 
+fn policy_for_inspection(assigned: Option<&policy::Policy>) -> Result<Cow<'_, policy::Policy>> {
+    match assigned {
+        Some(policy) => Ok(Cow::Borrowed(policy)),
+        None => policy::load_embedded_policy().map(Cow::Owned),
+    }
+}
+
 /// Compile a resolved profile into a capability manifest.
 ///
 /// This produces a fully-resolved, portable manifest with absolute paths.
@@ -3057,6 +3070,7 @@ fn emit_deprecation_summary(count: usize) {
 fn resolve_to_manifest(
     prof: &Profile,
     workdir: &std::path::Path,
+    assigned_policy: Option<&policy::Policy>,
 ) -> Result<nono::manifest::CapabilityManifest> {
     use nono::manifest;
 
@@ -3116,7 +3130,7 @@ fn resolve_to_manifest(
     // commands. Groups are the primary source of system read paths, deny
     // rules, and dangerous command blocks. Without this, the exported
     // manifest is weaker than the profile.
-    let loaded_policy = policy::load_embedded_policy()?;
+    let loaded_policy = policy_for_inspection(assigned_policy)?;
     let mut scratch_caps = nono::CapabilitySet::new();
     let resolved_groups =
         policy::resolve_groups(&loaded_policy, &prof.groups.include, &mut scratch_caps)?;
@@ -3536,7 +3550,7 @@ mod tests {
             let restored: profile::SecurityConfig =
                 serde_json::from_value(shown["security"].clone()).expect("shown security settings");
             assert_eq!(restored.session_socket_auth, enabled);
-            let manifest = resolve_to_manifest(&profile, std::path::Path::new("/tmp"));
+            let manifest = resolve_to_manifest(&profile, std::path::Path::new("/tmp"), None);
             if enabled == Some(true) {
                 assert!(
                     manifest

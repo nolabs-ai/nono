@@ -2112,6 +2112,146 @@ fn advisory_local_layer_extends_the_assigned_profile_and_fails_closed_offline() 
     assert!(String::from_utf8_lossy(&offline.stderr).contains("could not be refreshed"));
 }
 
+#[test]
+fn profile_commands_inspect_one_verified_advisory_assignment() {
+    let mut client = Client::with_sources(
+        Some(json!({"meta":{"name":"assigned"}, "groups":{"include":["tenant-required"]}})),
+        false,
+        json!({"tenant-required":{
+            "description":"required platform protection",
+            "required":true,
+            "deny":{"access":["/mnt/tenant-deny"]}
+        }}),
+    );
+    let config = client.test.home().join(".config/nono");
+    let profiles = config.join("profiles");
+    let drafts = config.join("profile-drafts");
+    fs::create_dir_all(&profiles).expect("profiles");
+    fs::create_dir_all(&drafts).expect("drafts");
+    let layer = r#"{"meta":{"name":"thin"},"extends":"@platform"}"#;
+    fs::write(profiles.join("thin.json"), layer).expect("layer");
+    fs::write(profiles.join("nested.json"), r#"{"extends":"thin"}"#).expect("nested layer");
+    let command = |args: &[&str]| client.test.command().args(args).output().expect("command");
+    let inspect = |args: &[&str]| {
+        let before = client.platform.requests.load(Ordering::SeqCst);
+        let output = command(args);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(client.platform.requests.load(Ordering::SeqCst), before + 1);
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).expect("command JSON")
+    };
+    assert_eq!(
+        inspect(&["profile", "validate", "thin", "--json"])["valid"],
+        true
+    );
+    let shown = inspect(&["profile", "show", "nested", "--json"]);
+    assert!(
+        shown
+            .to_string()
+            .contains(client.allowed.to_str().expect("allowed path"))
+    );
+    inspect(&["profile", "diff", "thin", "nested", "--json"]);
+    let listed = inspect(&["profile", "list", "--json"]);
+    let nested = listed
+        .as_array()
+        .expect("profiles")
+        .iter()
+        .find(|entry| entry["name"] == "nested")
+        .expect("nested profile");
+    assert!(nested.get("error").is_none(), "{nested}");
+    let manifest = inspect(&["profile", "show", "thin", "--format", "manifest"]);
+    assert!(manifest.to_string().contains("/mnt/tenant-deny"));
+    let allowed = client.allowed.to_str().expect("allowed path");
+    assert_eq!(
+        inspect(&["why", "--profile", "thin", "--json", "--path", allowed])["status"],
+        "allowed"
+    );
+    assert_eq!(
+        inspect(&[
+            "why",
+            "--profile",
+            "nested",
+            "--json",
+            "--path",
+            "/mnt/tenant-deny",
+            "--lexical-profile-path"
+        ])["status"],
+        "denied"
+    );
+
+    let draft = layer.replace("\"thin\"", "\"promoted\"");
+    fs::write(drafts.join("promoted.json"), &draft).expect("draft");
+    assert_eq!(
+        inspect(&["profile", "validate", "--draft", "promoted", "--json"])["valid"],
+        true
+    );
+    let promoted = command(&["profile", "promote", "promoted", "--yes"]);
+    assert!(
+        promoted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&promoted.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(profiles.join("promoted.json")).expect("promoted"),
+        draft
+    );
+    let generated = command(&[
+        "profile",
+        "init",
+        "generated-layer",
+        "--extends",
+        "@platform",
+    ]);
+    assert!(
+        generated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+    assert_eq!(
+        inspect(&["profile", "validate", "generated-layer", "--json"])["valid"],
+        true
+    );
+    let before = client.platform.requests.load(Ordering::SeqCst);
+    let bundle = command(&[
+        "profile",
+        "show",
+        profiles.join("thin.json").to_str().expect("path"),
+        "--format",
+        "bundle",
+    ]);
+    assert!(!bundle.status.success());
+    assert!(String::from_utf8_lossy(&bundle.stderr).contains("cannot be exported"));
+    assert_eq!(client.platform.requests.load(Ordering::SeqCst), before);
+
+    client
+        .platform
+        .corrupt_response
+        .store(true, Ordering::SeqCst);
+    let invalid = command(&["profile", "validate", "thin", "--json"]);
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stdout).contains("signature"));
+    client
+        .platform
+        .corrupt_response
+        .store(false, Ordering::SeqCst);
+    client.platform.stop();
+    let offline = command(&["profile", "validate", "thin", "--json"]);
+    assert!(!offline.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&offline.stdout).expect("validation JSON")["valid"],
+        false
+    );
+    fs::write(profiles.join("local.json"), "{}").expect("standalone profile");
+    assert!(
+        command(&["profile", "validate", "local", "--json"])
+            .status
+            .success()
+    );
+}
+
 fn local_layer_command(test: &NonoTest, name: &str) -> std::process::Command {
     let mut command = test.command();
     command
@@ -2219,6 +2359,20 @@ fn platform_base_requires_enrollment_and_advisory_assignment() {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+        let validation = test
+            .command()
+            .args(["profile", "validate", "--json"])
+            .arg(test.home().join("thin.json"))
+            .output()
+            .expect("validate");
+        assert!(!validation.status.success());
+        let report: serde_json::Value =
+            serde_json::from_slice(&validation.stdout).expect("validation JSON");
+        assert_eq!(report["valid"], false);
+        assert!(
+            report["errors"].to_string().contains("advisory"),
+            "{report}"
+        );
     }
 }
 
@@ -2291,5 +2445,16 @@ fn advisory_local_layer_cannot_exclude_delivered_required_groups() {
         );
         assert!(stderr.contains("tenant-required"), "{stderr}");
         assert!(!String::from_utf8_lossy(&output.stdout).contains("MUST_NOT_RUN"));
+        let validation = client
+            .test
+            .command()
+            .args(["profile", "validate", "--json"])
+            .arg(client.test.home().join("thin.json"))
+            .output()
+            .expect("validate");
+        assert!(!validation.status.success());
+        assert!(
+            String::from_utf8_lossy(&validation.stdout).contains("Cannot exclude required groups")
+        );
     }
 }

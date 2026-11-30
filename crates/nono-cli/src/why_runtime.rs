@@ -128,6 +128,15 @@ pub(crate) fn run_why(args: WhyArgs) -> Result<()> {
     use query_ext::{QueryResult, print_result, query_network, query_path, query_scope};
     use sandbox_state::load_sandbox_state;
 
+    let inspection = profile::inspection::Inspection::default();
+    let load_profile = |name: &str| {
+        if profile::extends_platform_assigned(name, &args.extends) {
+            inspection.named(name, &args.extends)
+        } else {
+            profile::load_profile_with_extends(name, &args.extends).map(|profile| (profile, None))
+        }
+    };
+
     // When running inside a sandbox, the state file records the inode each
     // file-level grant resolved to at sandbox start. Landlock rules bind to
     // that inode, so a grant whose file was since replaced is enforced against
@@ -156,13 +165,13 @@ pub(crate) fn run_why(args: WhyArgs) -> Result<()> {
         let path = args.path.as_deref().ok_or_else(|| {
             NonoError::ConfigParse("--lexical-profile-path requires --path".into())
         })?;
-        let profile = profile::load_profile_with_extends(profile_name, &args.extends)?;
+        let (profile, assigned_policy) = load_profile(profile_name)?;
         let requested = match args.op {
             Some(WhyOp::Read) | None => AccessMode::Read,
             Some(WhyOp::Write) => AccessMode::Write,
             Some(WhyOp::ReadWrite) => AccessMode::ReadWrite,
         };
-        let result = query_profile_path_lexically(path, requested, &profile);
+        let result = query_profile_path_lexically(path, requested, &profile, assigned_policy);
         if args.json {
             let json = serde_json::to_string_pretty(&result)
                 .map_err(|e| NonoError::ConfigParse(format!("JSON serialization failed: {e}")))?;
@@ -220,14 +229,19 @@ pub(crate) fn run_why(args: WhyArgs) -> Result<()> {
             }
         }
     } else if let Some(ref profile_name) = args.profile {
-        let profile = profile::load_profile_with_extends(profile_name, &args.extends)?;
+        let (profile, assigned_policy) = load_profile(profile_name)?;
         let workdir = args
             .workdir
             .clone()
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| std::path::PathBuf::from("."));
 
-        let sandbox_args = sandbox_args_from_why(&args);
+        let mut sandbox_args = sandbox_args_from_why(&args);
+        sandbox_args.managed_profile =
+            assigned_policy.map(|policy| profile::bundle::ManagedProfile {
+                profile: profile.clone(),
+                policy: policy.clone(),
+            });
 
         let allowed_domains =
             merge_cli_allow_domains(resolve_allowed_domains(&profile)?, &args.allow_proxy)?;
@@ -439,6 +453,7 @@ fn query_profile_path_lexically(
     path: &std::path::Path,
     requested: AccessMode,
     profile: &profile::Profile,
+    assigned_policy: Option<&policy::Policy>,
 ) -> query_ext::QueryResult {
     use query_ext::QueryResult;
 
@@ -452,9 +467,18 @@ fn query_profile_path_lexically(
     };
     let overridden = bypass_paths.iter().any(|entry| path.starts_with(entry));
     if !overridden {
-        let policy = match crate::policy::load_embedded_policy() {
-            Ok(policy) => policy,
-            Err(_) => return lexical_path_pending("embedded path policy could not be loaded"),
+        let embedded;
+        let policy = match assigned_policy {
+            Some(policy) => policy,
+            None => {
+                embedded = match policy::load_embedded_policy() {
+                    Ok(policy) => policy,
+                    Err(_) => {
+                        return lexical_path_pending("embedded path policy could not be loaded");
+                    }
+                };
+                &embedded
+            }
         };
         let mut deny_rules = fs.deny.clone();
         for group_name in &profile.groups.include {

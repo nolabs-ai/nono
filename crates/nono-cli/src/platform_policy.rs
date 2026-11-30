@@ -441,6 +441,37 @@ pub(crate) fn refresh(state: &PlatformState) -> Result<Option<AssignmentClaims>>
     refresh_inner(state, true).map_err(RefreshFailure::error)
 }
 
+pub(crate) fn load_advisory_base() -> Result<profile::bundle::ManagedProfile> {
+    let Some(state) = platform_client::load_policy_state()? else {
+        return Err(NonoError::ProfileInheritance(
+            "'@platform' requires an enrolled device with a fresh advisory assignment".into(),
+        ));
+    };
+    let claims = refresh_inner(&state, false).map_err(RefreshFailure::error)?;
+    let assignment = claims
+        .as_ref()
+        .filter(|claims| claims.management_mode == "advisory")
+        .and_then(|claims| claims.policy.as_ref())
+        .ok_or_else(|| {
+            NonoError::ProfileInheritance(
+                "'@platform' requires advisory mode and a fresh verified platform assignment"
+                    .into(),
+            )
+        })?;
+    load_assigned_base(&state, assignment)
+}
+
+fn load_assigned_base(
+    state: &PlatformState,
+    assignment: &AssignedBundle,
+) -> Result<profile::bundle::ManagedProfile> {
+    let root = load(state)?
+        .trust_root
+        .ok_or_else(|| NonoError::ConfigParse("missing policy trust root".into()))?;
+    let (profile, policy) = profile::bundle::parse_sources(&policy_sources(assignment, &root)?)?;
+    Ok(profile::bundle::ManagedProfile { profile, policy })
+}
+
 pub(crate) fn cached(state: &PlatformState) -> Result<Option<AssignmentClaims>> {
     let cache = load(state)?;
     match (&cache.response, &cache.trust_root) {
@@ -571,20 +602,13 @@ fn prepare_start_inner(args: &mut SandboxArgs, silent: bool) -> Result<()> {
                         .into(),
                 )
             })?;
-        let root = load(&state)?
-            .trust_root
-            .ok_or_else(|| NonoError::ConfigParse("missing policy trust root".into()))?;
-        let (assigned, policy) = profile::bundle::parse_sources(&policy_sources(policy, &root)?)?;
+        let profile::bundle::ManagedProfile {
+            profile: assigned,
+            policy,
+        } = load_assigned_base(&state, policy)?;
         let local_name = args.profile.clone().unwrap_or_default();
-        let mut layered =
+        let layered =
             profile::load_profile_over_assigned(&local_name, &args.extends, &assigned, &policy)?;
-        if !layered.packs.is_empty() {
-            return Err(NonoError::ProfileParse(
-                "a local layer over the platform policy cannot depend on packs".into(),
-            ));
-        }
-        // Local hooks follow the same inert rule as delivered hooks.
-        profile::bundle::disable_hooks(&mut layered);
         session.policy_source = "platform+local".into();
         args.managed_profile = Some(profile::bundle::ManagedProfile {
             profile: layered,

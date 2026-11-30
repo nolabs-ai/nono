@@ -3465,15 +3465,19 @@ fn run_supervisor_loop_inner(
                         pfds[pty_base_idx + 3].revents,
                         "supervisor loop",
                     )
+                    && let Some(p) = pty.take()
                 {
-                    break;
+                    stop_pty_relay(p);
                 }
             }
             std::cmp::Ordering::Less => {
                 let err = std::io::Error::last_os_error();
                 if err.kind() != std::io::ErrorKind::Interrupted {
+                    // Keep supervising: the child's opens, mediated commands
+                    // and IPC requests wait on this loop. waitpid below still
+                    // ends it when the child exits.
                     warn!("poll() error in supervisor loop: {}", err);
-                    break;
+                    std::thread::sleep(Duration::from_millis(50));
                 }
             }
             std::cmp::Ordering::Equal => {}
@@ -3567,15 +3571,31 @@ fn run_supervisor_loop_inner(
         }
     }
 
-    // The loop stopped servicing notifications while the child may still run.
-    // Answer every pending approval first, or a process waiting on one would
-    // never return from its open and wait_for_child would never return.
+    // Reached only when the supervisor socket closed and nothing else needs
+    // this loop. Answer any decision still pending first, or a process
+    // waiting on one would never return from its open.
     if let Some(approvals) = approvals {
         approvals.complete_ready(config, &mut denials.fs);
         approvals.abandon_pending(config);
     }
     let status = wait_for_child(child)?;
     Ok((status, denials.fs, ipc_denials, denials.url))
+}
+
+/// Stop relaying a PTY whose I/O has failed while the session continues.
+///
+/// The child may still run after closing its terminal, and its opens,
+/// mediated commands and IPC requests still need the supervisor loop, so the
+/// loop keeps going without the relay. Hand the terminal back as final
+/// teardown would, and end the relay's claim on it so prompts raised off the
+/// supervisor thread stop waiting for a pause that will never come.
+#[cfg(target_os = "linux")]
+fn stop_pty_relay(pty: &mut crate::pty_proxy::PtyProxy) {
+    debug!("PTY relay stopped; supervising without it until the child exits");
+    pty.drain_master_output(timeouts::pty_drain_timeout());
+    pty.shutdown_attach_listener();
+    pty.release_terminal_for_prompt();
+    crate::relay_prompt_gate::release_relay();
 }
 
 /// Stops the mount mask watch when the session ends.

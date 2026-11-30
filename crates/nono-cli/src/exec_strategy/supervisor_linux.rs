@@ -165,6 +165,9 @@ pub(super) struct ConcurrentApprovals {
     results_rx: std::sync::mpsc::Receiver<ApprovalOutcome>,
     wake_rx: std::os::unix::net::UnixStream,
     wake_tx: Arc<std::os::unix::net::UnixStream>,
+    /// Set once pending decisions are abandoned; workers still deciding stop
+    /// contacting reviewers (see `with_approval_cancellation`).
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ConcurrentApprovals {
@@ -186,6 +189,7 @@ impl ConcurrentApprovals {
             results_rx,
             wake_rx,
             wake_tx: Arc::new(wake_tx),
+            cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
@@ -209,11 +213,14 @@ impl ConcurrentApprovals {
         let request = pending.request.clone();
         let results = self.results_tx.clone();
         let wake = Arc::clone(&self.wake_tx);
+        let cancelled = Arc::clone(&self.cancelled);
         let spawned = std::thread::Builder::new()
             .name("approval".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    backend.request_approval(&request)
+                    crate::approval_runtime::with_approval_cancellation(cancelled, || {
+                        backend.request_approval(&request)
+                    })
                 }))
                 .unwrap_or_else(|_| {
                     Err(NonoError::SandboxInit(
@@ -260,6 +267,10 @@ impl ConcurrentApprovals {
     /// supervisor answers it, so leaving one unanswered would hang that
     /// process; the audit record shows the request was never decided.
     pub(super) fn abandon_pending(&mut self, config: &SupervisorConfig<'_>) {
+        if self.pending.is_empty() {
+            return;
+        }
+        self.cancel_workers();
         for (_, pending) in self.pending.drain() {
             let _ = nono::sandbox::deny_notif(pending.notify_fd, pending.notif_id);
             let decision = ApprovalDecision::Denied {
@@ -271,6 +282,20 @@ impl ConcurrentApprovals {
                 debug!("Error auditing abandoned file-open approval: {}", e);
             }
         }
+    }
+}
+
+impl ConcurrentApprovals {
+    /// Tell workers still deciding that nobody will apply their decision.
+    fn cancel_workers(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for ConcurrentApprovals {
+    fn drop(&mut self) {
+        self.cancel_workers();
     }
 }
 
@@ -3849,6 +3874,48 @@ mod concurrent_approval_tests {
         complete_all(&mut approvals, &config, &mut denials);
         assert_eq!(denials.len(), 1);
         assert!(matches!(denials[0].reason, DenialReason::BackendError));
+    }
+
+    /// Reports, once released, whether its caller had cancelled it.
+    #[derive(Default)]
+    struct CancellationProbe {
+        gate: GatedBackend,
+        saw_cancelled: StdMutex<Option<std::sync::mpsc::Sender<bool>>>,
+    }
+
+    impl ApprovalBackend for CancellationProbe {
+        fn request_approval(
+            &self,
+            request: &nono::supervisor::ApprovalRequest,
+        ) -> Result<ApprovalDecision> {
+            let decision = self.gate.request_approval(request);
+            if let Some(tx) = self.saw_cancelled.lock().expect("probe lock").as_ref() {
+                let _ = tx.send(crate::approval_runtime::approval_cancelled());
+            }
+            decision
+        }
+        fn backend_name(&self) -> &str {
+            "test-cancellation"
+        }
+    }
+
+    #[test]
+    fn abandoning_cancels_workers_still_deciding() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let backend = Arc::new(CancellationProbe {
+            saw_cancelled: StdMutex::new(Some(tx)),
+            ..CancellationProbe::default()
+        });
+        let config = config(backend.as_ref());
+        let mut approvals =
+            ConcurrentApprovals::new(backend.clone()).expect("concurrent approvals");
+        assert!(approvals.submit(pending(1)).is_ok());
+        approvals.abandon_pending(&config);
+        backend.gate.release();
+        let saw_cancelled = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker finished");
+        assert!(saw_cancelled, "the worker was not told to stop");
     }
 
     #[test]

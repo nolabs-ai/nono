@@ -271,11 +271,12 @@ fn pending_webhook_approval_does_not_stall_other_opens() {
         ),
     );
     let script = format!(
-        r#"( cat '{outside}' >/dev/null 2>&1 ) &
+        r#"cat '{outside}' >/dev/null 2>&1 &
+pending=$!
 for i in $(seq 1 400); do [ -e '{holding}' ] && break; sleep 0.05; done
 [ -e '{holding}' ] || exit 3
 echo during > '{during}' && cat '{during}' >/dev/null && : > '{release}'
-wait"#,
+if wait "$pending"; then echo "the denied open succeeded" >&2; exit 4; fi"#,
         outside = outside.display(),
         holding = holding.display(),
         during = workspace.join("during").display(),

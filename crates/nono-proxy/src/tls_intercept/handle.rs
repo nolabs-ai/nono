@@ -520,22 +520,16 @@ pub(crate) async fn select_intercept_route<'a>(
     let mut endpoint_approvals: Vec<crate::endpoint_approval::PendingApproval<'_>> = Vec::new();
     let mut credential_approvals: Vec<crate::endpoint_approval::PendingApproval<'_>> = Vec::new();
     // The catch-all exemption for ambiguous paths is decided per route, but
-    // the selected route decides which credentials are forwarded (a managed
-    // credential, or the phantoms it redeems). If an eligible route that
-    // forwards credentials refuses this path as ambiguous, a different
-    // reading of the path could have selected it, so the exemption must not
-    // let a sibling forward credentials instead. Enforced at selection below;
-    // every route keeps its own endpoint decision.
-    let forwards_credentials = |route: &crate::route::LoadedRoute| {
-        route.requires_managed_credential || !route.redeem_phantoms.is_empty()
-    };
-    let credential_selection_depends_on_path = candidates.iter().any(|(_, route)| {
-        forwards_credentials(route)
-            && request
-                .websocket_path
-                .is_none_or(|upgrade_path| route.upgrade_rules.matches(upgrade_path))
-            && route.endpoint_policy.refuses_ambiguous_path(method, path)
-    });
+    // which route is selected decides everything forwarded with the request:
+    // a managed credential, redeemed phantoms, approvals, rate limits. A
+    // route that refuses this path as ambiguous might match under another
+    // reading of it and change that selection, whether or not it forwards a
+    // credential itself. So the exemption holds only when no route on this
+    // upstream refuses the path; otherwise every endpoint-constrained route
+    // refuses it, exactly as before the exemption existed.
+    let path_refused_as_ambiguous = candidates
+        .iter()
+        .any(|(_, route)| route.endpoint_policy.refuses_ambiguous_path(method, path));
     for (prefix, route) in &candidates {
         if request
             .websocket_path
@@ -563,13 +557,18 @@ pub(crate) async fn select_intercept_route<'a>(
             .operation
             .filter(|_| resolves_operation)
             .map(|op| op.protocol.as_str());
-        match route
-            .endpoint_policy
-            .evaluate_request(&crate::config::EndpointRequest {
-                method,
-                path,
-                operation: operation_name,
-            }) {
+        let outcome = if path_refused_as_ambiguous {
+            crate::config::CompiledEndpointPolicy::ambiguous_path_denial()
+        } else {
+            route
+                .endpoint_policy
+                .evaluate_request(&crate::config::EndpointRequest {
+                    method,
+                    path,
+                    operation: operation_name,
+                })
+        };
+        match outcome {
             EndpointPolicyOutcome::Allow { rule_label } => {
                 audit::log_l7_policy_decision(
                     audit_log,
@@ -738,28 +737,6 @@ pub(crate) async fn select_intercept_route<'a>(
             &reason,
         );
         return RouteSelection::Rejected(403);
-    }
-
-    // Routes matched here admitted an ambiguous path only through the
-    // catch-all exemption. They still authorize the request, but when
-    // credential selection depends on the path none of them may forward
-    // credentials: selection falls back as if they had not matched.
-    if credential_selection_depends_on_path {
-        if !matched_cred.is_empty()
-            || matched_passthrough
-                .iter()
-                .any(|(_, r)| forwards_credentials(r))
-        {
-            warn!(
-                "tls_intercept: ambiguous path {} {} on {}:{} could select a different \
-                 credential route under another reading; not forwarding credentials \
-                 from catch-all endpoint routes",
-                method, path, host, port
-            );
-        }
-        matched_cred.clear();
-        credential_approvals.clear();
-        matched_passthrough.retain(|(_, route)| !forwards_credentials(route));
     }
 
     // Ambiguity applies only to credential-injection routes within the active
@@ -3016,71 +2993,112 @@ mod tests {
         }
     }
 
-    /// #1956 review: a route that redeems phantoms forwards a real credential
-    /// without a managed one, so it counts for the ambiguous-path guard.
+    /// A managed-credential route with no endpoint rules.
+    fn no_rule_cred_route(prefix: &str) -> crate::config::RouteConfig {
+        crate::config::RouteConfig {
+            endpoint_rules: Vec::new(),
+            ..cred_route(prefix, "/unused")
+        }
+    }
+
+    fn catch_all_policy_rule() -> crate::config::EndpointPolicyRule {
+        crate::config::EndpointPolicyRule {
+            method: "GET".to_string(),
+            path: "/**".into(),
+            backend: None,
+            reason: None,
+            timeout_secs: None,
+            operations: None,
+        }
+    }
+
+    const AMBIGUOUS_REPOS_PATH: &str = "/other%2f..%2frepos%2fx";
+
+    async fn select_ambiguous<'a>(store: &'a RouteStore) -> RouteSelection<'a> {
+        let request = req("GET", AMBIGUOUS_REPOS_PATH);
+        select_intercept_route(store, "example.com", 443, request, None, None).await
+    }
+
+    /// #1956 review: a sibling that refuses the ambiguous path restores the
+    /// pre-exemption outcome for every route, whatever the sibling forwards.
+    /// A path-specific route that redeems nothing can still win selection for
+    /// a clean path, so dropping it must not let a `/**` sibling redeem.
     #[tokio::test]
-    async fn select_intercept_route_ambiguous_path_does_not_switch_phantom_redemption() {
-        let routes = vec![
-            passthrough_route("all", "/**", &["broad-token"]),
-            passthrough_route("repos", "/repos/**", &["repos-token"]),
-        ];
-        let store = RouteStore::load(&routes).await.unwrap();
-        let request = req("GET", "/other%2f..%2frepos%2fx");
-        match select_intercept_route(&store, "example.com", 443, request, None, None).await {
-            RouteSelection::Selected(Some(selected)) => assert!(
-                selected.route.redeem_phantoms.is_empty(),
-                "ambiguous path must not redeem phantoms, selected route '{}'",
-                selected.id
-            ),
-            // Still authorized by the `/**` route: forwarded without credentials.
-            RouteSelection::Selected(None) => {}
-            RouteSelection::Rejected(status) => {
-                panic!("the /** route authorizes the request, got {status}")
-            }
+    async fn select_intercept_route_ambiguous_path_refused_by_any_sibling_denies() {
+        for (specific_redeem, broad_redeem) in [
+            (&["repos-token"][..], &["broad-token"][..]),
+            (&[][..], &["broad-token"][..]),
+            (&[][..], &[][..]),
+        ] {
+            let routes = vec![
+                passthrough_route("repos", "/repos/**", specific_redeem),
+                passthrough_route("all", "/**", broad_redeem),
+            ];
+            let store = RouteStore::load(&routes).await.unwrap();
+            assert!(
+                matches!(
+                    select_ambiguous(&store).await,
+                    RouteSelection::Rejected(403)
+                ),
+                "specific={specific_redeem:?} broad={broad_redeem:?}"
+            );
         }
 
-        // A lone phantom-redeeming catch-all has no selection to change.
+        // An explicit `/**` allow beside a path-specific credential route
+        // refuses the path, as an explicit policy did before the exemption.
+        let mut explicit = passthrough_route("explicit", "/unused", &[]);
+        explicit.endpoint_rules = Vec::new();
+        explicit.endpoint_policy = Some(crate::config::EndpointPolicyConfig {
+            allow: vec![catch_all_policy_rule()],
+            ..crate::config::EndpointPolicyConfig::default()
+        });
+        let routes = vec![cred_route("repos", "/repos/**"), explicit];
+        let store = RouteStore::load(&routes).await.unwrap();
+        assert!(matches!(
+            select_ambiguous(&store).await,
+            RouteSelection::Rejected(403)
+        ));
+
+        // A lone catch-all route has no selection to change: admitted.
         let routes = vec![passthrough_route("all", "/**", &["broad-token"])];
         let store = RouteStore::load(&routes).await.unwrap();
-        let request = req("GET", "/other%2f..%2frepos%2fx");
-        match select_intercept_route(&store, "example.com", 443, request, None, None).await {
+        match select_ambiguous(&store).await {
             RouteSelection::Selected(Some(selected)) => assert_eq!(selected.id, "all"),
             _ => panic!("a lone /** route must admit the ambiguous path"),
         }
     }
 
-    /// #1956 review: the guard withholds credentials; it must not turn a
-    /// request an independent credential-less route allows into a 403.
+    /// #1956 review: a `/**` approval on a managed route must not be skipped.
+    /// With a path-specific sibling refusing the path, the approval route
+    /// hard-denies (as before the exemption) instead of being dropped in
+    /// favour of a no-rule route's credential without a prompt.
     #[tokio::test]
-    async fn select_intercept_route_ambiguous_path_guard_keeps_passthrough_allow() {
-        let mut explicit = passthrough_route("explicit", "/unused", &[]);
-        explicit.endpoint_rules = Vec::new();
-        explicit.endpoint_policy = Some(crate::config::EndpointPolicyConfig {
-            allow: vec![crate::config::EndpointPolicyRule {
-                method: "GET".to_string(),
-                path: "/**".into(),
+    async fn select_intercept_route_ambiguous_path_does_not_skip_approval_for_fallback() {
+        let mut approve = no_rule_cred_route("approve");
+        approve.endpoint_policy = Some(crate::config::EndpointPolicyConfig {
+            default: crate::config::EndpointPolicyDefault {
+                decision: crate::config::EndpointPolicyDecision::Allow,
                 backend: None,
-                reason: None,
                 timeout_secs: None,
-                operations: None,
-            }],
+            },
+            approve: vec![catch_all_policy_rule()],
             ..crate::config::EndpointPolicyConfig::default()
         });
-        for open in [passthrough_route("open", "/**", &[]), explicit] {
-            let open_id = open.prefix.clone();
-            let routes = vec![cred_route("repos", "/repos/**"), open];
-            let store = RouteStore::load(&routes).await.unwrap();
-            let request = req("GET", "/other%2f..%2frepos%2fx");
-            match select_intercept_route(&store, "example.com", 443, request, None, None).await {
-                RouteSelection::Selected(Some(selected)) => assert_eq!(selected.id, open_id),
-                RouteSelection::Selected(None) => {
-                    panic!("'{open_id}' must be selected for the ambiguous path")
-                }
-                RouteSelection::Rejected(status) => {
-                    panic!("'{open_id}' allows the request, got {status}")
-                }
-            }
-        }
+        let routes = vec![
+            cred_route("repos", "/repos/**"),
+            approve,
+            no_rule_cred_route("fallback"),
+        ];
+        let store = RouteStore::load(&routes).await.unwrap();
+        // A backend that would grant: the denial must not depend on a prompt,
+        // and no credential may be selected even if one were answered.
+        let registry = decision_registry(|| Ok(nono::ApprovalDecision::Granted));
+        let request = req("GET", AMBIGUOUS_REPOS_PATH);
+        assert!(matches!(
+            select_intercept_route(&store, "example.com", 443, request, None, Some(&registry))
+                .await,
+            RouteSelection::Rejected(403)
+        ));
     }
 
     /// Regression test: a sibling route's legacy default-deny must not

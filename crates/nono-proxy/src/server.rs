@@ -2640,6 +2640,7 @@ async fn enforce_forward_http_endpoint_rules(
 
     let mut has_endpoint_only_route = false;
     let mut endpoint_authorized = false;
+    let mut ambiguous_path_refused = false;
     for (prefix, route) in &candidates {
         if route.endpoint_policy.allows_all_without_l7() {
             // Catch-all route for this host: no L7 constraint.
@@ -2671,6 +2672,8 @@ async fn enforce_forward_http_endpoint_rules(
                 if !route.endpoint_policy.is_explicit() {
                     if !route.requires_managed_credential {
                         has_endpoint_only_route = true;
+                        ambiguous_path_refused |=
+                            rule_label == crate::config::AMBIGUOUS_PATH_RULE_LABEL;
                     }
                     continue;
                 }
@@ -2689,8 +2692,12 @@ async fn enforce_forward_http_endpoint_rules(
     // `select_intercept_route`).
     if has_endpoint_only_route && !endpoint_authorized {
         let reason = format!(
-            "endpoint rules denied {} {}: no rule matched on {}:{}",
-            method, path, host, port
+            "endpoint rules denied {} {}: {} on {}:{}",
+            method,
+            path,
+            crate::config::endpoint_rules_denial_cause(ambiguous_path_refused),
+            host,
+            port
         );
         log_forward_endpoint_denial(state, host, port, None, &reason).await;
         return true;

@@ -372,6 +372,12 @@ pub struct SupervisorConfig<'a> {
     pub deny_paths: &'a [std::path::PathBuf],
     /// Backend for approval decisions (terminal prompt, webhook, policy engine)
     pub approval_backend: &'a dyn ApprovalBackend,
+    /// The same backend as `approval_backend`, present only when it may decide
+    /// several requests at once. The Linux supervisor then decides file-open
+    /// approvals on worker threads, so one slow decision does not stall every
+    /// other trapped open in the sandbox.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub concurrent_approval_backend: Option<Arc<dyn ApprovalBackend>>,
     /// Session identifier used for audit correlation.
     pub session_id: &'a str,
     /// Whether the launching terminal should be attached immediately.
@@ -3128,7 +3134,22 @@ fn run_supervisor_loop(
 ) -> Result<SupervisorLoopResult> {
     let mut network_throttle =
         supervisor_linux::NetworkDenialThrottle::new(config.network_denial_audit);
-    let result = run_supervisor_loop_inner(
+    // Without a wake socket, file-open approvals are decided on this thread
+    // as before: slower for the sandbox, but no decision is lost.
+    let mut approvals = config
+        .concurrent_approval_backend
+        .as_ref()
+        .filter(|_| seccomp_fd.is_some() || proxy_seccomp_fd.is_some())
+        .and_then(|backend| {
+            match supervisor_linux::ConcurrentApprovals::new(Arc::clone(backend)) {
+                Ok(approvals) => Some(approvals),
+                Err(e) => {
+                    warn!("Deciding file-open approvals serially: {}", e);
+                    None
+                }
+            }
+        });
+    let mut result = run_supervisor_loop_inner(
         child,
         sock,
         config,
@@ -3141,7 +3162,18 @@ fn run_supervisor_loop(
         url_listener,
         killed_by_timeout,
         &mut network_throttle,
+        approvals.as_mut(),
     );
+    // Decisions that arrived after the last loop iteration are still recorded
+    // and audited; any still pending are denied and audited as abandoned.
+    if let Some(approvals) = approvals.as_mut() {
+        let mut late_denials = Vec::new();
+        approvals.complete_ready(config, &mut late_denials);
+        approvals.abandon_pending(config);
+        if let Ok((_, denials, _, _)) = result.as_mut() {
+            denials.extend(late_denials);
+        }
+    }
     // The loop has several exits (orphan reaping, startup timeout, errors), so
     // report denials that were enforced but not individually recorded here,
     // where every exit passes, rather than at any one of them.
@@ -3164,6 +3196,7 @@ fn run_supervisor_loop_inner(
     url_listener: Option<&SupervisorListener>,
     killed_by_timeout: &mut bool,
     network_throttle: &mut supervisor_linux::NetworkDenialThrottle,
+    mut approvals: Option<&mut supervisor_linux::ConcurrentApprovals>,
 ) -> Result<SupervisorLoopResult> {
     struct LoopTimer {
         start: Instant,
@@ -3263,6 +3296,14 @@ fn run_supervisor_loop_inner(
             });
             idx
         });
+        // Only wakes poll(); finished decisions are applied below, every pass.
+        if let Some(approvals) = approvals.as_deref() {
+            pfds.push(libc::pollfd {
+                fd: approvals.wake_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
         let pty_base_idx = pfds.len();
         let (pty_master, pty_client, pty_attach, pty_resize) =
             pty.as_ref().map_or((-1, -1, -1, -1), |p| p.poll_fds());
@@ -3353,6 +3394,7 @@ fn run_supervisor_loop_inner(
                             trust_interceptor: trust_interceptor.as_mut(),
                             pty: pty.as_deref_mut(),
                             unix_socket_decisions: &mut unix_socket_decisions,
+                            approvals: approvals.as_deref_mut(),
                         },
                     )
                 {
@@ -3373,6 +3415,7 @@ fn run_supervisor_loop_inner(
                             trust_interceptor: trust_interceptor.as_mut(),
                             pty: pty.as_deref_mut(),
                             unix_socket_decisions: &mut unix_socket_decisions,
+                            approvals: approvals.as_deref_mut(),
                         },
                         &mut *network_throttle,
                         &mut ipc_denials,
@@ -3434,6 +3477,10 @@ fn run_supervisor_loop_inner(
                 }
             }
             std::cmp::Ordering::Equal => {}
+        }
+
+        if let Some(approvals) = approvals.as_deref_mut() {
+            approvals.complete_ready(config, &mut denials.fs);
         }
 
         let pause_requested = drain_pause_pipe();
@@ -3520,6 +3567,13 @@ fn run_supervisor_loop_inner(
         }
     }
 
+    // The loop stopped servicing notifications while the child may still run.
+    // Answer every pending approval first, or a process waiting on one would
+    // never return from its open and wait_for_child would never return.
+    if let Some(approvals) = approvals {
+        approvals.complete_ready(config, &mut denials.fs);
+        approvals.abandon_pending(config);
+    }
     let status = wait_for_child(child)?;
     Ok((status, denials.fs, ipc_denials, denials.url))
 }
@@ -5875,6 +5929,7 @@ mod tests {
             protected_roots: &[],
             deny_paths: &[],
             approval_backend: &backend,
+            concurrent_approval_backend: None,
             session_id: "test-session",
             attach_initial_client: false,
             detach_sequence: None,
@@ -6008,6 +6063,7 @@ mod tests {
             protected_roots: &[],
             deny_paths: &[],
             approval_backend: &backend,
+            concurrent_approval_backend: None,
             session_id: "test-proxy-v4",
             attach_initial_client: false,
             detach_sequence: None,
@@ -6107,6 +6163,7 @@ mod tests {
             protected_roots: &[],
             deny_paths: &[],
             approval_backend: &TestDenyBackend,
+            concurrent_approval_backend: None,
             session_id: "test",
             attach_initial_client: false,
             detach_sequence: None,
@@ -6237,6 +6294,7 @@ mod tests {
             protected_roots: &[],
             deny_paths: &[],
             approval_backend: &backend,
+            concurrent_approval_backend: None,
             session_id: "test",
             attach_initial_client: false,
             detach_sequence: None,
@@ -6296,6 +6354,7 @@ mod tests {
             protected_roots: &[],
             deny_paths: &[],
             approval_backend: &backend,
+            concurrent_approval_backend: None,
             session_id: "test",
             attach_initial_client: false,
             detach_sequence: None,
@@ -6371,6 +6430,7 @@ mod tests {
             protected_roots: &[],
             deny_paths: &[],
             approval_backend: &backend,
+            concurrent_approval_backend: None,
             session_id: "test",
             attach_initial_client: false,
             detach_sequence: None,
@@ -6407,6 +6467,7 @@ mod tests {
             protected_roots: &[],
             deny_paths: &[],
             approval_backend: &backend,
+            concurrent_approval_backend: None,
             session_id: "test",
             attach_initial_client: false,
             detach_sequence: None,
@@ -6462,6 +6523,7 @@ mod tests {
             protected_roots: &[],
             deny_paths: &[],
             approval_backend: &backend,
+            concurrent_approval_backend: None,
             session_id: "test",
             attach_initial_client: false,
             detach_sequence: None,
@@ -6622,6 +6684,7 @@ mod tests {
             protected_roots: &[],
             deny_paths: &[],
             approval_backend: &backend,
+            concurrent_approval_backend: None,
             session_id: "test",
             attach_initial_client: false,
             detach_sequence: None,
@@ -6686,6 +6749,7 @@ mod tests {
             protected_roots: &[],
             deny_paths: &[],
             approval_backend: &backend,
+            concurrent_approval_backend: None,
             session_id: "test",
             attach_initial_client: false,
             detach_sequence: None,
@@ -6739,6 +6803,7 @@ mod tests {
             protected_roots: &[],
             deny_paths: &[],
             approval_backend: &backend,
+            concurrent_approval_backend: None,
             session_id: "test",
             attach_initial_client: false,
             detach_sequence: None,
@@ -6811,6 +6876,7 @@ mod tests {
             protected_roots: &[],
             deny_paths: &[],
             approval_backend: &backend,
+            concurrent_approval_backend: None,
             session_id: "test",
             attach_initial_client: false,
             detach_sequence: None,

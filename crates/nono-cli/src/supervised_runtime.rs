@@ -43,6 +43,10 @@ pub(crate) struct SupervisedRuntimeContext<'a> {
     /// resolved from the profile `security.approval_backends`. `None` falls
     /// back to the terminal in local/advisory mode and denies in enforced mode.
     pub(crate) approval_backend: Option<Arc<dyn nono::ApprovalBackend>>,
+    /// Whether `approval_backend` may decide several requests at once (it
+    /// cannot reach the terminal prompt). See
+    /// [`crate::approval_runtime::supervised_backend_is_concurrent`].
+    pub(crate) concurrent_approvals: bool,
     /// Budget for recording denied network syscalls individually.
     #[cfg(target_os = "linux")]
     pub(crate) network_denial_audit: crate::profile::NetworkDenialAuditLimits,
@@ -237,6 +241,7 @@ pub(crate) fn execute_supervised_runtime(ctx: SupervisedRuntimeContext<'_>) -> R
         audit_signer,
         redaction_policy,
         approval_backend: configured_approval_backend,
+        concurrent_approvals,
         #[cfg(target_os = "linux")]
         network_denial_audit,
         silent,
@@ -374,6 +379,10 @@ pub(crate) fn execute_supervised_runtime(ctx: SupervisedRuntimeContext<'_>) -> R
         protected_roots: protected_roots.as_paths(),
         deny_paths: &supervisor_deny_paths,
         approval_backend,
+        concurrent_approval_backend: configured_approval_backend
+            .as_ref()
+            .filter(|_| concurrent_approvals)
+            .map(Arc::clone),
         session_id: &supervisor_session_id,
         attach_initial_client: !session.detached_start,
         detach_sequence: session.detach_sequence.as_deref(),

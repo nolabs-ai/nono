@@ -123,6 +123,155 @@ pub(super) struct SeccompNotificationState<'a> {
     pub(super) trust_interceptor: Option<&'a mut TrustInterceptor>,
     pub(super) pty: Option<&'a mut crate::pty_proxy::PtyProxy>,
     pub(super) unix_socket_decisions: &'a mut UnixSocketSessionDecisions,
+    /// Present when the approval backend can decide concurrently: file-open
+    /// approvals are then decided on worker threads instead of this one.
+    pub(super) approvals: Option<&'a mut ConcurrentApprovals>,
+}
+
+/// Most file-open approvals decided on worker threads at once. Past this, new
+/// requests are denied: deciding them on the supervisor thread instead would
+/// stall every other trapped open again.
+pub(super) const MAX_CONCURRENT_APPROVALS: usize = 64;
+
+/// A file-open approval sent to the backend. Everything needed to act on the
+/// decision stays here, on the supervisor thread; a worker only gets a copy of
+/// the request.
+struct PendingFsApproval {
+    notify_fd: std::os::fd::RawFd,
+    notif_id: u64,
+    path: std::path::PathBuf,
+    canonicalized: std::path::PathBuf,
+    access: AccessMode,
+    procfs_context: ProcfsAccessContext,
+    verified_digest: Option<String>,
+    request: nono::supervisor::ApprovalRequest,
+    decision_started: Instant,
+}
+
+type ApprovalOutcome = (u64, Result<ApprovalDecision>);
+
+/// File-open approvals decided off the supervisor thread.
+///
+/// Only the backend call runs on a worker. The worker sends its result over a
+/// channel and wakes the supervisor's `poll()` through a socket pair; the
+/// supervisor thread then records, audits and acts on it in
+/// [`finish_fs_approval`], exactly as for a synchronous decision. Workers never
+/// touch the seccomp notify fd.
+pub(super) struct ConcurrentApprovals {
+    backend: Arc<dyn ApprovalBackend>,
+    pending: std::collections::HashMap<u64, PendingFsApproval>,
+    next_ticket: u64,
+    results_tx: std::sync::mpsc::Sender<ApprovalOutcome>,
+    results_rx: std::sync::mpsc::Receiver<ApprovalOutcome>,
+    wake_rx: std::os::unix::net::UnixStream,
+    wake_tx: Arc<std::os::unix::net::UnixStream>,
+}
+
+impl ConcurrentApprovals {
+    pub(super) fn new(backend: Arc<dyn ApprovalBackend>) -> Result<Self> {
+        let wake_error =
+            |e: std::io::Error| NonoError::SandboxInit(format!("approval wake socket: {e}"));
+        let (wake_rx, wake_tx) = std::os::unix::net::UnixStream::pair().map_err(wake_error)?;
+        // Neither end may block: the supervisor drains whatever is there, and
+        // a worker facing a full buffer can skip its byte because a wake-up is
+        // already queued.
+        wake_rx.set_nonblocking(true).map_err(wake_error)?;
+        wake_tx.set_nonblocking(true).map_err(wake_error)?;
+        let (results_tx, results_rx) = std::sync::mpsc::channel();
+        Ok(Self {
+            backend,
+            pending: std::collections::HashMap::new(),
+            next_ticket: 0,
+            results_tx,
+            results_rx,
+            wake_rx,
+            wake_tx: Arc::new(wake_tx),
+        })
+    }
+
+    /// Readable when a worker has finished; poll it to apply decisions promptly.
+    pub(super) fn wake_fd(&self) -> std::os::fd::RawFd {
+        self.wake_rx.as_raw_fd()
+    }
+
+    /// Decide `pending` on a worker thread. Gives it back when the in-flight
+    /// cap is reached or no worker can start; the caller must then deny it.
+    fn submit(
+        &mut self,
+        pending: Box<PendingFsApproval>,
+    ) -> std::result::Result<(), Box<PendingFsApproval>> {
+        if self.pending.len() >= MAX_CONCURRENT_APPROVALS {
+            return Err(pending);
+        }
+        let ticket = self.next_ticket;
+        self.next_ticket = self.next_ticket.wrapping_add(1);
+        let backend = Arc::clone(&self.backend);
+        let request = pending.request.clone();
+        let results = self.results_tx.clone();
+        let wake = Arc::clone(&self.wake_tx);
+        let spawned = std::thread::Builder::new()
+            .name("approval".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    backend.request_approval(&request)
+                }))
+                .unwrap_or_else(|_| {
+                    Err(NonoError::SandboxInit(
+                        "approval worker panicked".to_string(),
+                    ))
+                });
+                // Both fail only once the supervisor has gone, and then no
+                // one is left to apply the decision.
+                let _ = results.send((ticket, result));
+                let _ = std::io::Write::write(&mut &*wake, &[1]);
+            });
+        match spawned {
+            Ok(_) => {
+                self.pending.insert(ticket, *pending);
+                Ok(())
+            }
+            Err(e) => {
+                warn!("Cannot start approval worker: {}", e);
+                Err(pending)
+            }
+        }
+    }
+
+    /// Apply every decision that has arrived. Supervisor thread only.
+    pub(super) fn complete_ready(
+        &mut self,
+        config: &SupervisorConfig<'_>,
+        denials: &mut Vec<DenialRecord>,
+    ) {
+        let mut buf = [0u8; 64];
+        while matches!(std::io::Read::read(&mut &self.wake_rx, &mut buf), Ok(n) if n > 0) {}
+        while let Ok((ticket, result)) = self.results_rx.try_recv() {
+            let Some(pending) = self.pending.remove(&ticket) else {
+                continue;
+            };
+            if let Err(e) = finish_fs_approval(config, denials, pending, result) {
+                debug!("Error completing file-open approval: {}", e);
+            }
+        }
+    }
+
+    /// Deny and audit every decision still pending, for when the supervisor
+    /// stops servicing notifications. A trapped open waits until the
+    /// supervisor answers it, so leaving one unanswered would hang that
+    /// process; the audit record shows the request was never decided.
+    pub(super) fn abandon_pending(&mut self, config: &SupervisorConfig<'_>) {
+        for (_, pending) in self.pending.drain() {
+            let _ = nono::sandbox::deny_notif(pending.notify_fd, pending.notif_id);
+            let decision = ApprovalDecision::Denied {
+                reason: "session ended before a decision".to_string(),
+            };
+            if let Err(e) =
+                record_capability_audit(config, pending.request, pending.decision_started, decision)
+            {
+                debug!("Error auditing abandoned file-open approval: {}", e);
+            }
+        }
+    }
 }
 
 /// Session-scoped answers to unix socket approvals, keyed by canonical path and operation.
@@ -264,6 +413,7 @@ fn handle_received_filesystem_notification(
         mut trust_interceptor,
         pty,
         unix_socket_decisions: _,
+        approvals,
     } = state;
 
     // 1. Receive the notification
@@ -679,9 +829,68 @@ fn handle_received_filesystem_notification(
         child_pid: child.as_raw() as u32,
         session_id: config.session_id.to_string(),
     };
-    let decision_started: Instant = Instant::now();
+    let pending = PendingFsApproval {
+        notify_fd,
+        notif_id: notif.id,
+        path,
+        canonicalized,
+        access,
+        procfs_context,
+        verified_digest,
+        request,
+        decision_started: Instant::now(),
+    };
 
-    let decision = match super::request_approval_with_relay(config, &request, child, pty) {
+    // A backend that can decide concurrently answers on a worker thread, so
+    // the supervisor keeps servicing every other notification meanwhile.
+    if let Some(approvals) = approvals {
+        if let Err(pending) = approvals.submit(Box::new(pending)) {
+            debug!(
+                "Seccomp: {} approvals already in flight; denying {}",
+                MAX_CONCURRENT_APPROVALS,
+                pending.canonicalized.display()
+            );
+            record_denial(
+                denials,
+                DenialRecord {
+                    path: pending.canonicalized,
+                    access: pending.access,
+                    reason: DenialReason::RateLimited,
+                },
+            );
+            let _ = deny_notif(notify_fd, pending.notif_id);
+        }
+        return Ok(());
+    }
+
+    let decision = super::request_approval_with_relay(config, &pending.request, child, pty);
+    finish_fs_approval(config, denials, pending, decision)
+}
+
+/// Record, audit and act on the backend's answer to a file-open approval.
+///
+/// Runs on the supervisor thread for both synchronous and concurrent
+/// decisions, so a decision is applied the same way however it was reached.
+fn finish_fs_approval(
+    config: &SupervisorConfig<'_>,
+    denials: &mut Vec<DenialRecord>,
+    pending: PendingFsApproval,
+    decision: Result<ApprovalDecision>,
+) -> Result<()> {
+    use nono::sandbox::{deny_notif, inject_fd, notif_id_valid, respond_notif_errno};
+    let PendingFsApproval {
+        notify_fd,
+        notif_id,
+        path,
+        canonicalized,
+        access,
+        procfs_context,
+        verified_digest,
+        request,
+        decision_started,
+    } = pending;
+
+    let decision = match decision {
         Ok(d) => {
             if d.is_denied() {
                 record_denial(
@@ -708,7 +917,7 @@ fn handle_received_filesystem_notification(
             let decision = ApprovalDecision::Denied {
                 reason: format!("Approval backend error: {e}"),
             };
-            let deny_result = deny_notif(notify_fd, notif.id);
+            let deny_result = deny_notif(notify_fd, notif_id);
             let audit_result = record_capability_audit(config, request, decision_started, decision);
             deny_result?;
             audit_result?;
@@ -718,12 +927,12 @@ fn handle_received_filesystem_notification(
     if let Err(audit_error) =
         record_capability_audit(config, request, decision_started, decision.clone())
     {
-        let _ = deny_notif(notify_fd, notif.id);
+        let _ = deny_notif(notify_fd, notif_id);
         return Err(audit_error);
     }
 
     // 9. Second TOCTOU check before acting on the decision
-    if !notif_id_valid(notify_fd, notif.id)? {
+    if !notif_id_valid(notify_fd, notif_id)? {
         debug!("Seccomp notification expired (second TOCTOU check)");
         return Ok(());
     }
@@ -740,13 +949,13 @@ fn handle_received_filesystem_notification(
             Some(procfs_context),
         ) {
             Ok(file) => {
-                if let Err(e) = inject_fd(notify_fd, notif.id, file.as_raw_fd()) {
+                if let Err(e) = inject_fd(notify_fd, notif_id, file.as_raw_fd()) {
                     debug!(
                         "inject_fd failed for approved path {}: {}",
                         canonicalized.display(),
                         e
                     );
-                    let _ = deny_notif(notify_fd, notif.id);
+                    let _ = deny_notif(notify_fd, notif_id);
                 }
             }
             Err(e) => {
@@ -756,14 +965,14 @@ fn handle_received_filesystem_notification(
                     e
                 );
                 if e.is_policy_blocked() {
-                    let _ = deny_notif(notify_fd, notif.id);
+                    let _ = deny_notif(notify_fd, notif_id);
                 } else {
-                    let _ = respond_notif_errno(notify_fd, notif.id, e.errno());
+                    let _ = respond_notif_errno(notify_fd, notif_id, e.errno());
                 }
             }
         }
     } else {
-        let _ = deny_notif(notify_fd, notif.id);
+        let _ = deny_notif(notify_fd, notif_id);
     }
 
     Ok(())
@@ -2165,6 +2374,7 @@ mod tests {
                 protected_roots: &[],
                 deny_paths: &[],
                 approval_backend: backend,
+                concurrent_approval_backend: None,
                 session_id: "test-net-decision",
                 attach_initial_client: false,
                 detach_sequence: None,
@@ -3465,5 +3675,199 @@ mod proc_task_comm_tests {
         assert!(proc_comm_notify_allows_access(AccessMode::Write));
         assert!(proc_comm_notify_allows_access(AccessMode::ReadWrite));
         assert!(!proc_comm_notify_allows_access(AccessMode::Read));
+    }
+}
+
+#[cfg(test)]
+mod concurrent_approval_tests {
+    use super::*;
+    use std::sync::{Condvar, Mutex as StdMutex};
+    use std::time::Duration;
+
+    /// Answers once released, so tests control how many decisions are pending.
+    #[derive(Default)]
+    struct GatedBackend {
+        released: StdMutex<bool>,
+        gate: Condvar,
+    }
+
+    impl GatedBackend {
+        fn release(&self) {
+            *self.released.lock().expect("gate lock") = true;
+            self.gate.notify_all();
+        }
+    }
+
+    impl ApprovalBackend for GatedBackend {
+        fn request_approval(
+            &self,
+            _: &nono::supervisor::ApprovalRequest,
+        ) -> Result<ApprovalDecision> {
+            let mut released = self.released.lock().expect("gate lock");
+            while !*released {
+                released = self.gate.wait(released).expect("gate wait");
+            }
+            Ok(ApprovalDecision::Denied {
+                reason: "test".to_string(),
+            })
+        }
+        fn backend_name(&self) -> &str {
+            "test-gated"
+        }
+    }
+
+    struct PanickingBackend;
+
+    impl ApprovalBackend for PanickingBackend {
+        fn request_approval(
+            &self,
+            _: &nono::supervisor::ApprovalRequest,
+        ) -> Result<ApprovalDecision> {
+            panic!("backend failure under test");
+        }
+        fn backend_name(&self) -> &str {
+            "test-panic"
+        }
+    }
+
+    fn config(backend: &dyn ApprovalBackend) -> SupervisorConfig<'_> {
+        static REDACTION_POLICY: std::sync::LazyLock<nono::ScrubPolicy> =
+            std::sync::LazyLock::new(nono::ScrubPolicy::secure_default);
+        static EMPTY_CAPS: std::sync::LazyLock<nono::CapabilitySet> =
+            std::sync::LazyLock::new(nono::CapabilitySet::default);
+        SupervisorConfig {
+            session_socket_auth: false,
+            protected_roots: &[],
+            deny_paths: &[],
+            approval_backend: backend,
+            concurrent_approval_backend: None,
+            session_id: "test-concurrent-approvals",
+            attach_initial_client: false,
+            detach_sequence: None,
+            caps: &EMPTY_CAPS,
+            open_url_origins: &[],
+            open_url_allow_localhost: false,
+            audit_recorder: None,
+            network_audit_events: None,
+            proxy_handle: None,
+            redaction_policy: &REDACTION_POLICY,
+            allow_launch_services_active: false,
+            seccomp_policy: SeccompPolicy {
+                capability_elevation: true,
+                proxy_fallback: false,
+                af_unix_mediation: false,
+                proc_comm_notify: false,
+            },
+            proxy_port: 0,
+            proxy_bind_ports: vec![],
+            proxy_bind_port_ranges: vec![],
+            network_denial_audit: crate::profile::NetworkDenialAuditLimits::default(),
+            unix_socket_allowlist: &[],
+            tool_sandbox_runtime: None,
+        }
+    }
+
+    /// A pending approval for a notification that does not exist: acting on it
+    /// fails, which these tests ignore.
+    fn pending(n: u64) -> Box<PendingFsApproval> {
+        let path = std::path::PathBuf::from(format!("/nonexistent/approval-{n}"));
+        Box::new(PendingFsApproval {
+            notify_fd: -1,
+            notif_id: n,
+            path: path.clone(),
+            canonicalized: path.clone(),
+            access: AccessMode::Read,
+            procfs_context: ProcfsAccessContext::new(1, None),
+            verified_digest: None,
+            request: nono::supervisor::ApprovalRequest::Capability {
+                request_id: format!("test-{n}"),
+                path,
+                access: AccessMode::Read,
+                reason: None,
+                child_pid: 1,
+                session_id: "test-concurrent-approvals".to_string(),
+            },
+            decision_started: Instant::now(),
+        })
+    }
+
+    /// Apply results until none are pending, failing after a few seconds.
+    fn complete_all(
+        approvals: &mut ConcurrentApprovals,
+        config: &SupervisorConfig<'_>,
+        denials: &mut Vec<DenialRecord>,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !approvals.pending.is_empty() {
+            assert!(Instant::now() < deadline, "decisions never arrived");
+            let mut pfd = libc::pollfd {
+                fd: approvals.wake_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one initialized pollfd, valid for this call.
+            unsafe { libc::poll(&mut pfd, 1, 100) };
+            approvals.complete_ready(config, denials);
+        }
+    }
+
+    #[test]
+    fn requests_past_the_in_flight_cap_are_refused() {
+        let backend = Arc::new(GatedBackend::default());
+        let config = config(backend.as_ref());
+        let mut approvals =
+            ConcurrentApprovals::new(backend.clone()).expect("concurrent approvals");
+        for n in 0..MAX_CONCURRENT_APPROVALS as u64 {
+            assert!(approvals.submit(pending(n)).is_ok(), "request {n} refused");
+        }
+        let refused = approvals
+            .submit(pending(u64::MAX))
+            .expect_err("request past the cap must be refused");
+        assert_eq!(refused.notif_id, u64::MAX);
+
+        backend.release();
+        let mut denials = Vec::new();
+        complete_all(&mut approvals, &config, &mut denials);
+        assert_eq!(denials.len(), MAX_CONCURRENT_APPROVALS);
+        assert!(
+            denials
+                .iter()
+                .all(|d| matches!(d.reason, DenialReason::UserDenied))
+        );
+        assert!(approvals.submit(pending(0)).is_ok(), "cap frees up");
+        complete_all(&mut approvals, &config, &mut denials);
+    }
+
+    #[test]
+    fn a_panicking_backend_is_a_backend_error() {
+        let backend = Arc::new(PanickingBackend);
+        let config = config(backend.as_ref());
+        let mut approvals =
+            ConcurrentApprovals::new(backend.clone()).expect("concurrent approvals");
+        assert!(approvals.submit(pending(1)).is_ok());
+        let mut denials = Vec::new();
+        complete_all(&mut approvals, &config, &mut denials);
+        assert_eq!(denials.len(), 1);
+        assert!(matches!(denials[0].reason, DenialReason::BackendError));
+    }
+
+    #[test]
+    fn abandoning_clears_every_pending_decision() {
+        let backend = Arc::new(GatedBackend::default());
+        let config = config(backend.as_ref());
+        let mut approvals =
+            ConcurrentApprovals::new(backend.clone()).expect("concurrent approvals");
+        for n in 0..3 {
+            assert!(approvals.submit(pending(n)).is_ok());
+        }
+        approvals.abandon_pending(&config);
+        assert!(approvals.pending.is_empty());
+
+        // Late answers for abandoned requests are dropped, not applied.
+        backend.release();
+        std::thread::sleep(Duration::from_millis(50));
+        let mut denials = Vec::new();
+        approvals.complete_ready(&config, &mut denials);
+        assert!(denials.is_empty());
     }
 }

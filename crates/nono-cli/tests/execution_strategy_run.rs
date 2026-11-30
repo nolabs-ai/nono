@@ -149,6 +149,154 @@ fn supervised_denies_path_outside_grant() {
         .assert_stdout_lacks("root:");
 }
 
+/// Read one HTTP request (headers and `Content-Length` body) from `stream`.
+#[cfg(target_os = "linux")]
+fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+    use std::io::Read;
+    let mut data = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = stream.read(&mut buf).expect("read approval request");
+        if n == 0 {
+            break;
+        }
+        data.extend_from_slice(&buf[..n]);
+        let text = String::from_utf8_lossy(&data);
+        if let Some(header_end) = text.find("\r\n\r\n") {
+            let body_len = text[..header_end]
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            if data.len() >= header_end + 4 + body_len {
+                break;
+            }
+        }
+    }
+    String::from_utf8_lossy(&data).into_owned()
+}
+
+/// While one file-open approval waits on a slow webhook, the rest of the
+/// sandbox keeps opening files.
+///
+/// The webhook holds its answer until the sandbox creates a `release` file.
+/// Creating it takes ordinary, already-granted opens. If a pending approval
+/// stalled every trapped open, the file would never appear and the webhook
+/// would give up waiting.
+#[test]
+#[cfg(target_os = "linux")]
+fn pending_webhook_approval_does_not_stall_other_opens() {
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+
+    let t = nono_test!("approval-no-stall");
+    let outside = t.home().join("needs-approval.txt");
+    fs::write(&outside, "outside the grant").expect("write outside file");
+    let workspace = t.workspace().to_path_buf();
+    let holding = workspace.join("webhook-holding");
+    let release = workspace.join("release");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind approval webhook");
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking approval webhook");
+    let url = format!(
+        "http://{}/",
+        listener.local_addr().expect("approval webhook address")
+    );
+    let server = {
+        let holding = holding.clone();
+        let release = release.clone();
+        std::thread::spawn(move || -> std::result::Result<String, String> {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            return Err("the approval webhook was never called".to_string());
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(e) => return Err(format!("accept approval request: {e}")),
+                }
+            };
+            stream.set_nonblocking(false).expect("blocking stream");
+            let request = read_http_request(&mut stream);
+            fs::write(&holding, "").expect("mark webhook as holding");
+            let hold_until = Instant::now() + Duration::from_secs(10);
+            let released = loop {
+                if release.exists() {
+                    break true;
+                }
+                if Instant::now() >= hold_until {
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            let body = r#"{"decision":"deny","reason":"test"}"#;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            if released {
+                Ok(request)
+            } else {
+                Err("granted opens stalled while an approval was pending".to_string())
+            }
+        })
+    };
+
+    let profile = t.write_profile(
+        "approval-no-stall",
+        &format!(
+            r#"{{
+                "meta": {{ "name": "approval-no-stall-test" }},
+                "filesystem": {{ "allow": ["{workspace}"] }},
+                "network": {{ "block": true }},
+                "security": {{
+                    "capability_elevation": true,
+                    "approval_backends": {{
+                        "review": {{ "type": "webhook", "url": "{url}", "timeout_secs": 30 }}
+                    }},
+                    "approval_defaults": {{ "backend": "review" }}
+                }}
+            }}"#,
+            workspace = workspace.display(),
+        ),
+    );
+    let script = format!(
+        r#"( cat '{outside}' >/dev/null 2>&1 ) &
+for i in $(seq 1 400); do [ -e '{holding}' ] && break; sleep 0.05; done
+[ -e '{holding}' ] || exit 3
+echo during > '{during}' && cat '{during}' >/dev/null && : > '{release}'
+wait"#,
+        outside = outside.display(),
+        holding = holding.display(),
+        during = workspace.join("during").display(),
+        release = release.display(),
+    );
+
+    t.run()
+        .profile(&profile)
+        .no_rollback()
+        .exec(Argv::new("bash").arg("-c").arg(&script))
+        .assert_success("granted file operations finish while an approval is pending");
+    let request = server
+        .join()
+        .expect("approval webhook thread")
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        request.contains("needs-approval.txt"),
+        "the webhook was asked about the file outside the grant: {request}"
+    );
+}
+
 /// Positive control: reading a file inside the granted set must succeed.
 #[test]
 fn granted_path_exits_zero() {

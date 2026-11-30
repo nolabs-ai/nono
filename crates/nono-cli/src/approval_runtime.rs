@@ -89,6 +89,21 @@ pub(crate) fn resolve_supervised_approval_backend(
     Ok(Some(backend))
 }
 
+/// Whether the backend [`resolve_supervised_approval_backend`] picks for
+/// `default_backend_name` may decide several requests at once.
+///
+/// True only when that backend cannot reach the terminal prompt: prompts
+/// share one TTY and pause the PTY relay, so they must stay serial. A
+/// webhook, or a chain made only of webhooks, can answer concurrently.
+pub(crate) fn supervised_backend_is_concurrent(
+    backends: &BTreeMap<String, ApprovalBackendConfig>,
+    default_backend_name: Option<&str>,
+) -> bool {
+    default_backend_name.is_some_and(|name| {
+        backends.contains_key(name) && !backend_reaches_terminal(backends, name)
+    })
+}
+
 /// Whether the backend `name` is the terminal prompt or a chain that can
 /// reach it. Used to warn when there is no terminal to prompt on.
 pub(crate) fn backend_reaches_terminal(
@@ -942,6 +957,16 @@ mod tests {
         assert!(backend_reaches_terminal(&backends, "either"));
         assert!(!backend_reaches_terminal(&backends, "dialog"));
         assert!(!backend_reaches_terminal(&backends, "remote"));
+
+        assert!(supervised_backend_is_concurrent(&backends, Some("dialog")));
+        assert!(supervised_backend_is_concurrent(&backends, Some("remote")));
+        assert!(!supervised_backend_is_concurrent(&backends, Some("prompt")));
+        assert!(!supervised_backend_is_concurrent(&backends, Some("either")));
+        assert!(!supervised_backend_is_concurrent(
+            &backends,
+            Some("missing")
+        ));
+        assert!(!supervised_backend_is_concurrent(&backends, None));
     }
 
     #[test]

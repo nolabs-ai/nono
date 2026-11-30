@@ -52,6 +52,8 @@ pub(crate) fn session_summary(session: &PolicySession) -> String {
     ));
     let source = if session.policy_source == "platform" {
         "Platform"
+    } else if session.policy_source == "platform+local" {
+        "Platform + local layer"
     } else if session.management_mode == "advisory" {
         "Local profile override"
     } else {

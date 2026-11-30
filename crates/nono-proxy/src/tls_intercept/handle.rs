@@ -297,6 +297,26 @@ where
     }
 }
 
+/// Append the re-framed `Content-Length` line for a serialized intercept
+/// request.
+///
+/// `filter_headers` strips the client's framing headers (`Content-Length`,
+/// chunked `Transfer-Encoding`) because the body is buffered and re-framed
+/// upstream, so the length must be re-emitted here, after filtering. A
+/// nonempty body always carries its actual byte count; an explicitly framed
+/// empty body (a `Content-Length: 0` request or an empty chunked stream)
+/// keeps its zero-length declaration — upstreams like BigQuery answer 411
+/// when it is dropped. An unframed request (no length header at all) stays
+/// unframed.
+///
+/// Shared by [`handle_inner_request`], [`handle_spiffe_intercept_request`],
+/// and [`handle_inner_request_aws`] so the three serializers cannot diverge.
+fn push_content_length(request: &mut String, original_headers: &[u8], body: &[u8]) {
+    if !body.is_empty() || reverse::should_reframe_with_content_length(original_headers) {
+        request.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+}
+
 /// Answer `Expect: 100-continue` ourselves and drop the header, since the
 /// proxy consumes the body and re-frames the upstream request. Any other
 /// expectation is refused with 417. Returns `false` once the response was sent.
@@ -1409,9 +1429,7 @@ where
         request.push_str(&format!("{}: {}\r\n", name, resolved_value));
     }
     request.push_str("Connection: close\r\n");
-    if !body.is_empty() {
-        request.push_str(&format!("Content-Length: {}\r\n", body.len()));
-    }
+    push_content_length(&mut request, &req.header_bytes, &body);
     request.push_str("\r\n");
 
     // --- Forward via shared pipeline ---
@@ -1665,9 +1683,7 @@ where
         request.push_str(&format!("{}: {}\r\n", name, value));
     }
     request.push_str("Connection: close\r\n");
-    if !body.is_empty() {
-        request.push_str(&format!("Content-Length: {}\r\n", body.len()));
-    }
+    push_content_length(&mut request, &req.header_bytes, &body);
     request.push_str("\r\n");
 
     let default_connector;
@@ -2005,9 +2021,7 @@ where
         request.push_str(&format!("{}: {}\r\n", name, value));
     }
     request.push_str("Connection: close\r\n");
-    if !body.is_empty() {
-        request.push_str(&format!("Content-Length: {}\r\n", body.len()));
-    }
+    push_content_length(&mut request, &req.header_bytes, body);
     request.push_str("\r\n");
 
     // --- Forward via shared pipeline ---
@@ -3621,6 +3635,37 @@ mod tests {
         let req = parsed(b"Content-Length: 5\r\n\r\n", b"", None);
         let body = take_or_read_body(&mut server, &req).await.unwrap();
         assert_eq!(body.as_deref(), Some(b"world".as_slice()));
+    }
+
+    /// The length-header writer shared by the three HTTP/1 intercept
+    /// serializers. Regression test for #2345: an explicitly framed empty
+    /// body must keep its `Content-Length: 0` — BigQuery answers 411 for an
+    /// unframed intercepted POST.
+    #[test]
+    fn content_length_writer_preserves_explicit_empty_bodies() {
+        // An empty POST with an explicit zero length emits one zero line.
+        let mut request = String::new();
+        push_content_length(&mut request, b"Content-Length: 0\r\n", b"");
+        assert_eq!(request, "Content-Length: 0\r\n");
+
+        // An empty decoded chunked body was framed too, so it keeps length 0.
+        let mut request = String::new();
+        push_content_length(&mut request, b"Transfer-Encoding: chunked\r\n", b"");
+        assert_eq!(request, "Content-Length: 0\r\n");
+
+        // An unframed request (no length header at all) stays unframed.
+        let mut request = String::new();
+        push_content_length(&mut request, b"Accept: */*\r\n", b"");
+        assert_eq!(request, "");
+
+        // A nonempty payload emits its actual byte count, including when the
+        // original request carried no length header.
+        let mut request = String::new();
+        push_content_length(&mut request, b"Content-Length: 3\r\n", b"abc");
+        assert_eq!(request, "Content-Length: 3\r\n");
+        let mut request = String::new();
+        push_content_length(&mut request, b"Accept: */*\r\n", b"abcd");
+        assert_eq!(request, "Content-Length: 4\r\n");
     }
 
     #[tokio::test]

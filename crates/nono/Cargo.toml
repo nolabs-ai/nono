@@ -60,7 +60,7 @@ prettyplease = "0.3"
 
 [dev-dependencies]
 tempfile.workspace = true
-jsonschema = "0.61"
+jsonschema = "0.63"
 
 [lints]
 workspace = true

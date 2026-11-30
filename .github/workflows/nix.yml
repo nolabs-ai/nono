@@ -28,9 +28,8 @@ jobs:
       fail-fast: false
       matrix:
         # ubuntu-latest: x86_64-linux + aarch64-linux (cross-eval)
-        # macos-26-intel: x86_64-darwin (Intel, retires ~Nov 2028)
         # macos-26: aarch64-darwin (Apple Silicon)
-        runner: [ubuntu-latest, macos-26-intel, macos-26]
+        runner: [ubuntu-latest, macos-26]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
@@ -39,16 +38,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # The Determinate Nix Installer dropped Intel macOS support
-      # (DeterminateSystems/nix-src#224), so use the official Nix
-      # installer on macos-26-intel. Other runners keep the Determinate
-      # installer for its magic-nix-cache integration.
-      - name: Install Nix (Intel macOS)
-        if: matrix.runner == 'macos-26-intel'
-        uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
-
-      - name: Install Nix (other platforms)
-        if: matrix.runner != 'macos-26-intel'
+      - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
 
       # Linux-only: the v14 static binary fails on arm64-darwin (libc++ symbol

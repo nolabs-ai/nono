@@ -3,27 +3,18 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
-    # Pin x86_64-darwin to a stable release branch for older macOS Intel
-    # compatibility. The project requires Rust 1.95 (edition2024), which
-    # nixpkgs-unstable does not reliably ship for x86_64-darwin.
-    nixpkgs-darwin-legacy.url = "github:NixOS/nixpkgs/nixpkgs-26.05-darwin";
   };
 
-  outputs = { self, nixpkgs, nixpkgs-darwin-legacy, ... }:
+  outputs = { self, nixpkgs, ... }:
   let
     # Read version from Cargo.toml so it never needs manual syncing
     cargoToml = builtins.fromTOML (builtins.readFile ./crates/nono-cli/Cargo.toml);
     version = cargoToml.package.version;
 
-    allSystems = [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ];
+    allSystems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
     forAllSystems = f: nixpkgs.lib.genAttrs allSystems f;
 
-    pkgsFor = system:
-      if system == "x86_64-darwin"
-      then nixpkgs-darwin-legacy.legacyPackages.${system}
-      else nixpkgs.legacyPackages.${system};
-
-    nonoFor = system: let pkgs = pkgsFor system; in pkgs.rustPlatform.buildRustPackage {
+    nonoFor = system: let pkgs = nixpkgs.legacyPackages.${system}; in pkgs.rustPlatform.buildRustPackage {
       pname = "nono";
       inherit version;
       src = self;
@@ -49,7 +40,6 @@
     releaseTarget = system: {
       "x86_64-linux" = "x86_64-unknown-linux-gnu";
       "aarch64-linux" = "aarch64-unknown-linux-gnu";
-      "x86_64-darwin" = "x86_64-apple-darwin";
       "aarch64-darwin" = "aarch64-apple-darwin";
     }.${system};
 
@@ -59,11 +49,10 @@
     prebuiltHashes = {
       "x86_64-linux" = "sha256-gdelYWYi3PaMoO0rfms68IwSFvsMQtxtfs+9K78tP1A=";
       "aarch64-linux" = "sha256-3ha2Y/GUG0/4UA91800QpJfvHRk0KBVziI+56AjatT4=";
-      "x86_64-darwin" = "sha256-47/ti1635jMv/J/F6I73IzjqepvIp/BwBHmqs5W89jU=";
       "aarch64-darwin" = "sha256-oRdgsdXpRxUtH9xkl7KrouQYUGGlY5Cy8RN8g87ztaQ=";
     };
 
-    prebuiltFor = system: let pkgs = pkgsFor system; in pkgs.stdenv.mkDerivation {
+    prebuiltFor = system: let pkgs = nixpkgs.legacyPackages.${system}; in pkgs.stdenv.mkDerivation {
       pname = "nono-prebuilt";
       inherit version;
       src = pkgs.fetchurl {
@@ -118,7 +107,7 @@
       default = nonoFor system;
     });
 
-    devShells = forAllSystems (system: let pkgs = pkgsFor system; in {
+    devShells = forAllSystems (system: let pkgs = nixpkgs.legacyPackages.${system}; in {
       default = pkgs.mkShell {
         nativeBuildInputs = [ pkgs.pkg-config ];
         # Keep D-Bus tools in the development shell for manual Secret Service

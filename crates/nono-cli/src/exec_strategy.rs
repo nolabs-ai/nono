@@ -2237,67 +2237,70 @@ fn wait_for_child_with_pty(
         }
     };
     let startup_deadline = startup_timeout.map(|cfg| (Instant::now() + cfg.timeout, cfg));
+    // False once the relay's I/O has failed. The child may still run after
+    // closing its terminal, so the loop goes on without the relay: a required
+    // recording must stay monitored until the child exits.
+    let mut relay_live = true;
 
     loop {
-        let (master_fd, client_fd, attach_fd, resize_fd) = pty.poll_fds();
-        let mut pfds = [
-            libc::pollfd {
-                fd: master_fd,
+        if relay_live {
+            let (master_fd, client_fd, attach_fd, resize_fd) = pty.poll_fds();
+            let mut pfds = [master_fd, client_fd, attach_fd, resize_fd].map(|fd| libc::pollfd {
+                fd,
                 events: libc::POLLIN,
                 revents: 0,
-            },
-            libc::pollfd {
-                fd: client_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: attach_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: resize_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
+            });
 
-        let ret = unsafe { libc::poll(pfds.as_mut_ptr(), 4, 200) };
+            // SAFETY: pfds holds four initialized pollfd values for the
+            // duration of the call.
+            let ret = unsafe { libc::poll(pfds.as_mut_ptr(), 4, 200) };
 
-        if ret > 0 {
-            if !handle_pty_poll_events(
-                pty,
-                pfds[0].revents,
-                pfds[1].revents,
-                pfds[2].revents,
-                pfds[3].revents,
-                "PTY wait loop",
-            ) {
-                break;
+            if ret > 0 {
+                if !handle_pty_poll_events(
+                    pty,
+                    pfds[0].revents,
+                    pfds[1].revents,
+                    pfds[2].revents,
+                    pfds[3].revents,
+                    "PTY wait loop",
+                ) {
+                    stop_pty_relay(pty);
+                    relay_live = false;
+                }
+            } else if ret < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::Interrupted {
+                    // waitpid below still ends the loop when the child exits.
+                    warn!("poll() error in PTY wait loop: {}", err);
+                    std::thread::sleep(Duration::from_millis(50));
+                }
             }
-        } else if ret < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() != std::io::ErrorKind::Interrupted {
-                warn!("poll() error in PTY wait loop: {}", err);
-                break;
-            }
+        } else {
+            std::thread::sleep(Duration::from_millis(200));
         }
 
-        let pause_requested = drain_pause_pipe();
-        if pause_requested {
-            pty.sync_current_terminal_winsize();
+        if relay_live {
+            let pause_requested = drain_pause_pipe();
+            if pause_requested {
+                pty.sync_current_terminal_winsize();
+            }
+            let in_band_detach_requested = pty.take_detach_request();
+            handle_pty_detach_request(Some(pty), pause_requested, in_band_detach_requested);
+            handle_pty_signal_relay(Some(pty));
+            handle_pty_suspension(Some(pty), child);
         }
-        let in_band_detach_requested = pty.take_detach_request();
-        handle_pty_detach_request(Some(pty), pause_requested, in_band_detach_requested);
-        handle_pty_signal_relay(Some(pty));
-        handle_pty_suspension(Some(pty), child);
         handle_pty_capture(Some(pty), child);
-        service_off_thread_prompts(Some(pty));
+        if relay_live {
+            service_off_thread_prompts(Some(pty));
+        }
 
         match waitpid(child, Some(WaitPidFlag::WNOHANG)) {
             Ok(WaitStatus::StillAlive) => {
-                if let Some((deadline, timeout_cfg)) = startup_deadline
+                // Like the supervisor loops, the startup timeout applies only
+                // while the relay runs; a child that closed its terminal is
+                // left to exit on its own.
+                if relay_live
+                    && let Some((deadline, timeout_cfg)) = startup_deadline
                     && Instant::now() >= deadline
                     && startup_timeout_should_terminate(Some(pty.is_interactive()))
                 {
@@ -2328,8 +2331,6 @@ fn wait_for_child_with_pty(
             }
         }
     }
-
-    wait_for_child(child)
 }
 
 fn startup_timeout_should_terminate(pty_interactive: Option<bool>) -> bool {
@@ -2874,6 +2875,9 @@ fn run_supervisor_loop(
         seen_request_ids: HashSet::new(),
     };
     let startup_deadline = startup_timeout.map(|cfg| (Instant::now() + cfg.timeout, cfg));
+    // The PTY after its relay stopped: no longer relayed, but a required
+    // recording must stay healthy for as long as the child runs.
+    let mut stopped_pty: Option<&mut crate::pty_proxy::PtyProxy> = None;
 
     loop {
         let (pty_master, pty_client, pty_attach, pty_resize) =
@@ -2962,14 +2966,18 @@ fn run_supervisor_loop(
                     pfds[4].revents,
                     "supervisor loop",
                 )
+                && let Some(p) = pty.take()
             {
-                break;
+                stop_pty_relay(p);
+                stopped_pty = Some(p);
             }
         } else if ret < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() != std::io::ErrorKind::Interrupted {
+                // Keep supervising: waitpid below ends the loop when the
+                // child exits.
                 warn!("poll() error in supervisor loop: {}", err);
-                break;
+                std::thread::sleep(Duration::from_millis(50));
             }
         }
 
@@ -2987,7 +2995,7 @@ fn run_supervisor_loop(
         );
         handle_pty_signal_relay(pty.as_deref_mut());
         handle_pty_suspension(pty.as_deref_mut(), child);
-        handle_pty_capture(pty.as_deref_mut(), child);
+        handle_pty_capture(pty.as_deref_mut().or(stopped_pty.as_deref_mut()), child);
         service_off_thread_prompts(pty.as_deref_mut());
 
         match waitpid(child, Some(WaitPidFlag::WNOHANG)) {
@@ -3029,9 +3037,6 @@ fn run_supervisor_loop(
             }
         }
     }
-
-    let status = wait_for_child(child)?;
-    Ok((status, denials.fs, denials.url))
 }
 
 /// Result of the Linux supervisor loop: child wait status plus the filesystem,
@@ -3243,6 +3248,9 @@ fn run_supervisor_loop_inner(
     let mut ipc_denials = Vec::new();
     let mut sock_fd_active = true;
     let startup_deadline = startup_timeout.map(|cfg| (Instant::now() + cfg.timeout, cfg));
+    // The PTY after its relay stopped: no longer relayed, but a required
+    // recording must stay healthy for as long as the child runs.
+    let mut stopped_pty: Option<&mut crate::pty_proxy::PtyProxy> = None;
 
     loop {
         loop_timer.iterations += 1;
@@ -3338,6 +3346,7 @@ fn run_supervisor_loop_inner(
                         || listener_raw_fd.is_some()
                         || tool_sandbox_listener_fd.is_some()
                         || pty.is_some()
+                        || stopped_pty.is_some()
                     {
                         debug!(
                             "Supervisor socket closed, continuing for seccomp/proxy/PTY/URL/command-mediation listener"
@@ -3371,6 +3380,7 @@ fn run_supervisor_loop_inner(
                                 && tool_sandbox_listener_fd.is_none()
                                 && listener_raw_fd.is_none()
                                 && pty.is_none()
+                                && stopped_pty.is_none()
                             {
                                 break;
                             }
@@ -3468,6 +3478,7 @@ fn run_supervisor_loop_inner(
                     && let Some(p) = pty.take()
                 {
                     stop_pty_relay(p);
+                    stopped_pty = Some(p);
                 }
             }
             std::cmp::Ordering::Less => {
@@ -3501,7 +3512,7 @@ fn run_supervisor_loop_inner(
         );
         handle_pty_signal_relay(pty.as_deref_mut());
         handle_pty_suspension(pty.as_deref_mut(), child);
-        handle_pty_capture(pty.as_deref_mut(), child);
+        handle_pty_capture(pty.as_deref_mut().or(stopped_pty.as_deref_mut()), child);
         service_off_thread_prompts(pty.as_deref_mut());
 
         // Drain reparented orphans; if the primary child was among them,
@@ -3589,12 +3600,17 @@ fn run_supervisor_loop_inner(
 /// loop keeps going without the relay. Hand the terminal back as final
 /// teardown would, and end the relay's claim on it so prompts raised off the
 /// supervisor thread stop waiting for a pause that will never come.
-#[cfg(target_os = "linux")]
 fn stop_pty_relay(pty: &mut crate::pty_proxy::PtyProxy) {
     debug!("PTY relay stopped; supervising without it until the child exits");
     pty.drain_master_output(timeouts::pty_drain_timeout());
     pty.shutdown_attach_listener();
     pty.release_terminal_for_prompt();
+    // A socket client (`nono attach`) survives the release above. Nothing
+    // reads its connection any more, so close it: the attach command then
+    // restores the user's terminal instead of waiting for the session to end.
+    if pty.has_client() {
+        pty.detach();
+    }
     crate::relay_prompt_gate::release_relay();
 }
 

@@ -99,6 +99,7 @@ thread_local! {
 /// Set the flag once nobody will apply the decision (the supervisor gave up
 /// on it). The backends in this module check it before each request they
 /// send, chain step or platform poll, and stop contacting reviewers.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn with_approval_cancellation<T>(
     cancelled: Arc<std::sync::atomic::AtomicBool>,
     decide: impl FnOnce() -> T,

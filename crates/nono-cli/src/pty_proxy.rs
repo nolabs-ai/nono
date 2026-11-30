@@ -627,6 +627,11 @@ impl PtyProxy {
     }
 
     /// Whether the child process is currently using the alternate screen buffer.
+    /// True while a terminal or socket client is attached.
+    pub(crate) fn has_client(&self) -> bool {
+        self.client.is_some()
+    }
+
     pub fn in_alt_screen(&self) -> bool {
         self.screen.alternate_screen_active()
     }

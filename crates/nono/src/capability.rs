@@ -787,7 +787,8 @@ fn tokenize_sexp(input: &str) -> Result<Vec<String>> {
 /// Kernel audit logging of sandbox denials.
 ///
 /// Linux Landlock only: the flags map to `landlock_restrict_self(2)` logging
-/// flags (ABI V7+), and quiet paths to quiet rules (ABI V10+). Applying a
+/// flags (ABI V7+), and quiet paths, ports and scopes to quiet rules
+/// (ABI V10+). Applying a
 /// sandbox that requests a setting the kernel cannot honour fails; check
 /// `DetectedAbi::has_audit_log_flags` and `DetectedAbi::has_quiet_rules`
 /// first. macOS ignores this configuration.
@@ -800,6 +801,55 @@ pub struct KernelAuditLog {
     suppress_same_exec: bool,
     suppress_subdomains: bool,
     quiet_paths: Vec<PathBuf>,
+    quiet_fs_access: Vec<QuietFsAccess>,
+    quiet_ports: Vec<u16>,
+    quiet_net_access: Vec<QuietNetAccess>,
+    quiet_scopes: Vec<QuietScope>,
+}
+
+/// Filesystem rights whose denials beneath quiet paths are omitted from
+/// audit logs. See [`KernelAuditLog::quiet_fs_access`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum QuietFsAccess {
+    /// Reading files and listing directories.
+    Read,
+    /// Writing, truncating, creating, removing, linking and renaming files,
+    /// and device ioctls.
+    Write,
+    /// Executing files.
+    Execute,
+    /// Connecting to pathname UNIX sockets (Landlock ABI V9 `RESOLVE_UNIX`).
+    UnixSocketConnect,
+}
+
+/// Network rights whose denials on quiet ports are omitted from audit logs.
+/// See [`KernelAuditLog::quiet_net_access`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum QuietNetAccess {
+    /// Binding a TCP port.
+    TcpBind,
+    /// Connecting to a TCP port.
+    TcpConnect,
+    /// Binding a UDP port.
+    UdpBind,
+    /// Connecting or sending UDP datagrams to a port.
+    UdpConnectSend,
+}
+
+/// Landlock scopes whose denials are omitted from audit logs.
+/// See [`KernelAuditLog::quiet_scope`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum QuietScope {
+    /// Connecting to abstract UNIX sockets outside the sandbox.
+    AbstractUnixSocket,
+    /// Signalling processes outside the sandbox.
+    Signal,
+}
+
+fn push_unique<T: PartialEq>(items: &mut Vec<T>, item: T) {
+    if !items.contains(&item) {
+        items.push(item);
+    }
 }
 
 impl KernelAuditLog {
@@ -845,9 +895,56 @@ impl KernelAuditLog {
     /// the sandbox is applied) is an error rather than quieting a different
     /// subtree. A path that does not exist when the sandbox is applied is
     /// skipped.
+    ///
+    /// Which rights are quieted is set by [`Self::quiet_fs_access`]; by
+    /// default, every filesystem right the sandbox handles.
     #[must_use]
     pub fn quiet_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.quiet_paths.push(path.into());
+        self
+    }
+
+    /// Limit quiet paths to these filesystem rights. Calls add to the set.
+    ///
+    /// Without any call, quiet paths quiet every filesystem right the
+    /// sandbox handles. Rights the sandbox does not handle are never denied,
+    /// so selecting them has no effect. Requires Landlock ABI V10+.
+    #[must_use]
+    pub fn quiet_fs_access(mut self, access: QuietFsAccess) -> Self {
+        push_unique(&mut self.quiet_fs_access, access);
+        self
+    }
+
+    /// Do not log network denials on `port` (a Landlock quiet rule).
+    ///
+    /// Access is still denied; only the audit record is omitted. Which
+    /// rights are quieted is set by [`Self::quiet_net_access`]; by default,
+    /// every network right the sandbox handles. Ports are quieted only
+    /// where Landlock enforces network rights. Requires Landlock ABI V10+.
+    #[must_use]
+    pub fn quiet_port(mut self, port: u16) -> Self {
+        push_unique(&mut self.quiet_ports, port);
+        self
+    }
+
+    /// Limit quiet ports to these network rights. Calls add to the set.
+    ///
+    /// Without any call, quiet ports quiet every network right the sandbox
+    /// handles. Requires Landlock ABI V10+.
+    #[must_use]
+    pub fn quiet_net_access(mut self, access: QuietNetAccess) -> Self {
+        push_unique(&mut self.quiet_net_access, access);
+        self
+    }
+
+    /// Do not log denials from this Landlock scope.
+    ///
+    /// Access is still denied; only the audit record is omitted. A scope the
+    /// sandbox does not enforce is never denied, so quieting it has no
+    /// effect. Requires Landlock ABI V10+.
+    #[must_use]
+    pub fn quiet_scope(mut self, scope: QuietScope) -> Self {
+        push_unique(&mut self.quiet_scopes, scope);
         self
     }
 
@@ -873,6 +970,43 @@ impl KernelAuditLog {
     #[must_use]
     pub fn quiet_paths(&self) -> &[PathBuf] {
         &self.quiet_paths
+    }
+
+    /// Filesystem rights quiet paths are limited to; empty means every
+    /// handled right.
+    #[must_use]
+    pub fn quiet_fs_access_rights(&self) -> &[QuietFsAccess] {
+        &self.quiet_fs_access
+    }
+
+    /// Ports on which network denials are not logged.
+    #[must_use]
+    pub fn quiet_ports(&self) -> &[u16] {
+        &self.quiet_ports
+    }
+
+    /// Network rights quiet ports are limited to; empty means every handled
+    /// right.
+    #[must_use]
+    pub fn quiet_net_access_rights(&self) -> &[QuietNetAccess] {
+        &self.quiet_net_access
+    }
+
+    /// Scopes whose denials are not logged.
+    #[must_use]
+    pub fn quiet_scopes(&self) -> &[QuietScope] {
+        &self.quiet_scopes
+    }
+
+    /// Whether any quiet setting is configured. These all require Landlock
+    /// ABI V10+.
+    #[must_use]
+    pub fn uses_quiet_rules(&self) -> bool {
+        !self.quiet_paths.is_empty()
+            || !self.quiet_fs_access.is_empty()
+            || !self.quiet_ports.is_empty()
+            || !self.quiet_net_access.is_empty()
+            || !self.quiet_scopes.is_empty()
     }
 
     /// Whether any `landlock_restrict_self(2)` logging flag differs from the

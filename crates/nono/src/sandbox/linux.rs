@@ -1,8 +1,8 @@
 //! Linux sandbox implementation using Landlock LSM
 
 use crate::capability::{
-    AccessMode, CapabilitySet, IpcMode, NetworkMode, SignalMode, SocketScope, UnixSocketCapability,
-    merge_port_ranges,
+    AccessMode, CapabilitySet, IpcMode, NetworkMode, QuietFsAccess, QuietNetAccess, QuietScope,
+    SignalMode, SocketScope, UnixSocketCapability, merge_port_ranges,
 };
 use crate::error::{NonoError, Result};
 use crate::sandbox::SupportInfo;
@@ -181,6 +181,8 @@ pub struct PreparedLandlockSandbox {
     attr: RawLandlockRulesetAttr,
     path_rules: Vec<PreparedPathRule>,
     net_rules: Vec<PreparedNetRule>,
+    /// Ports marked with a quiet rule (`LANDLOCK_ADD_RULE_QUIET`, no access).
+    quiet_ports: Vec<u16>,
     static_network_filter: StaticNetworkFilter,
     fallback: SeccompNetFallback,
     restrict_flags: u32,
@@ -309,6 +311,28 @@ impl PreparedLandlockSandbox {
                     LANDLOCK_RULE_NET_PORT,
                     &attr as *const RawLandlockNetPortAttr,
                     0_u32,
+                ) < 0
+                {
+                    let errno = raw_errno();
+                    libc::syscall(libc::SYS_close, ruleset_fd);
+                    return Err(RawSandboxError {
+                        stage: RawSandboxStage::AddNetRule,
+                        errno,
+                    });
+                }
+            }
+
+            for port in &self.quiet_ports {
+                let attr = RawLandlockNetPortAttr {
+                    allowed_access: 0,
+                    port: u64::from(*port),
+                };
+                if libc::syscall(
+                    libc::SYS_landlock_add_rule,
+                    ruleset_fd,
+                    LANDLOCK_RULE_NET_PORT,
+                    &attr as *const RawLandlockNetPortAttr,
+                    LANDLOCK_ADD_RULE_QUIET,
                 ) < 0
                 {
                     let errno = raw_errno();
@@ -1471,13 +1495,100 @@ fn check_kernel_audit_log(caps: &CapabilitySet, abi: &DetectedAbi) -> Result<()>
             abi.version_string()
         )));
     }
-    if !audit.quiet_paths().is_empty() && !abi.has_quiet_rules() {
+    if audit.uses_quiet_rules() && !abi.has_quiet_rules() {
         return Err(NonoError::SandboxInit(format!(
-            "Audit quiet paths require Landlock ABI V10+, but this kernel provides {}.",
+            "Audit quiet rules require Landlock ABI V10+, but this kernel provides {}.",
             abi.version_string()
         )));
     }
     Ok(())
+}
+
+/// Landlock filesystem rights for one quiet-access selection.
+fn quiet_fs_rights(access: QuietFsAccess) -> BitFlags<AccessFs> {
+    match access {
+        QuietFsAccess::Read => AccessFs::ReadFile | AccessFs::ReadDir,
+        QuietFsAccess::Write => {
+            AccessFs::WriteFile
+                | AccessFs::MakeChar
+                | AccessFs::MakeDir
+                | AccessFs::MakeReg
+                | AccessFs::MakeSock
+                | AccessFs::MakeFifo
+                | AccessFs::MakeBlock
+                | AccessFs::MakeSym
+                | AccessFs::RemoveFile
+                | AccessFs::RemoveDir
+                | AccessFs::Refer
+                | AccessFs::Truncate
+                | AccessFs::IoctlDev
+        }
+        QuietFsAccess::Execute => AccessFs::Execute.into(),
+        QuietFsAccess::UnixSocketConnect => AccessFs::ResolveUnix.into(),
+    }
+}
+
+/// The `quiet_access_fs` mask: the selected rights (all by default) that
+/// this ruleset handles, or empty when there are no quiet paths. The kernel
+/// requires the mask to be a subset of the handled rights.
+fn quiet_fs_mask(
+    audit: &crate::capability::KernelAuditLog,
+    handled_fs: BitFlags<AccessFs>,
+) -> BitFlags<AccessFs> {
+    if audit.quiet_paths().is_empty() {
+        return BitFlags::EMPTY;
+    }
+    let rights = audit.quiet_fs_access_rights();
+    let selected = if rights.is_empty() {
+        BitFlags::all()
+    } else {
+        rights
+            .iter()
+            .fold(BitFlags::EMPTY, |acc, r| acc | quiet_fs_rights(*r))
+    };
+    selected & handled_fs
+}
+
+/// The `quiet_access_net` mask: the selected rights (all by default) that
+/// this ruleset handles, or empty when there are no quiet ports.
+fn quiet_net_mask(
+    audit: &crate::capability::KernelAuditLog,
+    handled_net: BitFlags<AccessNet>,
+) -> BitFlags<AccessNet> {
+    if audit.quiet_ports().is_empty() {
+        return BitFlags::EMPTY;
+    }
+    let rights = audit.quiet_net_access_rights();
+    let selected = if rights.is_empty() {
+        BitFlags::all()
+    } else {
+        rights.iter().fold(BitFlags::EMPTY, |acc, r| {
+            acc | match r {
+                QuietNetAccess::TcpBind => AccessNet::BindTcp,
+                QuietNetAccess::TcpConnect => AccessNet::ConnectTcp,
+                QuietNetAccess::UdpBind => AccessNet::BindUdp,
+                QuietNetAccess::UdpConnectSend => AccessNet::ConnectSendUdp,
+            }
+        })
+    };
+    selected & handled_net
+}
+
+/// The `quiet_scoped` mask: the selected scopes that this ruleset enforces.
+fn quiet_scope_mask(
+    audit: &crate::capability::KernelAuditLog,
+    scopes: BitFlags<Scope>,
+) -> BitFlags<Scope> {
+    audit
+        .quiet_scopes()
+        .iter()
+        .fold(BitFlags::EMPTY, |acc, scope| {
+            acc | match scope {
+                QuietScope::AbstractUnixSocket => Scope::AbstractUnixSocket,
+                QuietScope::Signal => Scope::Signal,
+            }
+        })
+        & scopes
 }
 
 /// `landlock_restrict_self(2)` flags for these capabilities on this ABI.
@@ -1889,7 +2000,15 @@ fn prepare_with_abi_inner(
             }
         }
     }
-    let quiet_paths = caps.kernel_audit_log().quiet_paths();
+    let audit = caps.kernel_audit_log();
+    let quiet_access_fs = quiet_fs_mask(audit, handled_fs);
+    // A quiet rule needs a non-empty mask for its category; with none of the
+    // selected rights handled there is nothing to quiet.
+    let quiet_paths: &[PathBuf] = if quiet_access_fs.is_empty() {
+        &[]
+    } else {
+        audit.quiet_paths()
+    };
     for path in quiet_paths {
         let Some(path_fd) = open_quiet_path(path, root)? else {
             continue;
@@ -1907,10 +2026,11 @@ fn prepare_with_abi_inner(
             add_flags: LANDLOCK_ADD_RULE_QUIET,
         });
     }
-    let quiet_access_fs = if quiet_paths.is_empty() {
-        0
+    let quiet_access_net = quiet_net_mask(audit, handled_net);
+    let quiet_ports = if quiet_access_net.is_empty() {
+        Vec::new()
     } else {
-        handled_fs.bits()
+        audit.quiet_ports().to_vec()
     };
 
     Ok(PreparedLandlockSandbox {
@@ -1918,12 +2038,13 @@ fn prepare_with_abi_inner(
             handled_access_fs: handled_fs.bits(),
             handled_access_net: handled_net.bits(),
             scoped: scopes.bits(),
-            quiet_access_fs,
-            quiet_access_net: 0,
-            quiet_scoped: 0,
+            quiet_access_fs: quiet_access_fs.bits(),
+            quiet_access_net: quiet_access_net.bits(),
+            quiet_scoped: quiet_scope_mask(audit, scopes).bits(),
         },
         path_rules,
         net_rules,
+        quiet_ports,
         static_network_filter: selected_static_network_filter(tcp_network, caps, &fallback),
         fallback,
         restrict_flags: restrict_self_flags(caps.kernel_audit_log(), abi),
@@ -1998,12 +2119,14 @@ fn apply_with_abi_inner(
         .set_compatibility(CompatLevel::HardRequirement)
         .handle_access(handled_fs)
         .map_err(|e| NonoError::SandboxInit(format!("Failed to handle fs access: {}", e)))?;
-    if !audit.quiet_paths().is_empty() {
-        ruleset_builder = ruleset_builder.quiet_access(handled_fs).map_err(|e| {
+    let quiet_access_fs = quiet_fs_mask(audit, handled_fs);
+    if !quiet_access_fs.is_empty() {
+        ruleset_builder = ruleset_builder.quiet_access(quiet_access_fs).map_err(|e| {
             NonoError::SandboxInit(format!("Failed to set audit quiet access: {}", e))
         })?;
     }
     let ruleset_builder = ruleset_builder.set_compatibility(CompatLevel::BestEffort);
+    let mut quiet_access_net = BitFlags::<AccessNet>::EMPTY;
 
     // Determine if we need network handling (any mode besides AllowAll)
     let needs_network_handling = tcp_network.handles_tcp()
@@ -2020,7 +2143,7 @@ fn apply_with_abi_inner(
         if !handled_net.is_empty() {
             debug!("Handling network access: {:?}", handled_net);
             landlock_network_active = true;
-            ruleset_builder
+            let mut builder = ruleset_builder
                 .set_compatibility(CompatLevel::HardRequirement)
                 .handle_access(handled_net)
                 .map_err(|e| {
@@ -2028,8 +2151,14 @@ fn apply_with_abi_inner(
                         "Network filtering requested but unsupported by this kernel: {}",
                         e
                     ))
-                })?
-                .set_compatibility(CompatLevel::BestEffort)
+                })?;
+            quiet_access_net = quiet_net_mask(audit, handled_net);
+            if !quiet_access_net.is_empty() {
+                builder = builder.quiet_access(quiet_access_net).map_err(|e| {
+                    NonoError::SandboxInit(format!("Failed to set audit quiet network access: {e}"))
+                })?;
+            }
+            builder.set_compatibility(CompatLevel::BestEffort)
         } else if tcp_network.allows_seccomp_fallback() {
             // Landlock ABI lacks AccessNet. Check seccomp fallback options.
             let fallback = seccomp_network_fallback_mode(caps);
@@ -2084,7 +2213,7 @@ fn apply_with_abi_inner(
         ruleset_builder
     } else {
         debug!("Handling Landlock scopes: {:?}", scopes);
-        ruleset_builder
+        let mut builder = ruleset_builder
             .set_compatibility(CompatLevel::HardRequirement)
             .scope(scopes)
             .map_err(|e| {
@@ -2092,8 +2221,14 @@ fn apply_with_abi_inner(
                     "Landlock scoping requested but unsupported by this kernel: {}",
                     e
                 ))
-            })?
-            .set_compatibility(CompatLevel::BestEffort)
+            })?;
+        let quiet_scoped = quiet_scope_mask(audit, scopes);
+        if !quiet_scoped.is_empty() {
+            builder = builder.quiet_scope(quiet_scoped).map_err(|e| {
+                NonoError::SandboxInit(format!("Failed to set audit quiet scopes: {e}"))
+            })?;
+        }
+        builder.set_compatibility(CompatLevel::BestEffort)
     };
 
     if matches!(caps.signal_mode(), SignalMode::Isolated) && abi.has_scoping() {
@@ -2312,8 +2447,29 @@ fn apply_with_abi_inner(
         }
     }
 
-    // Quiet rules: denials beneath these paths are not audit-logged.
-    for path in audit.quiet_paths() {
+    // Quiet rules: denials beneath these paths and on these ports are not
+    // audit-logged. Skipped when none of the selected rights are handled,
+    // because the kernel rejects a quiet rule without a quiet mask.
+    let quiet_paths: &[PathBuf] = if quiet_access_fs.is_empty() {
+        &[]
+    } else {
+        audit.quiet_paths()
+    };
+    let quiet_ports: &[u16] = if quiet_access_net.is_empty() {
+        &[]
+    } else {
+        audit.quiet_ports()
+    };
+    for port in quiet_ports {
+        debug!("Adding audit quiet rule for port {port}");
+        ruleset = ruleset
+            .set_compatibility(CompatLevel::HardRequirement)
+            .add_rule(NetPort::new(*port, BitFlags::<AccessNet>::EMPTY).quiet(true))
+            .map_err(|e| {
+                NonoError::SandboxInit(format!("Cannot add audit quiet rule for port {port}: {e}"))
+            })?;
+    }
+    for path in quiet_paths {
         let Some(path_fd) = open_quiet_path(path, None)? else {
             continue;
         };
@@ -2440,9 +2596,9 @@ pub fn restrict_execute_with_audit(
             abi.version_string()
         )));
     }
-    if !audit.quiet_paths().is_empty() && !abi.has_quiet_rules() {
+    if audit.uses_quiet_rules() && !abi.has_quiet_rules() {
         return Err(NonoError::SandboxInit(format!(
-            "Command sandbox execute restriction: audit quiet paths require Landlock ABI \
+            "Command sandbox execute restriction: audit quiet rules require Landlock ABI \
              V10+; detected {}",
             abi.version_string()
         )));
@@ -2463,14 +2619,16 @@ pub fn restrict_execute_with_audit(
                 "Command sandbox execute restriction: kernel does not support Landlock Execute: {e}"
             ))
         })?;
-    if !audit.quiet_paths().is_empty() {
-        ruleset_builder = ruleset_builder
-            .quiet_access(AccessFs::Execute)
-            .map_err(|e| {
-                NonoError::SandboxInit(format!(
-                    "Command sandbox execute restriction: audit quiet access: {e}"
-                ))
-            })?;
+    // This layer handles only Execute (and Refer, which it always allows), so
+    // only execute denials can be quieted; quiet ports and scopes do not
+    // apply to it.
+    let quiet_access_fs = quiet_fs_mask(audit, AccessFs::Execute.into());
+    if !quiet_access_fs.is_empty() {
+        ruleset_builder = ruleset_builder.quiet_access(quiet_access_fs).map_err(|e| {
+            NonoError::SandboxInit(format!(
+                "Command sandbox execute restriction: audit quiet access: {e}"
+            ))
+        })?;
     }
     let mut ruleset = ruleset_builder
         .set_compatibility(CompatLevel::BestEffort)
@@ -2521,7 +2679,12 @@ pub fn restrict_execute_with_audit(
     }
 
     // Quiet rules: execute denials beneath these paths are not audit-logged.
-    for path in audit.quiet_paths() {
+    let quiet_paths: &[PathBuf] = if quiet_access_fs.is_empty() {
+        &[]
+    } else {
+        audit.quiet_paths()
+    };
+    for path in quiet_paths {
         let Some(path_fd) = open_quiet_path(path, None)? else {
             continue;
         };
@@ -6633,6 +6796,225 @@ mod tests {
         assert_eq!(plain.attr.syscall_size(), RULESET_ATTR_SIZE_V6);
 
         assert!(prepare_landlock_with_abi(&caps, &DetectedAbi::new(ABI::V9)).is_err());
+    }
+
+    #[test]
+    fn test_every_quiet_option_fails_closed_below_v10() {
+        let options = [
+            crate::KernelAuditLog::new().quiet_fs_access(QuietFsAccess::Read),
+            crate::KernelAuditLog::new().quiet_port(53),
+            crate::KernelAuditLog::new().quiet_net_access(QuietNetAccess::UdpConnectSend),
+            crate::KernelAuditLog::new().quiet_scope(QuietScope::Signal),
+        ];
+        for audit in options {
+            assert!(audit.uses_quiet_rules());
+            let caps = audit_caps(audit.clone());
+            let err = check_kernel_audit_log(&caps, &DetectedAbi::new(ABI::V9))
+                .expect_err("quiet rules need V10");
+            assert!(err.to_string().contains("V10+"), "{audit:?}: {err}");
+            assert!(check_kernel_audit_log(&caps, &DetectedAbi::new(ABI::V10)).is_ok());
+        }
+        assert!(!crate::KernelAuditLog::new().uses_quiet_rules());
+    }
+
+    #[test]
+    fn test_quiet_masks_follow_selection_and_handled_rights() {
+        let handled =
+            AccessFs::ReadFile | AccessFs::ReadDir | AccessFs::WriteFile | AccessFs::Execute;
+        let path = crate::KernelAuditLog::new().quiet_path("/usr");
+        assert_eq!(
+            quiet_fs_mask(&path, handled),
+            handled,
+            "default: every handled right"
+        );
+        assert_eq!(
+            quiet_fs_mask(&path.clone().quiet_fs_access(QuietFsAccess::Read), handled),
+            AccessFs::ReadFile | AccessFs::ReadDir
+        );
+        assert_eq!(
+            quiet_fs_mask(
+                &path
+                    .clone()
+                    .quiet_fs_access(QuietFsAccess::Execute)
+                    .quiet_fs_access(QuietFsAccess::Write),
+                handled
+            ),
+            AccessFs::Execute | AccessFs::WriteFile
+        );
+        assert!(
+            quiet_fs_mask(
+                &path
+                    .clone()
+                    .quiet_fs_access(QuietFsAccess::UnixSocketConnect),
+                handled
+            )
+            .is_empty(),
+            "unhandled ResolveUnix cannot be quieted"
+        );
+        assert!(
+            quiet_fs_mask(
+                &crate::KernelAuditLog::new().quiet_fs_access(QuietFsAccess::Read),
+                handled
+            )
+            .is_empty(),
+            "no quiet paths, no mask"
+        );
+
+        let handled_net = AccessNet::BindTcp | AccessNet::ConnectTcp | AccessNet::ConnectSendUdp;
+        let port = crate::KernelAuditLog::new().quiet_port(53);
+        assert_eq!(quiet_net_mask(&port, handled_net), handled_net);
+        assert_eq!(
+            quiet_net_mask(
+                &port
+                    .clone()
+                    .quiet_net_access(QuietNetAccess::UdpConnectSend)
+                    .quiet_net_access(QuietNetAccess::UdpBind),
+                handled_net
+            ),
+            BitFlags::from(AccessNet::ConnectSendUdp)
+        );
+        assert!(quiet_net_mask(&port, BitFlags::EMPTY).is_empty());
+
+        let scopes = BitFlags::from(Scope::Signal);
+        let both = crate::KernelAuditLog::new()
+            .quiet_scope(QuietScope::Signal)
+            .quiet_scope(QuietScope::AbstractUnixSocket);
+        assert_eq!(quiet_scope_mask(&both, scopes), scopes);
+        assert!(quiet_scope_mask(&crate::KernelAuditLog::new(), scopes).is_empty());
+    }
+
+    #[test]
+    fn test_prepared_quiet_ports_and_scopes() {
+        let mut caps = CapabilitySet::new()
+            .block_network()
+            .allow_tcp_connect(443)
+            .set_signal_mode(SignalMode::AllowSameSandbox)
+            .set_ipc_mode(IpcMode::SharedMemoryOnly);
+        caps.set_kernel_audit_log(
+            crate::KernelAuditLog::new()
+                .quiet_port(53)
+                .quiet_port(443)
+                .quiet_net_access(QuietNetAccess::UdpConnectSend)
+                .quiet_net_access(QuietNetAccess::TcpConnect)
+                .quiet_scope(QuietScope::Signal)
+                .quiet_scope(QuietScope::AbstractUnixSocket),
+        );
+        let v10 = DetectedAbi::new(ABI::V10);
+        let prepared = prepare_landlock_with_abi(&caps, &v10).expect("prepare");
+        assert_eq!(
+            prepared.attr.quiet_access_net,
+            (AccessNet::ConnectTcp | AccessNet::ConnectSendUdp).bits()
+        );
+        assert_eq!(prepared.quiet_ports, vec![53, 443]);
+        assert_eq!(
+            prepared.attr.quiet_scoped,
+            (Scope::Signal | Scope::AbstractUnixSocket).bits()
+        );
+        assert_eq!(prepared.attr.quiet_scoped & !prepared.attr.scoped, 0);
+        assert_eq!(prepared.attr.quiet_access_fs, 0, "no quiet paths");
+        assert_eq!(prepared.attr.syscall_size(), 48);
+        // The allow rule for 443 is untouched by its quiet rule.
+        assert!(
+            prepared.net_rules.iter().any(|r| r.port == 443
+                && r.allowed_access == BitFlags::from(AccessNet::ConnectTcp).bits())
+        );
+
+        // Network allowed: nothing is handled, so ports are not quieted.
+        let mut open = CapabilitySet::new();
+        open.set_kernel_audit_log(crate::KernelAuditLog::new().quiet_port(53));
+        let prepared = prepare_landlock_with_abi(&open, &v10).expect("prepare");
+        assert_eq!(prepared.attr.quiet_access_net, 0);
+        assert!(prepared.quiet_ports.is_empty());
+        assert_eq!(prepared.attr.syscall_size(), RULESET_ATTR_SIZE_V6);
+    }
+
+    #[test]
+    fn test_prepared_quiet_paths_respect_fs_selection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = dir.path().canonicalize().expect("canonical");
+        let selected = audit_caps(
+            crate::KernelAuditLog::new()
+                .quiet_path(&base)
+                .quiet_fs_access(QuietFsAccess::Read),
+        );
+        let v10 = DetectedAbi::new(ABI::V10);
+        let prepared = prepare_landlock_with_abi(&selected, &v10).expect("prepare");
+        assert_eq!(
+            prepared.attr.quiet_access_fs,
+            (AccessFs::ReadFile | AccessFs::ReadDir).bits()
+        );
+        assert_eq!(
+            prepared
+                .path_rules
+                .iter()
+                .filter(|r| r.add_flags == LANDLOCK_ADD_RULE_QUIET)
+                .count(),
+            1
+        );
+
+        // A selection the ruleset does not handle adds no mask and no rules.
+        let unhandled = audit_caps(
+            crate::KernelAuditLog::new()
+                .quiet_path(&base)
+                .quiet_fs_access(QuietFsAccess::UnixSocketConnect),
+        );
+        let prepared = prepare_landlock_with_abi(&unhandled, &v10).expect("prepare");
+        assert_eq!(prepared.attr.quiet_access_fs, 0);
+        assert!(
+            prepared
+                .path_rules
+                .iter()
+                .all(|r| r.add_flags != LANDLOCK_ADD_RULE_QUIET)
+        );
+    }
+
+    /// On a V10 kernel, every quiet option is accepted on both apply paths.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_quiet_options_accepted_by_kernel() {
+        let detected = match detect_abi() {
+            Ok(detected) if detected.has_quiet_rules() => detected,
+            _ => return,
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = dir.path().canonicalize().expect("canonical");
+        let mut caps = CapabilitySet::new()
+            .block_network()
+            .allow_tcp_connect(443)
+            .set_signal_mode(SignalMode::AllowSameSandbox)
+            .set_ipc_mode(IpcMode::SharedMemoryOnly);
+        caps.set_kernel_audit_log(
+            crate::KernelAuditLog::new()
+                .quiet_path(&base)
+                .quiet_fs_access(QuietFsAccess::Read)
+                .quiet_port(53)
+                .quiet_port(443)
+                .quiet_net_access(QuietNetAccess::UdpConnectSend)
+                .quiet_scope(QuietScope::Signal)
+                .quiet_scope(QuietScope::AbstractUnixSocket),
+        );
+        let prepared = prepare_landlock_with_abi(&caps, &detected).expect("prepare");
+        for use_raw in [false, true] {
+            // SAFETY: fork is used in a test helper; child exits via _exit.
+            let child_pid = unsafe { libc::fork() };
+            assert!(child_pid >= 0, "fork() for quiet probe failed");
+            if child_pid == 0 {
+                let applied = if use_raw {
+                    prepared.apply_raw().is_ok()
+                } else {
+                    apply_landlock_with_abi(&caps, &detected).is_ok()
+                        && restrict_execute_with_audit(&["/usr"], caps.kernel_audit_log()).is_ok()
+                };
+                // SAFETY: _exit is async-signal-safe and ends the forked child.
+                unsafe { libc::_exit(if applied { 0 } else { 1 }) };
+            }
+            let mut status = 0;
+            // SAFETY: child_pid is the pid returned by fork in the parent.
+            let waited = unsafe { libc::waitpid(child_pid, &mut status, 0) };
+            assert_eq!(waited, child_pid, "waitpid() for quiet probe failed");
+            assert!(libc::WIFEXITED(status), "quiet probe did not exit normally");
+            assert_eq!(libc::WEXITSTATUS(status), 0, "raw={use_raw}");
+        }
     }
 
     #[test]

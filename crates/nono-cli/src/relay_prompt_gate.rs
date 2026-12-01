@@ -36,10 +36,7 @@ pub(crate) struct RelayRegistration<'a> {
 
 impl Drop for RelayRegistration<'_> {
     fn drop(&mut self) {
-        let mut state = self.gate.lock();
-        state.owner = None;
-        state.paused = false;
-        self.gate.changed.notify_all();
+        self.gate.release();
     }
 }
 
@@ -76,6 +73,14 @@ impl RelayPromptGate {
     /// instead deny every later off-thread prompt for the rest of the session.
     fn lock(&self) -> MutexGuard<'_, GateState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// End the relay's claim on the terminal and wake prompts waiting for it.
+    fn release(&self) {
+        let mut state = self.lock();
+        state.owner = None;
+        state.paused = false;
+        self.changed.notify_all();
     }
 
     fn register(&self) -> RelayRegistration<'_> {
@@ -157,6 +162,13 @@ pub(crate) fn register_relay() -> RelayRegistration<'static> {
     GATE.register()
 }
 
+/// End the relay's claim before its registration drops, when the relay's
+/// I/O has stopped but the session continues. Off-thread prompts then run
+/// without waiting for a pause.
+pub(crate) fn release_relay() {
+    GATE.release();
+}
+
 pub(crate) fn relay_active() -> bool {
     GATE.lock().owner.is_some()
 }
@@ -225,6 +237,26 @@ mod tests {
         let state = gate.lock();
         assert_eq!(state.pending, 0);
         assert!(!state.paused);
+    }
+
+    #[test]
+    fn releasing_a_stopped_relay_lets_waiting_prompts_run() {
+        let gate = leak_gate();
+        let registration = gate.register();
+        let requester = std::thread::spawn(move || {
+            gate.run_paused(Instant::now() + Duration::from_secs(5), || 7)
+        });
+        while gate.lock().pending == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // The relay's I/O stopped; the supervisor loop never pauses it again.
+        gate.release();
+        assert_eq!(requester.join().expect("join requester"), Some(7));
+        // New prompts no longer wait, and the later drop is harmless.
+        assert_eq!(gate.run_paused(Instant::now(), || 8), Some(8));
+        drop(registration);
+        assert!(gate.lock().owner.is_none());
     }
 
     #[test]

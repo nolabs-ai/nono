@@ -94,6 +94,65 @@ pub(crate) fn resolve_supervised_approval_backend(
     Ok(Some(backend))
 }
 
+thread_local! {
+    static APPROVAL_CANCELLED: std::cell::RefCell<Option<Arc<std::sync::atomic::AtomicBool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `decide` with `cancelled` as this thread's approval cancellation flag.
+///
+/// Set the flag once nobody will apply the decision (the supervisor gave up
+/// on it). The backends in this module check it before each request they
+/// send, chain step or platform poll, and stop contacting reviewers.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn with_approval_cancellation<T>(
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+    decide: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<Arc<std::sync::atomic::AtomicBool>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            APPROVAL_CANCELLED.with(|flag| *flag.borrow_mut() = previous);
+        }
+    }
+    let _restore = Restore(APPROVAL_CANCELLED.with(|flag| flag.replace(Some(cancelled))));
+    decide()
+}
+
+/// True once the caller of the approval running on this thread has
+/// cancelled it.
+pub(crate) fn approval_cancelled() -> bool {
+    APPROVAL_CANCELLED.with(|flag| {
+        flag.borrow()
+            .as_ref()
+            .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst))
+    })
+}
+
+/// The decision a backend returns, without contacting anyone, once its
+/// caller has cancelled the request. Nobody applies it.
+fn cancelled_decision() -> Option<ApprovalDecision> {
+    approval_cancelled().then(|| ApprovalDecision::Denied {
+        reason: "approval cancelled: session ended before a decision".to_string(),
+    })
+}
+
+/// Whether the backend [`resolve_supervised_approval_backend`] picks for
+/// `default_backend_name` may decide several requests at once.
+///
+/// True only when that backend cannot reach the terminal prompt: prompts
+/// share one TTY and pause the PTY relay, so they must stay serial. A
+/// webhook, or a chain made only of webhooks, can answer concurrently.
+pub(crate) fn supervised_backend_is_concurrent(
+    backends: &BTreeMap<String, ApprovalBackendConfig>,
+    default_backend_name: Option<&str>,
+) -> bool {
+    default_backend_name.is_some_and(|name| {
+        backends.contains_key(name) && !backend_reaches_terminal(backends, name)
+    })
+}
+
 /// Whether the backend `name` is the terminal prompt or a chain that can
 /// reach it. Used to warn when there is no terminal to prompt on.
 pub(crate) fn backend_reaches_terminal(
@@ -484,6 +543,11 @@ impl WebhookApproval {
     /// The request gets only what is left of this backend's timeout, both as
     /// its HTTP timeout and as the server hold hint.
     fn request_unsigned(&self, body: &[u8], started: Instant) -> Result<ApprovalDecision> {
+        // Checked here as well as on entry: the status notice before this can
+        // block on a redirected stderr while the session ends.
+        if let Some(cancelled) = cancelled_decision() {
+            return Ok(cancelled);
+        }
         let remaining = self.timeout.saturating_sub(started.elapsed());
         if remaining.is_zero() {
             return Ok(ApprovalDecision::Timeout);
@@ -541,6 +605,9 @@ impl WebhookApproval {
     ) -> Result<ApprovalDecision> {
         let mut submitted = false;
         loop {
+            if let Some(cancelled) = cancelled_decision() {
+                return Ok(cancelled);
+            }
             let remaining = self.timeout.saturating_sub(elapsed());
             if remaining.is_zero() {
                 return Ok(ApprovalDecision::Timeout);
@@ -711,6 +778,9 @@ impl ApprovalBackend for WebhookApproval {
     }
 
     fn request_approval(&self, request: &ApprovalRequest) -> Result<ApprovalDecision> {
+        if let Some(cancelled) = cancelled_decision() {
+            return Ok(cancelled);
+        }
         let body = serde_json::to_vec(&WebhookApprovalRequest {
             backend: &self.name,
             request,
@@ -816,6 +886,9 @@ impl ChainApproval {
         request: &ApprovalRequest,
         deadline: Option<Instant>,
     ) -> Result<ApprovalDecision> {
+        if let Some(cancelled) = cancelled_decision() {
+            return Ok(cancelled);
+        }
         match deadline {
             Some(end) if Instant::now() >= end => Ok(ApprovalDecision::Timeout),
             Some(end) => backend.request_approval_with_deadline(request, end),
@@ -869,6 +942,9 @@ impl ChainApproval {
     ) -> ApprovalDecision {
         let mut reasons = Vec::new();
         for backend in &self.backends {
+            if let Some(cancelled) = cancelled_decision() {
+                return cancelled;
+            }
             match Self::request_child(backend, request, deadline) {
                 Ok(ApprovalDecision::Granted) => return ApprovalDecision::Granted,
                 Ok(ApprovalDecision::GrantedForSession) => {
@@ -947,6 +1023,16 @@ mod tests {
         assert!(backend_reaches_terminal(&backends, "either"));
         assert!(!backend_reaches_terminal(&backends, "dialog"));
         assert!(!backend_reaches_terminal(&backends, "remote"));
+
+        assert!(supervised_backend_is_concurrent(&backends, Some("dialog")));
+        assert!(supervised_backend_is_concurrent(&backends, Some("remote")));
+        assert!(!supervised_backend_is_concurrent(&backends, Some("prompt")));
+        assert!(!supervised_backend_is_concurrent(&backends, Some("either")));
+        assert!(!supervised_backend_is_concurrent(
+            &backends,
+            Some("missing")
+        ));
+        assert!(!supervised_backend_is_concurrent(&backends, None));
     }
 
     #[test]
@@ -1556,6 +1642,101 @@ mod tests {
             polls, 4,
             "the fourth 10 ms reply reaches the 40 ms deadline"
         );
+    }
+
+    fn is_cancellation(decision: &ApprovalDecision) -> bool {
+        matches!(decision, ApprovalDecision::Denied { reason } if reason.contains("cancelled"))
+    }
+
+    #[test]
+    fn cancelled_approvals_contact_no_one() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Webhook: the URL is unreachable, so a cancellation decision proves
+        // no request was sent.
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let decision = with_approval_cancellation(cancelled, || {
+            test_webhook(Duration::from_secs(5)).request_approval(&request())
+        })
+        .unwrap();
+        assert!(is_cancellation(&decision), "{decision:?}");
+
+        // Unsigned send: cancelled after entry (during the status notice), so
+        // the POST is never started.
+        let decision = with_approval_cancellation(Arc::new(AtomicBool::new(true)), || {
+            test_webhook(Duration::from_secs(5)).request_unsigned(b"{}", Instant::now())
+        })
+        .unwrap();
+        assert!(is_cancellation(&decision), "{decision:?}");
+
+        // Platform: cancelled after the submit, so no poll follows.
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancelled);
+        let mut steps = 0;
+        let decision = with_approval_cancellation(cancelled, || {
+            test_webhook(Duration::from_secs(5)).drive_platform_approval_with_elapsed(
+                "req-cancel",
+                b"{}",
+                || Duration::ZERO,
+                |_, _| {
+                    steps += 1;
+                    flag.store(true, Ordering::SeqCst);
+                    Ok(reply(202, r#"{"state":"pending"}"#))
+                },
+            )
+        })
+        .unwrap();
+        assert!(is_cancellation(&decision), "{decision:?}");
+        assert_eq!(steps, 1, "no poll after cancellation");
+
+        // Chains: cancelled during the first step, so the second never runs.
+        struct Step {
+            calls: Arc<std::sync::Mutex<u32>>,
+            cancel: Arc<AtomicBool>,
+            decision: ApprovalDecision,
+        }
+        impl ApprovalBackend for Step {
+            fn request_approval(&self, _: &ApprovalRequest) -> Result<ApprovalDecision> {
+                *self.calls.lock().unwrap() += 1;
+                self.cancel.store(true, Ordering::SeqCst);
+                Ok(self.decision.clone())
+            }
+            fn backend_name(&self) -> &str {
+                "step"
+            }
+        }
+        for (mode, first) in [
+            (ApprovalChainMode::All, ApprovalDecision::Granted),
+            (
+                ApprovalChainMode::Any,
+                ApprovalDecision::Denied {
+                    reason: "next".to_string(),
+                },
+            ),
+        ] {
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let calls = Arc::new(std::sync::Mutex::new(0));
+            let step = |decision| -> Arc<dyn ApprovalBackend> {
+                Arc::new(Step {
+                    calls: Arc::clone(&calls),
+                    cancel: Arc::clone(&cancelled),
+                    decision,
+                })
+            };
+            let chain = ChainApproval {
+                name: "cancel-chain".to_string(),
+                mode,
+                backends: vec![step(first), step(ApprovalDecision::Granted)],
+            };
+            let decision =
+                with_approval_cancellation(cancelled, || chain.request_approval(&request()))
+                    .unwrap();
+            assert!(!decision.is_granted(), "{mode:?}: {decision:?}");
+            assert_eq!(*calls.lock().unwrap(), 1, "{mode:?}: second step ran");
+        }
+
+        // The flag applies only inside `with_approval_cancellation`.
+        assert!(!approval_cancelled());
     }
 
     #[test]

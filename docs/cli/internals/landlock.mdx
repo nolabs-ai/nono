@@ -55,7 +55,7 @@ nono automatically detects the highest available ABI and uses it, up to v10. On 
 Two newer access rights would deny traffic that earlier ABIs left alone, so nono handles them only where the policy asks for that restriction:
 
 - **v9 `RESOLVE_UNIX`** is handled only when pathname UNIX sockets are restricted to explicit grants. Filesystem grants never imply socket access.
-- **v10 UDP rights** are handled only in restricted network modes (`--block-net` and proxy-only). With network access allowed, UDP is unaffected, including when TCP port lists are set.
+- **v10 UDP rights** are handled in restricted network modes (`--block-net` and proxy-only), and whenever explicit UDP port grants are set; UDP port grants are a library control the CLI does not expose yet. With network access allowed and no UDP grants, UDP is unaffected, including when TCP port lists are set.
 
 ### Kernel support, library controls, and CLI sessions
 
@@ -68,7 +68,7 @@ The nono library exposes every feature up to v10. A CLI session currently enable
 | v9 `RESOLVE_UNIX` | Opt-in restriction to explicit socket grants | Not used: `af_unix_mediation = "pathname"` still relies on seccomp notification |
 | v10 UDP denial | Restricted network modes | Restricted network modes |
 | v10 UDP port grants | Caller sets them | Not configurable yet |
-| v10 quiet rules | Caller sets quiet paths and ports (optionally limited to chosen rights) and quiet scopes | Not configurable yet |
+| v10 quiet rules | Caller sets quiet paths, quiet ports, and quiet scopes. Quiet paths can be limited to groups of rights: read, write (write, truncate, create, remove, rename and link, device ioctl), execute, and UNIX socket connect; rights within a group cannot be selected individually. Quiet ports can be limited to TCP bind, TCP connect, UDP bind, or UDP connect/send | Not configurable yet |
 
 ## Access Rights Mapping
 

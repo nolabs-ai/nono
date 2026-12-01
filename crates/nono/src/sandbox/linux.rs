@@ -6987,6 +6987,8 @@ mod tests {
             crate::KernelAuditLog::new()
                 .quiet_path(&base)
                 .quiet_fs_access(QuietFsAccess::Read)
+                // Execute gives the stacked execute layer a non-empty mask.
+                .quiet_fs_access(QuietFsAccess::Execute)
                 .quiet_port(53)
                 .quiet_port(443)
                 .quiet_net_access(QuietNetAccess::UdpConnectSend)
@@ -7014,6 +7016,185 @@ mod tests {
             assert_eq!(waited, child_pid, "waitpid() for quiet probe failed");
             assert!(libc::WIFEXITED(status), "quiet probe did not exit normally");
             assert_eq!(libc::WEXITSTATUS(status), 0, "raw={use_raw}");
+        }
+    }
+
+    /// Kernel audit text visible to this process: the auditd log when
+    /// readable, plus the kernel ring buffer (where audit records go when
+    /// auditd is not running). Needs root or CAP_SYSLOG.
+    #[cfg(target_os = "linux")]
+    fn read_audit_text() -> String {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut text = std::fs::read_to_string("/var/log/audit/audit.log").unwrap_or_default();
+        if let Ok(mut kmsg) = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open("/dev/kmsg")
+        {
+            let mut record = [0_u8; 8192];
+            loop {
+                match kmsg.read(&mut record) {
+                    Ok(0) => break,
+                    Ok(n) => text.push_str(&String::from_utf8_lossy(&record[..n])),
+                    // EPIPE: a record was overwritten; keep reading.
+                    Err(e) if e.raw_os_error() == Some(libc::EPIPE) => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+        text
+    }
+
+    /// On an ABI V10 kernel, a quieted denial and a comparable ordinary
+    /// denial both fail with EACCES, but only the ordinary one is audited.
+    /// Covers the main ruleset (read) and the stacked execute layer (execute)
+    /// on both apply paths.
+    ///
+    /// Needs a 7.2+ kernel with audit enabled and permission to read audit
+    /// records, so it is ignored by default. Run it as root:
+    /// `cargo test -p nono --lib --no-run`, then
+    /// `sudo <test binary> --ignored --exact sandbox::linux::tests::test_quiet_denials_are_not_audited`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs ABI V10, audit enabled, and root to read audit records"]
+    fn test_quiet_denials_are_not_audited() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+        let detected = detect_abi().expect("detect Landlock ABI");
+        assert!(
+            detected.has_quiet_rules(),
+            "needs Landlock ABI V10+, found {}",
+            detected.version_string()
+        );
+
+        for use_raw in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let base = dir.path().canonicalize().expect("canonical");
+            // `granted` is readable and executable by the main ruleset, so
+            // exec denials there come from the execute layer. `denied` is not
+            // granted, so read denials there come from the main ruleset.
+            let granted = base.join("granted");
+            let denied = base.join("denied");
+            for sub in ["qexec", "lexec"] {
+                std::fs::create_dir_all(granted.join(sub)).expect("mkdir");
+                let script = granted.join(sub).join("run");
+                std::fs::write(&script, b"#!/bin/sh\nexit 0\n").expect("write script");
+                std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                    .expect("chmod");
+            }
+            for sub in ["qread", "lread"] {
+                std::fs::create_dir_all(denied.join(sub)).expect("mkdir");
+                std::fs::write(denied.join(sub).join("f"), b"x").expect("write");
+            }
+            let quiet_read = denied.join("qread/f");
+            let loud_read = denied.join("lread/f");
+            let quiet_exec = granted.join("qexec/run");
+            let loud_exec = granted.join("lexec/run");
+
+            let mut caps = audit_caps(
+                crate::KernelAuditLog::new()
+                    .quiet_path(denied.join("qread"))
+                    .quiet_path(granted.join("qexec"))
+                    .quiet_fs_access(QuietFsAccess::Read)
+                    .quiet_fs_access(QuietFsAccess::Execute),
+            );
+            for path in [granted.as_path(), Path::new("/usr")] {
+                caps.add_fs(
+                    crate::capability::FsCapability::new_dir(path, AccessMode::Read)
+                        .expect("grant"),
+                );
+            }
+            let prepared = prepare_landlock_with_abi(&caps, &detected).expect("prepare");
+            let cpath = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).expect("cstr");
+            let reads = [cpath(&quiet_read), cpath(&loud_read)];
+            let execs = [cpath(&quiet_exec), cpath(&loud_exec)];
+
+            // SAFETY: fork is used in a test helper; child exits via _exit.
+            let child_pid = unsafe { libc::fork() };
+            assert!(child_pid >= 0, "fork() for audit probe failed");
+            if child_pid == 0 {
+                let applied = if use_raw {
+                    prepared.apply_raw().is_ok()
+                } else {
+                    apply_landlock_with_abi(&caps, &detected).is_ok()
+                };
+                let applied = applied
+                    && restrict_execute_with_audit(&["/usr"], caps.kernel_audit_log()).is_ok();
+                if !applied {
+                    // SAFETY: _exit is async-signal-safe and ends the child.
+                    unsafe { libc::_exit(0xff) };
+                }
+                let mut eacces = 0_i32;
+                for (i, path) in reads.iter().enumerate() {
+                    // SAFETY: path is NUL-terminated; a returned fd is closed.
+                    let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY) };
+                    if fd >= 0 {
+                        // SAFETY: fd was just returned by open().
+                        unsafe { libc::close(fd) };
+                    } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::EACCES) {
+                        eacces |= 1 << i;
+                    }
+                }
+                for (i, path) in execs.iter().enumerate() {
+                    let argv = [path.as_ptr(), std::ptr::null()];
+                    let envp = [std::ptr::null()];
+                    // SAFETY: argv and envp are NULL-terminated arrays of
+                    // NUL-terminated strings that outlive the call. A
+                    // successful exec runs `exit 0`, which fails the check.
+                    unsafe { libc::execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
+                    if std::io::Error::last_os_error().raw_os_error() == Some(libc::EACCES) {
+                        eacces |= 1 << (i + 2);
+                    }
+                }
+                // SAFETY: _exit is async-signal-safe and ends the child.
+                unsafe { libc::_exit(eacces) };
+            }
+            let mut status = 0;
+            // SAFETY: child_pid is the pid returned by fork in the parent.
+            let waited = unsafe { libc::waitpid(child_pid, &mut status, 0) };
+            assert_eq!(waited, child_pid, "waitpid() for audit probe failed");
+            assert!(libc::WIFEXITED(status), "audit probe did not exit normally");
+            assert_eq!(
+                libc::WEXITSTATUS(status),
+                0b1111,
+                "raw={use_raw}: every probe must fail with EACCES \
+                 (bits: quiet read, loud read, quiet exec, loud exec; 0xff=apply failed)"
+            );
+
+            // Records are delivered asynchronously; wait for the ordinary ones.
+            let names = |p: &Path| format!("\"{}\"", p.display());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let text = loop {
+                let text = read_audit_text();
+                if (text.contains(&names(&loud_read)) && text.contains(&names(&loud_exec)))
+                    || std::time::Instant::now() >= deadline
+                {
+                    break text;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            };
+            assert!(
+                text.contains(&names(&loud_read)),
+                "raw={use_raw}: no audit record for the ordinary read denial of {}; \
+                 is audit enabled and readable?",
+                loud_read.display()
+            );
+            assert!(
+                text.contains(&names(&loud_exec)),
+                "raw={use_raw}: no audit record for the ordinary execute-layer denial of {}",
+                loud_exec.display()
+            );
+            assert!(
+                !text.contains(&names(&quiet_read)),
+                "raw={use_raw}: quieted read denial of {} was audited",
+                quiet_read.display()
+            );
+            assert!(
+                !text.contains(&names(&quiet_exec)),
+                "raw={use_raw}: quieted execute-layer denial of {} was audited",
+                quiet_exec.display()
+            );
         }
     }
 

@@ -1008,24 +1008,45 @@ fn open_in_root_strict(root: BorrowedFd<'_>, path: &Path) -> nix::Result<OwnedFd
 /// Used where the opened object must be the one at the path the caller
 /// approved: a component replaced by a symlink after canonicalisation fails
 /// with `ELOOP` instead of redirecting the grant.
+///
+/// `path` must be in canonical form in both lookup modes (see
+/// [`is_canonical_form`]); anything else fails with `EINVAL` before any
+/// lookup, so an empty, relative, or `..` path cannot select the root or a
+/// parent of the intended object.
 fn open_no_symlinks(root: Option<BorrowedFd<'_>>, path: &Path) -> nix::Result<OwnedFd> {
+    if !is_canonical_form(path) {
+        return Err(nix::errno::Errno::EINVAL);
+    }
     match root {
         Some(root) => openat2_path(
             root.as_raw_fd(),
             path,
             RESOLVE_IN_ROOT | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
         ),
-        None => {
-            if !path.is_absolute() {
-                return Err(nix::errno::Errno::EINVAL);
-            }
-            openat2_path(
-                libc::AT_FDCWD,
-                path,
-                RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
-            )
+        None => openat2_path(
+            libc::AT_FDCWD,
+            path,
+            RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
+        ),
+    }
+}
+
+/// Whether `path` is absolute and spelled canonically: no `.` or `..`
+/// components, no repeated or trailing separators. This checks the spelling
+/// only; symlinks are refused by the lookup itself.
+fn is_canonical_form(path: &Path) -> bool {
+    use std::path::Component;
+    if !path.is_absolute() {
+        return false;
+    }
+    let mut rebuilt = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir | Component::Normal(_) => rebuilt.push(component),
+            Component::Prefix(_) | Component::CurDir | Component::ParentDir => return false,
         }
     }
+    rebuilt.as_os_str() == path.as_os_str()
 }
 
 /// `openat2(O_PATH | O_CLOEXEC)` of `path` relative to `dirfd` with the given
@@ -6414,31 +6435,57 @@ mod tests {
         assert_eq!(names, ["a.sock", "b.sock"]);
     }
 
-    /// Quiet paths are opened without following symlinks.
+    /// Quiet paths must be canonical and are opened without following
+    /// symlinks, both unrooted and inside a supplied root.
     #[test]
-    fn test_quiet_path_refuses_symlinks() {
+    fn test_quiet_path_requires_canonical_path_without_symlinks() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let real = dir.path().canonicalize().expect("canonical").join("real");
-        std::fs::create_dir(&real).expect("mkdir");
-        let link = real.with_file_name("link");
-        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        let base = dir.path().canonicalize().expect("canonical");
+        std::fs::create_dir_all(base.join("real/sub")).expect("mkdir");
+        std::os::unix::fs::symlink(base.join("real"), base.join("link")).expect("symlink");
+        let root = std::fs::File::open(&base).expect("open root");
+        let root = Some(std::os::fd::AsFd::as_fd(&root));
 
-        assert!(open_quiet_path(&real, None).expect("open").is_some());
-        assert!(
-            open_quiet_path(&real.with_file_name("missing"), None)
-                .expect("open")
-                .is_none()
-        );
-        for path in [
-            link.clone(),
-            link.join("."),
-            Path::new("relative").to_path_buf(),
-        ] {
-            match open_quiet_path(&path, None) {
-                Err(NonoError::SandboxInit(msg)) => {
-                    assert!(msg.contains("without following symlinks"), "{msg}")
+        // Unrooted paths are absolute host paths; rooted paths are absolute
+        // inside `base`.
+        let cases: [(Option<BorrowedFd<'_>>, PathBuf); 2] =
+            [(None, base.clone()), (root, PathBuf::from("/"))];
+        for (root, prefix) in cases {
+            let rooted = root.is_some();
+            let ok = prefix.join("real");
+            assert!(
+                open_quiet_path(&ok, root).expect("open").is_some(),
+                "rooted={rooted}"
+            );
+            assert!(
+                open_quiet_path(&prefix.join("missing"), root)
+                    .expect("open")
+                    .is_none(),
+                "rooted={rooted}"
+            );
+            let rejected = [
+                PathBuf::new(),
+                PathBuf::from("real"),
+                PathBuf::from("."),
+                PathBuf::from(".."),
+                prefix.join("real/.."),
+                prefix.join("real/sub/../sub"),
+                PathBuf::from(format!("{}/./sub", ok.display())),
+                PathBuf::from(format!("{}/", ok.display())),
+                PathBuf::from(format!("{}//sub", ok.display())),
+                prefix.join("link"),
+                prefix.join("link/sub"),
+            ];
+            for path in rejected {
+                match open_quiet_path(&path, root) {
+                    Err(NonoError::SandboxInit(msg)) => {
+                        assert!(msg.contains("without following symlinks"), "{msg}")
+                    }
+                    other => panic!(
+                        "rooted={rooted}: {:?} was accepted: {other:?}",
+                        path.display()
+                    ),
                 }
-                other => panic!("{} was accepted: {other:?}", path.display()),
             }
         }
     }

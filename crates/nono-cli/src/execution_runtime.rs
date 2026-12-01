@@ -853,12 +853,17 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
             // be built or picked, error out — never quietly drop back to the
             // terminal prompt. Nothing configured returns `None`, keeping the
             // prompt.
+            let default_approval_backend = flags
+                .approval_defaults
+                .as_ref()
+                .and_then(|d| d.backend.clone());
+            let concurrent_approvals = crate::approval_runtime::supervised_backend_is_concurrent(
+                &flags.approval_backends,
+                default_approval_backend.as_deref(),
+            );
             let approval_backend = crate::approval_runtime::resolve_supervised_approval_backend(
                 &flags.approval_backends,
-                flags
-                    .approval_defaults
-                    .as_ref()
-                    .and_then(|d| d.backend.clone()),
+                default_approval_backend,
             )?;
             let exit_result = execute_supervised_runtime(SupervisedRuntimeContext {
                 session_socket_auth: flags.session_socket_auth,
@@ -875,6 +880,7 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
                 audit_signer: audit_signer.as_ref(),
                 redaction_policy: &flags.redaction_policy,
                 approval_backend,
+                concurrent_approvals,
                 #[cfg(target_os = "linux")]
                 network_denial_audit: flags.network_denial_audit,
                 silent: flags.silent,

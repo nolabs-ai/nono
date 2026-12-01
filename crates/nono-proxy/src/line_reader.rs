@@ -6,8 +6,13 @@
 
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
-/// Cap on a single line read via [`read_line_limited`] / [`read_line_limited_string`].
+/// Cap on a chunk-size or trailer line read via [`read_line_limited`] / [`read_line_limited_string`].
 pub(crate) const MAX_LINE_SIZE: usize = 8 * 1024;
+
+/// Cap on a single request/status/header line: half of the 64 KiB cumulative
+/// header-block budget so one large header (cookies, JWTs) is not rejected
+/// below it.
+pub(crate) const MAX_HEADER_LINE_SIZE: usize = 32 * 1024;
 
 /// Read one line from `reader`, erroring once `max_len` bytes buffer without a
 /// newline. `Ok(None)` on clean EOF; otherwise mirrors `read_line`'s semantics.
@@ -136,6 +141,29 @@ mod tests {
         let mut buf = String::new();
         assert!(
             read_line_limited_string(&mut reader, &mut buf, 64)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn header_line_cap_accepts_lines_above_chunk_line_cap() {
+        let mut line = vec![b'a'; MAX_LINE_SIZE * 2];
+        line.extend_from_slice(b"\r\n");
+        let mut reader = tokio::io::BufReader::new(&line[..]);
+        let got = read_line_limited(&mut reader, MAX_HEADER_LINE_SIZE)
+            .await
+            .unwrap();
+        assert_eq!(got.unwrap().len(), MAX_LINE_SIZE * 2 + 2);
+    }
+
+    #[tokio::test]
+    async fn header_line_cap_rejects_line_over_limit() {
+        let mut line = vec![b'a'; MAX_HEADER_LINE_SIZE];
+        line.extend_from_slice(b"\r\n");
+        let mut reader = tokio::io::BufReader::new(&line[..]);
+        assert!(
+            read_line_limited(&mut reader, MAX_HEADER_LINE_SIZE)
                 .await
                 .is_err()
         );

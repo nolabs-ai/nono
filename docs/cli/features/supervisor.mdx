@@ -121,6 +121,8 @@ window before accepting a response. An empty response defaults to denial.
 - **Chain** (implemented): compose backends with `all`/`any` decision modes via `"type": "chain"`.
 - **Policy** (planned): automatic decisions based on predefined rules.
 
+On Linux, when the default backend cannot reach the terminal prompt (a webhook, or a chain of webhooks), the supervisor decides file-open approvals concurrently. Only the process whose open is waiting for a decision waits; the rest of the sandbox keeps running. At most 64 decisions can be pending at once, and further requests are denied until one completes. Terminal prompts, and other approvals such as AF_UNIX socket requests, are still decided one at a time.
+
 ## Diagnostic Footer
 
 When the child exits with a non-zero exit code, nono prints a diagnostic footer to stderr explaining what happened and suggesting fixes.

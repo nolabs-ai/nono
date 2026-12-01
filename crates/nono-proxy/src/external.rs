@@ -66,7 +66,7 @@ pub async fn connect_via_proxy(
     line_reader::read_line_limited_string(
         &mut buf_reader,
         &mut response_line,
-        line_reader::MAX_LINE_SIZE,
+        line_reader::MAX_HEADER_LINE_SIZE,
     )
     .await
     .map_err(|e| {
@@ -90,7 +90,7 @@ pub async fn connect_via_proxy(
         line_reader::read_line_limited_string(
             &mut buf_reader,
             &mut line,
-            line_reader::MAX_LINE_SIZE,
+            line_reader::MAX_HEADER_LINE_SIZE,
         )
         .await
         .map_err(|e| {

@@ -372,6 +372,12 @@ pub struct SupervisorConfig<'a> {
     pub deny_paths: &'a [std::path::PathBuf],
     /// Backend for approval decisions (terminal prompt, webhook, policy engine)
     pub approval_backend: &'a dyn ApprovalBackend,
+    /// The same backend as `approval_backend`, present only when it may decide
+    /// several requests at once. The Linux supervisor then decides file-open
+    /// approvals on worker threads, so one slow decision does not stall every
+    /// other trapped open in the sandbox.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub concurrent_approval_backend: Option<Arc<dyn ApprovalBackend>>,
     /// Session identifier used for audit correlation.
     pub session_id: &'a str,
     /// Whether the launching terminal should be attached immediately.
@@ -2231,67 +2237,70 @@ fn wait_for_child_with_pty(
         }
     };
     let startup_deadline = startup_timeout.map(|cfg| (Instant::now() + cfg.timeout, cfg));
+    // False once the relay's I/O has failed. The child may still run after
+    // closing its terminal, so the loop goes on without the relay: a required
+    // recording must stay monitored until the child exits.
+    let mut relay_live = true;
 
     loop {
-        let (master_fd, client_fd, attach_fd, resize_fd) = pty.poll_fds();
-        let mut pfds = [
-            libc::pollfd {
-                fd: master_fd,
+        if relay_live {
+            let (master_fd, client_fd, attach_fd, resize_fd) = pty.poll_fds();
+            let mut pfds = [master_fd, client_fd, attach_fd, resize_fd].map(|fd| libc::pollfd {
+                fd,
                 events: libc::POLLIN,
                 revents: 0,
-            },
-            libc::pollfd {
-                fd: client_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: attach_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: resize_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
+            });
 
-        let ret = unsafe { libc::poll(pfds.as_mut_ptr(), 4, 200) };
+            // SAFETY: pfds holds four initialized pollfd values for the
+            // duration of the call.
+            let ret = unsafe { libc::poll(pfds.as_mut_ptr(), 4, 200) };
 
-        if ret > 0 {
-            if !handle_pty_poll_events(
-                pty,
-                pfds[0].revents,
-                pfds[1].revents,
-                pfds[2].revents,
-                pfds[3].revents,
-                "PTY wait loop",
-            ) {
-                break;
+            if ret > 0 {
+                if !handle_pty_poll_events(
+                    pty,
+                    pfds[0].revents,
+                    pfds[1].revents,
+                    pfds[2].revents,
+                    pfds[3].revents,
+                    "PTY wait loop",
+                ) {
+                    stop_pty_relay(pty);
+                    relay_live = false;
+                }
+            } else if ret < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::Interrupted {
+                    // waitpid below still ends the loop when the child exits.
+                    warn!("poll() error in PTY wait loop: {}", err);
+                    std::thread::sleep(Duration::from_millis(50));
+                }
             }
-        } else if ret < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() != std::io::ErrorKind::Interrupted {
-                warn!("poll() error in PTY wait loop: {}", err);
-                break;
-            }
+        } else {
+            std::thread::sleep(Duration::from_millis(200));
         }
 
-        let pause_requested = drain_pause_pipe();
-        if pause_requested {
-            pty.sync_current_terminal_winsize();
+        if relay_live {
+            let pause_requested = drain_pause_pipe();
+            if pause_requested {
+                pty.sync_current_terminal_winsize();
+            }
+            let in_band_detach_requested = pty.take_detach_request();
+            handle_pty_detach_request(Some(pty), pause_requested, in_band_detach_requested);
+            handle_pty_signal_relay(Some(pty));
+            handle_pty_suspension(Some(pty), child);
         }
-        let in_band_detach_requested = pty.take_detach_request();
-        handle_pty_detach_request(Some(pty), pause_requested, in_band_detach_requested);
-        handle_pty_signal_relay(Some(pty));
-        handle_pty_suspension(Some(pty), child);
         handle_pty_capture(Some(pty), child);
-        service_off_thread_prompts(Some(pty));
+        if relay_live {
+            service_off_thread_prompts(Some(pty));
+        }
 
         match waitpid(child, Some(WaitPidFlag::WNOHANG)) {
             Ok(WaitStatus::StillAlive) => {
-                if let Some((deadline, timeout_cfg)) = startup_deadline
+                // Like the supervisor loops, the startup timeout applies only
+                // while the relay runs; a child that closed its terminal is
+                // left to exit on its own.
+                if relay_live
+                    && let Some((deadline, timeout_cfg)) = startup_deadline
                     && Instant::now() >= deadline
                     && startup_timeout_should_terminate(Some(pty.is_interactive()))
                 {
@@ -2322,8 +2331,6 @@ fn wait_for_child_with_pty(
             }
         }
     }
-
-    wait_for_child(child)
 }
 
 fn startup_timeout_should_terminate(pty_interactive: Option<bool>) -> bool {
@@ -2868,6 +2875,9 @@ fn run_supervisor_loop(
         seen_request_ids: HashSet::new(),
     };
     let startup_deadline = startup_timeout.map(|cfg| (Instant::now() + cfg.timeout, cfg));
+    // The PTY after its relay stopped: no longer relayed, but a required
+    // recording must stay healthy for as long as the child runs.
+    let mut stopped_pty: Option<&mut crate::pty_proxy::PtyProxy> = None;
 
     loop {
         let (pty_master, pty_client, pty_attach, pty_resize) =
@@ -2956,14 +2966,18 @@ fn run_supervisor_loop(
                     pfds[4].revents,
                     "supervisor loop",
                 )
+                && let Some(p) = pty.take()
             {
-                break;
+                stop_pty_relay(p);
+                stopped_pty = Some(p);
             }
         } else if ret < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() != std::io::ErrorKind::Interrupted {
+                // Keep supervising: waitpid below ends the loop when the
+                // child exits.
                 warn!("poll() error in supervisor loop: {}", err);
-                break;
+                std::thread::sleep(Duration::from_millis(50));
             }
         }
 
@@ -2981,7 +2995,7 @@ fn run_supervisor_loop(
         );
         handle_pty_signal_relay(pty.as_deref_mut());
         handle_pty_suspension(pty.as_deref_mut(), child);
-        handle_pty_capture(pty.as_deref_mut(), child);
+        handle_pty_capture(pty.as_deref_mut().or(stopped_pty.as_deref_mut()), child);
         service_off_thread_prompts(pty.as_deref_mut());
 
         match waitpid(child, Some(WaitPidFlag::WNOHANG)) {
@@ -3023,9 +3037,6 @@ fn run_supervisor_loop(
             }
         }
     }
-
-    let status = wait_for_child(child)?;
-    Ok((status, denials.fs, denials.url))
 }
 
 /// Result of the Linux supervisor loop: child wait status plus the filesystem,
@@ -3128,7 +3139,22 @@ fn run_supervisor_loop(
 ) -> Result<SupervisorLoopResult> {
     let mut network_throttle =
         supervisor_linux::NetworkDenialThrottle::new(config.network_denial_audit);
-    let result = run_supervisor_loop_inner(
+    // Without a wake socket, file-open approvals are decided on this thread
+    // as before: slower for the sandbox, but no decision is lost.
+    let mut approvals = config
+        .concurrent_approval_backend
+        .as_ref()
+        .filter(|_| seccomp_fd.is_some() || proxy_seccomp_fd.is_some())
+        .and_then(|backend| {
+            match supervisor_linux::ConcurrentApprovals::new(Arc::clone(backend)) {
+                Ok(approvals) => Some(approvals),
+                Err(e) => {
+                    warn!("Deciding file-open approvals serially: {}", e);
+                    None
+                }
+            }
+        });
+    let mut result = run_supervisor_loop_inner(
         child,
         sock,
         config,
@@ -3141,7 +3167,18 @@ fn run_supervisor_loop(
         url_listener,
         killed_by_timeout,
         &mut network_throttle,
+        approvals.as_mut(),
     );
+    // Decisions that arrived after the last loop iteration are still recorded
+    // and audited; any still pending are denied and audited as abandoned.
+    if let Some(approvals) = approvals.as_mut() {
+        let mut late_denials = Vec::new();
+        approvals.complete_ready(config, &mut late_denials);
+        approvals.abandon_pending(config);
+        if let Ok((_, denials, _, _)) = result.as_mut() {
+            denials.extend(late_denials);
+        }
+    }
     // The loop has several exits (orphan reaping, startup timeout, errors), so
     // report denials that were enforced but not individually recorded here,
     // where every exit passes, rather than at any one of them.
@@ -3164,6 +3201,7 @@ fn run_supervisor_loop_inner(
     url_listener: Option<&SupervisorListener>,
     killed_by_timeout: &mut bool,
     network_throttle: &mut supervisor_linux::NetworkDenialThrottle,
+    mut approvals: Option<&mut supervisor_linux::ConcurrentApprovals>,
 ) -> Result<SupervisorLoopResult> {
     struct LoopTimer {
         start: Instant,
@@ -3210,6 +3248,9 @@ fn run_supervisor_loop_inner(
     let mut ipc_denials = Vec::new();
     let mut sock_fd_active = true;
     let startup_deadline = startup_timeout.map(|cfg| (Instant::now() + cfg.timeout, cfg));
+    // The PTY after its relay stopped: no longer relayed, but a required
+    // recording must stay healthy for as long as the child runs.
+    let mut stopped_pty: Option<&mut crate::pty_proxy::PtyProxy> = None;
 
     loop {
         loop_timer.iterations += 1;
@@ -3263,6 +3304,14 @@ fn run_supervisor_loop_inner(
             });
             idx
         });
+        // Only wakes poll(); finished decisions are applied below, every pass.
+        if let Some(approvals) = approvals.as_deref() {
+            pfds.push(libc::pollfd {
+                fd: approvals.wake_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
         let pty_base_idx = pfds.len();
         let (pty_master, pty_client, pty_attach, pty_resize) =
             pty.as_ref().map_or((-1, -1, -1, -1), |p| p.poll_fds());
@@ -3297,6 +3346,7 @@ fn run_supervisor_loop_inner(
                         || listener_raw_fd.is_some()
                         || tool_sandbox_listener_fd.is_some()
                         || pty.is_some()
+                        || stopped_pty.is_some()
                     {
                         debug!(
                             "Supervisor socket closed, continuing for seccomp/proxy/PTY/URL/command-mediation listener"
@@ -3330,6 +3380,7 @@ fn run_supervisor_loop_inner(
                                 && tool_sandbox_listener_fd.is_none()
                                 && listener_raw_fd.is_none()
                                 && pty.is_none()
+                                && stopped_pty.is_none()
                             {
                                 break;
                             }
@@ -3353,6 +3404,7 @@ fn run_supervisor_loop_inner(
                             trust_interceptor: trust_interceptor.as_mut(),
                             pty: pty.as_deref_mut(),
                             unix_socket_decisions: &mut unix_socket_decisions,
+                            approvals: approvals.as_deref_mut(),
                         },
                     )
                 {
@@ -3373,6 +3425,7 @@ fn run_supervisor_loop_inner(
                             trust_interceptor: trust_interceptor.as_mut(),
                             pty: pty.as_deref_mut(),
                             unix_socket_decisions: &mut unix_socket_decisions,
+                            approvals: approvals.as_deref_mut(),
                         },
                         &mut *network_throttle,
                         &mut ipc_denials,
@@ -3422,18 +3475,27 @@ fn run_supervisor_loop_inner(
                         pfds[pty_base_idx + 3].revents,
                         "supervisor loop",
                     )
+                    && let Some(p) = pty.take()
                 {
-                    break;
+                    stop_pty_relay(p);
+                    stopped_pty = Some(p);
                 }
             }
             std::cmp::Ordering::Less => {
                 let err = std::io::Error::last_os_error();
                 if err.kind() != std::io::ErrorKind::Interrupted {
+                    // Keep supervising: the child's opens, mediated commands
+                    // and IPC requests wait on this loop. waitpid below still
+                    // ends it when the child exits.
                     warn!("poll() error in supervisor loop: {}", err);
-                    break;
+                    std::thread::sleep(Duration::from_millis(50));
                 }
             }
             std::cmp::Ordering::Equal => {}
+        }
+
+        if let Some(approvals) = approvals.as_deref_mut() {
+            approvals.complete_ready(config, &mut denials.fs);
         }
 
         let pause_requested = drain_pause_pipe();
@@ -3450,7 +3512,7 @@ fn run_supervisor_loop_inner(
         );
         handle_pty_signal_relay(pty.as_deref_mut());
         handle_pty_suspension(pty.as_deref_mut(), child);
-        handle_pty_capture(pty.as_deref_mut(), child);
+        handle_pty_capture(pty.as_deref_mut().or(stopped_pty.as_deref_mut()), child);
         service_off_thread_prompts(pty.as_deref_mut());
 
         // Drain reparented orphans; if the primary child was among them,
@@ -3520,8 +3582,36 @@ fn run_supervisor_loop_inner(
         }
     }
 
+    // Reached only when the supervisor socket closed and nothing else needs
+    // this loop. Answer any decision still pending first, or a process
+    // waiting on one would never return from its open.
+    if let Some(approvals) = approvals {
+        approvals.complete_ready(config, &mut denials.fs);
+        approvals.abandon_pending(config);
+    }
     let status = wait_for_child(child)?;
     Ok((status, denials.fs, ipc_denials, denials.url))
+}
+
+/// Stop relaying a PTY whose I/O has failed while the session continues.
+///
+/// The child may still run after closing its terminal, and its opens,
+/// mediated commands and IPC requests still need the supervisor loop, so the
+/// loop keeps going without the relay. Hand the terminal back as final
+/// teardown would, and end the relay's claim on it so prompts raised off the
+/// supervisor thread stop waiting for a pause that will never come.
+fn stop_pty_relay(pty: &mut crate::pty_proxy::PtyProxy) {
+    debug!("PTY relay stopped; supervising without it until the child exits");
+    pty.drain_master_output(timeouts::pty_drain_timeout());
+    pty.shutdown_attach_listener();
+    pty.release_terminal_for_prompt();
+    // A socket client (`nono attach`) survives the release above. Nothing
+    // reads its connection any more, so close it: the attach command then
+    // restores the user's terminal instead of waiting for the session to end.
+    if pty.has_client() {
+        pty.detach();
+    }
+    crate::relay_prompt_gate::release_relay();
 }
 
 /// Stops the mount mask watch when the session ends.
@@ -5875,6 +5965,7 @@ mod tests {
             protected_roots: &[],
             deny_paths: &[],
             approval_backend: &backend,
+            concurrent_approval_backend: None,
             session_id: "test-session",
             attach_initial_client: false,
             detach_sequence: None,
@@ -6008,6 +6099,7 @@ mod tests {
             protected_roots: &[],
             deny_paths: &[],
             approval_backend: &backend,
+            concurrent_approval_backend: None,
             session_id: "test-proxy-v4",
             attach_initial_client: false,
             detach_sequence: None,
@@ -6107,6 +6199,7 @@ mod tests {
             protected_roots: &[],
             deny_paths: &[],
             approval_backend: &TestDenyBackend,
+            concurrent_approval_backend: None,
             session_id: "test",
             attach_initial_client: false,
             detach_sequence: None,
@@ -6237,6 +6330,7 @@ mod tests {
             protected_roots: &[],
             deny_paths: &[],
             approval_backend: &backend,
+            concurrent_approval_backend: None,
             session_id: "test",
             attach_initial_client: false,
             detach_sequence: None,
@@ -6296,6 +6390,7 @@ mod tests {
             protected_roots: &[],
             deny_paths: &[],
             approval_backend: &backend,
+            concurrent_approval_backend: None,
             session_id: "test",
             attach_initial_client: false,
             detach_sequence: None,
@@ -6371,6 +6466,7 @@ mod tests {
             protected_roots: &[],
             deny_paths: &[],
             approval_backend: &backend,
+            concurrent_approval_backend: None,
             session_id: "test",
             attach_initial_client: false,
             detach_sequence: None,
@@ -6407,6 +6503,7 @@ mod tests {
             protected_roots: &[],
             deny_paths: &[],
             approval_backend: &backend,
+            concurrent_approval_backend: None,
             session_id: "test",
             attach_initial_client: false,
             detach_sequence: None,
@@ -6462,6 +6559,7 @@ mod tests {
             protected_roots: &[],
             deny_paths: &[],
             approval_backend: &backend,
+            concurrent_approval_backend: None,
             session_id: "test",
             attach_initial_client: false,
             detach_sequence: None,
@@ -6622,6 +6720,7 @@ mod tests {
             protected_roots: &[],
             deny_paths: &[],
             approval_backend: &backend,
+            concurrent_approval_backend: None,
             session_id: "test",
             attach_initial_client: false,
             detach_sequence: None,
@@ -6686,6 +6785,7 @@ mod tests {
             protected_roots: &[],
             deny_paths: &[],
             approval_backend: &backend,
+            concurrent_approval_backend: None,
             session_id: "test",
             attach_initial_client: false,
             detach_sequence: None,
@@ -6739,6 +6839,7 @@ mod tests {
             protected_roots: &[],
             deny_paths: &[],
             approval_backend: &backend,
+            concurrent_approval_backend: None,
             session_id: "test",
             attach_initial_client: false,
             detach_sequence: None,
@@ -6811,6 +6912,7 @@ mod tests {
             protected_roots: &[],
             deny_paths: &[],
             approval_backend: &backend,
+            concurrent_approval_backend: None,
             session_id: "test",
             attach_initial_client: false,
             detach_sequence: None,

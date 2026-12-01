@@ -1734,7 +1734,7 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
     line_reader::read_line_limited_string(
         &mut buf_reader,
         &mut first_line,
-        line_reader::MAX_LINE_SIZE,
+        line_reader::MAX_HEADER_LINE_SIZE,
     )
     .await?;
 
@@ -1749,7 +1749,7 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
         let n = line_reader::read_line_limited_string(
             &mut buf_reader,
             &mut line,
-            line_reader::MAX_LINE_SIZE,
+            line_reader::MAX_HEADER_LINE_SIZE,
         )
         .await?;
         if n == 0 || line.trim().is_empty() {
@@ -1886,7 +1886,7 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
                                     line_reader::read_line_limited_string(
                                         &mut buf_reader,
                                         &mut retry_line,
-                                        line_reader::MAX_LINE_SIZE,
+                                        line_reader::MAX_HEADER_LINE_SIZE,
                                     )
                                     .await?;
                                     if retry_line.is_empty() {
@@ -1898,7 +1898,7 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
                                         let n = line_reader::read_line_limited_string(
                                             &mut buf_reader,
                                             &mut line,
-                                            line_reader::MAX_LINE_SIZE,
+                                            line_reader::MAX_HEADER_LINE_SIZE,
                                         )
                                         .await?;
                                         if n == 0 || line.trim().is_empty() {

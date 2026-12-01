@@ -28,7 +28,7 @@ pub use macos::{extension_consume, extension_issue_file, extension_release};
 #[cfg(target_os = "linux")]
 pub use linux::{
     DetectedAbi, LandlockScopePolicy, MAX_ENFORCED_ABI, detect_abi, kernel_abi_version,
-    landlock_scope_policy, restrict_execute,
+    landlock_scope_policy, restrict_execute, restrict_execute_with_audit,
 };
 
 // Re-export Linux opt-in namespace isolation mechanism (NEP-0004)
@@ -226,6 +226,20 @@ impl Sandbox {
     #[cfg(target_os = "linux")]
     pub fn restrict_execute(paths: &[impl AsRef<std::path::Path>]) -> Result<()> {
         linux::restrict_execute(paths)
+    }
+
+    /// Like [`Sandbox::restrict_execute`], with kernel audit logging for the
+    /// layer. See [`linux::restrict_execute_with_audit`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the restriction cannot be applied.
+    #[cfg(target_os = "linux")]
+    pub fn restrict_execute_with_audit(
+        paths: &[impl AsRef<std::path::Path>],
+        audit: &crate::KernelAuditLog,
+    ) -> Result<()> {
+        linux::restrict_execute_with_audit(paths, audit)
     }
 
     /// Check if sandboxing is supported on this platform

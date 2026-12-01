@@ -8,7 +8,7 @@ use crate::error::{NonoError, Result};
 use crate::sandbox::SupportInfo;
 use landlock::{
     ABI, Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, NetPort, PathBeneath,
-    PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr, Scope,
+    PathFd, RestrictSelfAttr, Rule, Ruleset, RulesetAttr, RulesetCreatedAttr, Scope,
 };
 use nix::fcntl::{OFlag, open};
 use nix::sys::stat::Mode;
@@ -20,12 +20,40 @@ use tracing::{debug, info, warn};
 const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
 const LANDLOCK_RULE_NET_PORT: u32 = 2;
 
+/// `landlock_add_rule` flag marking a rule's object as quiet (ABI V10+).
+const LANDLOCK_ADD_RULE_QUIET: u32 = 1 << 0;
+
+/// `landlock_restrict_self` flags (ABI V7+, TSYNC V8+).
+const LANDLOCK_RESTRICT_SELF_LOG_SAME_EXEC_OFF: u32 = 1 << 0;
+const LANDLOCK_RESTRICT_SELF_LOG_NEW_EXEC_ON: u32 = 1 << 1;
+const LANDLOCK_RESTRICT_SELF_LOG_SUBDOMAINS_OFF: u32 = 1 << 2;
+const LANDLOCK_RESTRICT_SELF_TSYNC: u32 = 1 << 3;
+
+/// `struct landlock_ruleset_attr` up to ABI V10. The kernel accepts the
+/// shorter pre-V10 size, which [`RawLandlockRulesetAttr::syscall_size`] uses
+/// when no quiet access is set so older kernels never see the new fields.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct RawLandlockRulesetAttr {
     handled_access_fs: u64,
     handled_access_net: u64,
     scoped: u64,
+    quiet_access_fs: u64,
+    quiet_access_net: u64,
+    quiet_scoped: u64,
+}
+
+/// Size of `struct landlock_ruleset_attr` before ABI V10 added quiet fields.
+const RULESET_ATTR_SIZE_V6: usize = 3 * std::mem::size_of::<u64>();
+
+impl RawLandlockRulesetAttr {
+    fn syscall_size(&self) -> usize {
+        if self.quiet_access_fs == 0 && self.quiet_access_net == 0 && self.quiet_scoped == 0 {
+            RULESET_ATTR_SIZE_V6
+        } else {
+            std::mem::size_of::<Self>()
+        }
+    }
 }
 
 #[repr(C, packed)]
@@ -95,6 +123,8 @@ pub(crate) fn raw_errno() -> i32 {
 struct PreparedPathRule {
     path_fd: OwnedFd,
     allowed_access: u64,
+    /// `landlock_add_rule` flags (`LANDLOCK_ADD_RULE_QUIET` for quiet rules).
+    add_flags: u32,
 }
 
 fn move_fd_above_stdio(fd: OwnedFd) -> std::io::Result<OwnedFd> {
@@ -147,12 +177,22 @@ pub struct PreparedLandlockSandbox {
     net_rules: Vec<PreparedNetRule>,
     static_network_filter: StaticNetworkFilter,
     fallback: SeccompNetFallback,
+    restrict_flags: u32,
 }
 
 impl PreparedLandlockSandbox {
     #[must_use]
     pub fn fallback(&self) -> &SeccompNetFallback {
         &self.fallback
+    }
+
+    /// Flags to pass to `landlock_restrict_self(2)` with the ruleset from
+    /// [`Self::create_ruleset`]: the kernel audit logging flags and, on ABI
+    /// V8+, `LANDLOCK_RESTRICT_SELF_TSYNC`. [`Self::apply_raw`] uses them
+    /// itself.
+    #[must_use]
+    pub fn restrict_self_flags(&self) -> u32 {
+        self.restrict_flags
     }
 
     /// Create the kernel ruleset without restricting the calling process.
@@ -181,7 +221,7 @@ impl PreparedLandlockSandbox {
             let ruleset_fd = libc::syscall(
                 libc::SYS_landlock_create_ruleset,
                 &self.attr as *const RawLandlockRulesetAttr,
-                std::mem::size_of::<RawLandlockRulesetAttr>(),
+                self.attr.syscall_size(),
                 0_u32,
             ) as i32;
             if ruleset_fd < 0 {
@@ -201,7 +241,7 @@ impl PreparedLandlockSandbox {
                     ruleset_fd,
                     LANDLOCK_RULE_PATH_BENEATH,
                     &attr as *const RawLandlockPathBeneathAttr,
-                    0_u32,
+                    rule.add_flags,
                 ) < 0
                 {
                     let errno = raw_errno();
@@ -263,7 +303,12 @@ impl PreparedLandlockSandbox {
                 });
             }
 
-            if libc::syscall(libc::SYS_landlock_restrict_self, ruleset_fd, 0_u32) < 0 {
+            if libc::syscall(
+                libc::SYS_landlock_restrict_self,
+                ruleset_fd,
+                self.restrict_flags,
+            ) < 0
+            {
                 let errno = raw_errno();
                 libc::syscall(libc::SYS_close, ruleset_fd);
                 return Err(RawSandboxError {
@@ -372,6 +417,12 @@ impl DetectedAbi {
         AccessNet::from_all(self.abi).contains(AccessNet::ConnectSendUdp)
     }
 
+    /// Whether Landlock quiet rules (audit suppression) are supported (V10+).
+    #[must_use]
+    pub fn has_quiet_rules(&self) -> bool {
+        self.abi >= ABI::V10
+    }
+
     /// The ABI whose access rights and scopes nono enforces on this kernel.
     ///
     /// This is the detected ABI clamped to [`MAX_ENFORCED_ABI`]. Detection may
@@ -427,6 +478,9 @@ impl DetectedAbi {
         }
         if self.has_udp() {
             features.push("UDP network filtering".to_string());
+        }
+        if self.has_quiet_rules() {
+            features.push("Audit quiet rules".to_string());
         }
         features
     }
@@ -1227,6 +1281,102 @@ fn open_unix_socket_rule(
     Ok(Some(file.into()))
 }
 
+/// Reject kernel audit logging settings this ABI cannot honour.
+fn check_kernel_audit_log(caps: &CapabilitySet, abi: &DetectedAbi) -> Result<()> {
+    let audit = caps.kernel_audit_log();
+    if audit.changes_log_flags() && !abi.has_audit_log_flags() {
+        return Err(NonoError::SandboxInit(format!(
+            "Kernel audit logging flags require Landlock ABI V7+, but this kernel provides {}.",
+            abi.version_string()
+        )));
+    }
+    if !audit.quiet_paths().is_empty() && !abi.has_quiet_rules() {
+        return Err(NonoError::SandboxInit(format!(
+            "Audit quiet paths require Landlock ABI V10+, but this kernel provides {}.",
+            abi.version_string()
+        )));
+    }
+    Ok(())
+}
+
+/// `landlock_restrict_self(2)` flags for these capabilities on this ABI.
+///
+/// Adds `LANDLOCK_RESTRICT_SELF_TSYNC` on V8+ so the domain covers every
+/// thread of the calling process. Call [`check_kernel_audit_log`] first.
+fn restrict_self_flags(audit: &crate::capability::KernelAuditLog, abi: &DetectedAbi) -> u32 {
+    let mut flags = 0;
+    if audit.suppresses_same_exec() {
+        flags |= LANDLOCK_RESTRICT_SELF_LOG_SAME_EXEC_OFF;
+    }
+    if audit.logs_after_exec() {
+        flags |= LANDLOCK_RESTRICT_SELF_LOG_NEW_EXEC_ON;
+    }
+    if audit.suppresses_subdomains() {
+        flags |= LANDLOCK_RESTRICT_SELF_LOG_SUBDOMAINS_OFF;
+    }
+    if abi.has_tsync() {
+        flags |= LANDLOCK_RESTRICT_SELF_TSYNC;
+    }
+    flags
+}
+
+/// Count the threads of the calling process from `/proc/self/task`.
+fn process_thread_count() -> std::io::Result<usize> {
+    let mut count = 0_usize;
+    for entry in std::fs::read_dir("/proc/self/task")? {
+        entry?;
+        count = count.saturating_add(1);
+    }
+    Ok(count)
+}
+
+/// Fail closed when a Landlock domain would cover only the calling thread.
+///
+/// Without TSYNC (ABI V8+), `landlock_restrict_self(2)` restricts only the
+/// calling thread, leaving sibling threads unsandboxed.
+fn ensure_all_threads_covered(abi: &DetectedAbi) -> Result<()> {
+    if abi.has_tsync() {
+        return Ok(());
+    }
+    match process_thread_count() {
+        Ok(1) => Ok(()),
+        Ok(count) => Err(NonoError::SandboxInit(format!(
+            "Cannot sandbox a multi-threaded process ({count} threads) on Landlock {}: \
+             all-thread enforcement (TSYNC) requires ABI V8+. Apply the sandbox before \
+             starting threads, or in a single-threaded child process.",
+            abi.version_string()
+        ))),
+        Err(e) => Err(NonoError::SandboxInit(format!(
+            "Cannot verify that the process is single-threaded (/proc/self/task: {e}); \
+             Landlock {} lacks all-thread enforcement (TSYNC, ABI V8+).",
+            abi.version_string()
+        ))),
+    }
+}
+
+/// Open the inode a quiet rule attaches to, or `None` if the path is missing.
+fn open_quiet_path(path: &Path, root: Option<BorrowedFd<'_>>) -> Result<Option<OwnedFd>> {
+    let opened = match root {
+        None => open(path, OFlag::O_PATH | OFlag::O_CLOEXEC, Mode::empty()),
+        Some(root) => open_in_root(root, path),
+    };
+    match opened {
+        Ok(fd) => Ok(Some(fd)),
+        Err(nix::errno::Errno::ENOENT) => {
+            debug!(
+                "Audit quiet path {} does not exist; no quiet rule added",
+                path.display()
+            );
+            Ok(None)
+        }
+        Err(e) => Err(NonoError::SandboxInit(format!(
+            "Cannot open audit quiet path {}: {}",
+            path.display(),
+            e
+        ))),
+    }
+}
+
 /// Determine which Landlock scopes must be enabled for these capabilities.
 ///
 /// `SignalMode::AllowSameSandbox` has an exact Landlock mapping.
@@ -1360,6 +1510,7 @@ fn prepare_with_abi_inner(
     let target_abi = abi.enforced_abi();
     let scopes = requested_scopes(caps, abi)?;
     check_udp_grants(caps, tcp_network, target_abi)?;
+    check_kernel_audit_log(caps, abi)?;
 
     if tcp_network.handles_tcp()
         && !matches!(caps.network_mode(), NetworkMode::AllowAll)
@@ -1474,6 +1625,7 @@ fn prepare_with_abi_inner(
         path_rules.push(PreparedPathRule {
             path_fd,
             allowed_access: opened.access.effective.bits(),
+            add_flags: 0,
         });
     }
     if handled_fs.contains(AccessFs::ResolveUnix) {
@@ -1492,20 +1644,48 @@ fn prepare_with_abi_inner(
             path_rules.push(PreparedPathRule {
                 path_fd,
                 allowed_access: resolve_unix,
+                add_flags: 0,
             });
         }
     }
+    let quiet_paths = caps.kernel_audit_log().quiet_paths();
+    for path in quiet_paths {
+        let Some(path_fd) = open_quiet_path(path, root)? else {
+            continue;
+        };
+        let path_fd = move_fd_above_stdio(path_fd).map_err(|e| {
+            NonoError::SandboxInit(format!(
+                "Cannot reserve Landlock rule descriptor for audit quiet path {}: {}",
+                path.display(),
+                e
+            ))
+        })?;
+        path_rules.push(PreparedPathRule {
+            path_fd,
+            allowed_access: 0,
+            add_flags: LANDLOCK_ADD_RULE_QUIET,
+        });
+    }
+    let quiet_access_fs = if quiet_paths.is_empty() {
+        0
+    } else {
+        handled_fs.bits()
+    };
 
     Ok(PreparedLandlockSandbox {
         attr: RawLandlockRulesetAttr {
             handled_access_fs: handled_fs.bits(),
             handled_access_net: handled_net.bits(),
             scoped: scopes.bits(),
+            quiet_access_fs,
+            quiet_access_net: 0,
+            quiet_scoped: 0,
         },
         path_rules,
         net_rules,
         static_network_filter: selected_static_network_filter(tcp_network, caps, &fallback),
         fallback,
+        restrict_flags: restrict_self_flags(caps.kernel_audit_log(), abi),
     })
 }
 
@@ -1550,6 +1730,9 @@ fn apply_with_abi_inner(
     );
     let scopes = requested_scopes(caps, abi)?;
     check_udp_grants(caps, tcp_network, target_abi)?;
+    check_kernel_audit_log(caps, abi)?;
+    ensure_all_threads_covered(abi)?;
+    let audit = caps.kernel_audit_log();
 
     if tcp_network.handles_tcp()
         && !matches!(caps.network_mode(), NetworkMode::AllowAll)
@@ -1570,11 +1753,16 @@ fn apply_with_abi_inner(
     // This ensures that if the caller passes a stale or forged ABI higher
     // than the kernel supports, handle_access() fails instead of silently
     // dropping flags via BestEffort.
-    let ruleset_builder = Ruleset::default()
+    let mut ruleset_builder = Ruleset::default()
         .set_compatibility(CompatLevel::HardRequirement)
         .handle_access(handled_fs)
-        .map_err(|e| NonoError::SandboxInit(format!("Failed to handle fs access: {}", e)))?
-        .set_compatibility(CompatLevel::BestEffort);
+        .map_err(|e| NonoError::SandboxInit(format!("Failed to handle fs access: {}", e)))?;
+    if !audit.quiet_paths().is_empty() {
+        ruleset_builder = ruleset_builder.quiet_access(handled_fs).map_err(|e| {
+            NonoError::SandboxInit(format!("Failed to set audit quiet access: {}", e))
+        })?;
+    }
+    let ruleset_builder = ruleset_builder.set_compatibility(CompatLevel::BestEffort);
 
     // Determine if we need network handling (any mode besides AllowAll)
     let needs_network_handling = tcp_network.handles_tcp()
@@ -1886,6 +2074,35 @@ fn apply_with_abi_inner(
         }
     }
 
+    // Quiet rules: denials beneath these paths are not audit-logged.
+    for path in audit.quiet_paths() {
+        let Some(path_fd) = open_quiet_path(path, None)? else {
+            continue;
+        };
+        debug!("Adding audit quiet rule for {}", path.display());
+        ruleset = ruleset
+            .set_compatibility(CompatLevel::HardRequirement)
+            .add_rule(PathBeneath::new(path_fd, BitFlags::<AccessFs>::EMPTY).quiet(true))
+            .map_err(|e| {
+                NonoError::SandboxInit(format!(
+                    "Cannot add audit quiet rule for {}: {}",
+                    path.display(),
+                    e
+                ))
+            })?;
+    }
+
+    // Logging flags and all-thread enforcement. Settings at their kernel
+    // defaults never trigger a compatibility check.
+    ruleset = ruleset
+        .set_compatibility(CompatLevel::HardRequirement)
+        .log_same_exec(!audit.suppresses_same_exec())
+        .and_then(|r| r.log_new_exec(audit.logs_after_exec()))
+        .and_then(|r| r.log_subdomains(!audit.suppresses_subdomains()))
+        .and_then(|r| r.all_threads(abi.has_tsync()))
+        .map_err(|e| NonoError::SandboxInit(format!("Failed to set restrict_self flags: {}", e)))?
+        .set_compatibility(CompatLevel::BestEffort);
+
     // Apply the ruleset - THIS IS IRREVERSIBLE
     let status = ruleset
         .restrict_self()
@@ -1957,7 +2174,26 @@ fn apply_with_abi_inner(
 /// Call this after `apply_auto()` / `apply_landlock()` to lock down which binaries
 /// an already-sandboxed process can exec.
 pub fn restrict_execute(paths: &[impl AsRef<Path>]) -> Result<()> {
+    restrict_execute_with_audit(paths, &crate::capability::KernelAuditLog::default())
+}
+
+/// Like [`restrict_execute`], but configure kernel audit logging for this
+/// layer. Each Landlock layer logs its own denials, so pass the same
+/// [`KernelAuditLog`](crate::KernelAuditLog) as the main sandbox to log
+/// execute denials consistently.
+pub fn restrict_execute_with_audit(
+    paths: &[impl AsRef<Path>],
+    audit: &crate::capability::KernelAuditLog,
+) -> Result<()> {
     let abi = detect_abi()?;
+    if audit.changes_log_flags() && !abi.has_audit_log_flags() {
+        return Err(NonoError::SandboxInit(format!(
+            "Command sandbox execute restriction: kernel audit logging flags require \
+             Landlock ABI V7+; detected {}",
+            abi.version_string()
+        )));
+    }
+    ensure_all_threads_covered(&abi)?;
     if !abi.has_execute() {
         return Err(NonoError::SandboxInit(format!(
             "Command sandbox execute restriction requires Landlock ABI V3+; detected {}",
@@ -2019,6 +2255,19 @@ pub fn restrict_execute(paths: &[impl AsRef<Path>]) -> Result<()> {
                 ))
             })?;
     }
+
+    let ruleset = ruleset
+        .set_compatibility(CompatLevel::HardRequirement)
+        .log_same_exec(!audit.suppresses_same_exec())
+        .and_then(|r| r.log_new_exec(audit.logs_after_exec()))
+        .and_then(|r| r.log_subdomains(!audit.suppresses_subdomains()))
+        .and_then(|r| r.all_threads(abi.has_tsync()))
+        .map_err(|e| {
+            NonoError::SandboxInit(format!(
+                "Command sandbox execute restriction: restrict_self flags: {e}"
+            ))
+        })?
+        .set_compatibility(CompatLevel::BestEffort);
 
     let status = ruleset.restrict_self().map_err(|e| {
         NonoError::SandboxInit(format!(
@@ -5804,6 +6053,196 @@ mod tests {
         ));
     }
 
+    fn audit_caps(audit: crate::KernelAuditLog) -> CapabilitySet {
+        let mut caps = CapabilitySet::new()
+            .set_signal_mode(SignalMode::AllowAll)
+            .set_ipc_mode(IpcMode::Full);
+        caps.set_kernel_audit_log(audit);
+        caps
+    }
+
+    #[test]
+    fn test_restrict_self_flags_follow_audit_config_and_tsync() {
+        let default = crate::KernelAuditLog::new();
+        assert_eq!(restrict_self_flags(&default, &DetectedAbi::new(ABI::V7)), 0);
+        assert_eq!(
+            restrict_self_flags(&default, &DetectedAbi::new(ABI::V8)),
+            LANDLOCK_RESTRICT_SELF_TSYNC
+        );
+        let audit = crate::KernelAuditLog::new()
+            .log_after_exec(true)
+            .suppress_subdomains(true);
+        assert_eq!(
+            restrict_self_flags(&audit, &DetectedAbi::new(ABI::V9)),
+            LANDLOCK_RESTRICT_SELF_LOG_NEW_EXEC_ON
+                | LANDLOCK_RESTRICT_SELF_LOG_SUBDOMAINS_OFF
+                | LANDLOCK_RESTRICT_SELF_TSYNC
+        );
+        let audit = crate::KernelAuditLog::new().suppress_same_exec(true);
+        assert_eq!(
+            restrict_self_flags(&audit, &DetectedAbi::new(ABI::V7)),
+            LANDLOCK_RESTRICT_SELF_LOG_SAME_EXEC_OFF
+        );
+    }
+
+    #[test]
+    fn test_kernel_audit_log_fails_closed_on_old_abis() {
+        let flags = audit_caps(crate::KernelAuditLog::new().log_after_exec(true));
+        assert!(check_kernel_audit_log(&flags, &DetectedAbi::new(ABI::V6)).is_err());
+        assert!(check_kernel_audit_log(&flags, &DetectedAbi::new(ABI::V7)).is_ok());
+
+        let quiet = audit_caps(crate::KernelAuditLog::new().quiet_path("/proc"));
+        let err = check_kernel_audit_log(&quiet, &DetectedAbi::new(ABI::V9))
+            .expect_err("quiet rules need V10");
+        assert!(err.to_string().contains("V10+"));
+        assert!(check_kernel_audit_log(&quiet, &DetectedAbi::new(ABI::V10)).is_ok());
+
+        let default = audit_caps(crate::KernelAuditLog::new());
+        assert!(check_kernel_audit_log(&default, &DetectedAbi::new(ABI::V1)).is_ok());
+    }
+
+    #[test]
+    fn test_prepared_quiet_rules_and_flags() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("missing");
+        let caps = audit_caps(
+            crate::KernelAuditLog::new()
+                .log_after_exec(true)
+                .quiet_path(dir.path())
+                .quiet_path(&missing),
+        );
+        let v10 = DetectedAbi::new(ABI::V10);
+        let prepared = prepare_landlock_with_abi(&caps, &v10).expect("prepare");
+        assert_eq!(
+            prepared.attr.quiet_access_fs,
+            prepared.attr.handled_access_fs
+        );
+        assert_eq!(prepared.attr.syscall_size(), 48);
+        let quiet: Vec<_> = prepared
+            .path_rules
+            .iter()
+            .filter(|rule| rule.add_flags == LANDLOCK_ADD_RULE_QUIET)
+            .collect();
+        assert_eq!(quiet.len(), 1, "missing quiet paths are skipped");
+        assert_eq!(quiet[0].allowed_access, 0);
+        assert_eq!(
+            prepared.restrict_self_flags(),
+            LANDLOCK_RESTRICT_SELF_LOG_NEW_EXEC_ON | LANDLOCK_RESTRICT_SELF_TSYNC
+        );
+
+        let plain = prepare_landlock_with_abi(&audit_caps(crate::KernelAuditLog::new()), &v10)
+            .expect("prepare");
+        assert_eq!(plain.attr.quiet_access_fs, 0);
+        assert_eq!(plain.attr.syscall_size(), RULESET_ATTR_SIZE_V6);
+
+        assert!(prepare_landlock_with_abi(&caps, &DetectedAbi::new(ABI::V9)).is_err());
+    }
+
+    #[test]
+    fn test_multithreaded_process_fails_closed_without_tsync() {
+        // The test harness runs this on a worker thread, so the process has
+        // at least two threads.
+        assert!(process_thread_count().expect("count threads") >= 2);
+        let err = ensure_all_threads_covered(&DetectedAbi::new(ABI::V7))
+            .expect_err("multi-threaded without TSYNC");
+        assert!(err.to_string().contains("TSYNC"));
+        assert!(ensure_all_threads_covered(&DetectedAbi::new(ABI::V8)).is_ok());
+    }
+
+    /// With TSYNC (V8+), a sibling thread started before the sandbox was
+    /// applied is restricted too, on both apply paths.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_tsync_restricts_sibling_threads() {
+        let detected = match detect_abi() {
+            Ok(detected) if detected.has_tsync() => detected,
+            _ => return,
+        };
+        let caps = audit_caps(crate::KernelAuditLog::new());
+        let prepared = prepare_landlock_with_abi(&caps, &detected).expect("prepare");
+
+        for use_raw in [false, true] {
+            // SAFETY: fork is used in a test helper; child exits via _exit.
+            let child_pid = unsafe { libc::fork() };
+            assert!(child_pid >= 0, "fork() for TSYNC probe failed");
+            if child_pid == 0 {
+                let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+                let sibling = std::thread::spawn(move || {
+                    if go_rx.recv().is_err() {
+                        return 2;
+                    }
+                    match std::fs::read_dir("/") {
+                        Ok(_) => 0,
+                        Err(err) if err.raw_os_error() == Some(libc::EACCES) => 1,
+                        Err(_) => 2,
+                    }
+                });
+                let applied = if use_raw {
+                    prepared.apply_raw().is_ok()
+                } else {
+                    apply_landlock_with_abi(&caps, &detected).is_ok()
+                };
+                let code = if applied && go_tx.send(()).is_ok() {
+                    sibling.join().unwrap_or(2)
+                } else {
+                    3
+                };
+                // SAFETY: _exit is async-signal-safe and ends the forked child.
+                unsafe { libc::_exit(code) };
+            }
+            let mut status = 0;
+            // SAFETY: child_pid is the pid returned by fork in the parent.
+            let waited = unsafe { libc::waitpid(child_pid, &mut status, 0) };
+            assert_eq!(waited, child_pid, "waitpid() for TSYNC probe failed");
+            assert!(libc::WIFEXITED(status), "TSYNC probe did not exit normally");
+            assert_eq!(
+                libc::WEXITSTATUS(status),
+                1,
+                "sibling must get EACCES (raw={use_raw}; 0=allowed, 2=other, 3=apply)"
+            );
+        }
+    }
+
+    /// The kernel accepts the V7 logging flags on both apply paths.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_audit_log_flags_accepted_by_kernel() {
+        let detected = match detect_abi() {
+            Ok(detected) if detected.has_audit_log_flags() => detected,
+            _ => return,
+        };
+        let caps = audit_caps(
+            crate::KernelAuditLog::new()
+                .log_after_exec(true)
+                .suppress_subdomains(true),
+        );
+        let prepared = prepare_landlock_with_abi(&caps, &detected).expect("prepare");
+        for use_raw in [false, true] {
+            // SAFETY: fork is used in a test helper; child exits via _exit.
+            let child_pid = unsafe { libc::fork() };
+            assert!(child_pid >= 0, "fork() for audit flag probe failed");
+            if child_pid == 0 {
+                let applied = if use_raw {
+                    prepared.apply_raw().is_ok()
+                } else {
+                    apply_landlock_with_abi(&caps, &detected).is_ok()
+                        && restrict_execute_with_audit(&["/usr"], caps.kernel_audit_log()).is_ok()
+                };
+                // SAFETY: _exit is async-signal-safe and ends the forked child.
+                unsafe { libc::_exit(if applied { 0 } else { 1 }) };
+            }
+            let mut status = 0;
+            // SAFETY: child_pid is the pid returned by fork in the parent.
+            let waited = unsafe { libc::waitpid(child_pid, &mut status, 0) };
+            assert_eq!(waited, child_pid, "waitpid() for audit flag probe failed");
+            assert!(
+                libc::WIFEXITED(status),
+                "audit flag probe did not exit normally"
+            );
+            assert_eq!(libc::WEXITSTATUS(status), 0, "raw={use_raw}");
+        }
+    }
+
     #[test]
     fn test_detected_abi_display() {
         let d = DetectedAbi::new(ABI::V4);
@@ -6848,7 +7287,8 @@ mod tests {
 
     #[test]
     fn prepared_landlock_raw_structs_match_uapi_layout() {
-        assert_eq!(std::mem::size_of::<RawLandlockRulesetAttr>(), 24);
+        assert_eq!(std::mem::size_of::<RawLandlockRulesetAttr>(), 48);
+        assert_eq!(RULESET_ATTR_SIZE_V6, 24);
         assert_eq!(std::mem::size_of::<RawLandlockPathBeneathAttr>(), 12);
         assert_eq!(std::mem::size_of::<RawLandlockNetPortAttr>(), 16);
     }

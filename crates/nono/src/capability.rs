@@ -784,6 +784,97 @@ fn tokenize_sexp(input: &str) -> Result<Vec<String>> {
 /// `ProxyOnly` restricts outbound connections to a single localhost port,
 /// Signal isolation mode for the sandbox.
 ///
+/// Kernel audit logging of sandbox denials.
+///
+/// Linux Landlock only: the flags map to `landlock_restrict_self(2)` logging
+/// flags (ABI V7+), and quiet paths to quiet rules (ABI V10+). Applying a
+/// sandbox that requests a setting the kernel cannot honour fails; check
+/// `DetectedAbi::has_audit_log_flags` and `DetectedAbi::has_quiet_rules`
+/// first. macOS ignores this configuration.
+///
+/// The default matches the kernel's: denials before `execve(2)` and from
+/// nested sandboxes are logged, denials after `execve(2)` are not.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KernelAuditLog {
+    after_exec: bool,
+    suppress_same_exec: bool,
+    suppress_subdomains: bool,
+    quiet_paths: Vec<PathBuf>,
+}
+
+impl KernelAuditLog {
+    /// The kernel's default logging configuration.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Log denials after `execve(2)`, such as those of an exec'd agent
+    /// (`LANDLOCK_RESTRICT_SELF_LOG_NEW_EXEC_ON`).
+    #[must_use]
+    pub fn log_after_exec(mut self, enabled: bool) -> Self {
+        self.after_exec = enabled;
+        self
+    }
+
+    /// Do not log denials before `execve(2)`
+    /// (`LANDLOCK_RESTRICT_SELF_LOG_SAME_EXEC_OFF`).
+    #[must_use]
+    pub fn suppress_same_exec(mut self, enabled: bool) -> Self {
+        self.suppress_same_exec = enabled;
+        self
+    }
+
+    /// Do not log denials from Landlock domains nested inside this sandbox
+    /// (`LANDLOCK_RESTRICT_SELF_LOG_SUBDOMAINS_OFF`).
+    #[must_use]
+    pub fn suppress_subdomains(mut self, enabled: bool) -> Self {
+        self.suppress_subdomains = enabled;
+        self
+    }
+
+    /// Do not log filesystem denials beneath `path` (a Landlock quiet rule).
+    ///
+    /// Access is still denied; only the audit record is omitted. A path that
+    /// does not exist when the sandbox is applied is skipped.
+    #[must_use]
+    pub fn quiet_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.quiet_paths.push(path.into());
+        self
+    }
+
+    /// Whether denials after `execve(2)` are logged.
+    #[must_use]
+    pub fn logs_after_exec(&self) -> bool {
+        self.after_exec
+    }
+
+    /// Whether denials before `execve(2)` are suppressed.
+    #[must_use]
+    pub fn suppresses_same_exec(&self) -> bool {
+        self.suppress_same_exec
+    }
+
+    /// Whether denials from nested domains are suppressed.
+    #[must_use]
+    pub fn suppresses_subdomains(&self) -> bool {
+        self.suppress_subdomains
+    }
+
+    /// Paths beneath which filesystem denials are not logged.
+    #[must_use]
+    pub fn quiet_paths(&self) -> &[PathBuf] {
+        &self.quiet_paths
+    }
+
+    /// Whether any `landlock_restrict_self(2)` logging flag differs from the
+    /// kernel default.
+    #[must_use]
+    pub fn changes_log_flags(&self) -> bool {
+        self.after_exec || self.suppress_same_exec || self.suppress_subdomains
+    }
+}
+
 /// Controls whether the sandboxed process can send signals to processes
 /// outside its own sandbox.
 ///
@@ -1012,6 +1103,8 @@ pub struct CapabilitySet {
     /// explicit [`UnixSocketCapability`] grants. On Linux this handles
     /// Landlock `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` (ABI V9+).
     restrict_pathname_unix_sockets: bool,
+    /// Kernel audit logging of sandbox denials (Linux Landlock V7+/V10+).
+    kernel_audit_log: KernelAuditLog,
     /// Resource ceilings (memory and max processes) for the sandboxed tree.
     /// Plumbed through here so they ride the serialization layer like other
     /// policy; enforced by the supervisor via cgroup v2 on Linux.
@@ -1531,6 +1624,12 @@ impl CapabilitySet {
         self.restrict_pathname_unix_sockets = enabled;
     }
 
+    /// Configure kernel audit logging of sandbox denials; see
+    /// [`KernelAuditLog`].
+    pub fn set_kernel_audit_log(&mut self, audit: KernelAuditLog) {
+        self.kernel_audit_log = audit;
+    }
+
     /// Add to allowed commands list
     pub fn add_allowed_command(&mut self, cmd: impl Into<String>) {
         self.allowed_commands.push(cmd.into());
@@ -1830,6 +1929,12 @@ impl CapabilitySet {
     #[must_use]
     pub fn restricts_pathname_unix_sockets(&self) -> bool {
         self.restrict_pathname_unix_sockets
+    }
+
+    /// Kernel audit logging configuration; see [`KernelAuditLog`].
+    #[must_use]
+    pub fn kernel_audit_log(&self) -> &KernelAuditLog {
+        &self.kernel_audit_log
     }
 
     /// Get allowed commands

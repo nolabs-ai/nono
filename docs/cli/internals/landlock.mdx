@@ -48,7 +48,7 @@ Landlock capabilities have evolved across kernel versions:
 | 6.15+ | v7 | Audit logging flags for `landlock_restrict_self()` |
 | 7.0+ | v8 | `TSYNC` - enforce a ruleset on every thread of a process |
 | 7.1+ | v9 | `RESOLVE_UNIX` - pathname UNIX socket `connect` and addressed `sendmsg` control |
-| 7.2+ | v10 | UDP `bind`, `connect`, and `sendmsg` filtering |
+| 7.2+ | v10 | UDP `bind`, `connect`, and `sendmsg` filtering; quiet rules that omit chosen denials from audit logs |
 
 nono automatically detects the highest available ABI and uses it, up to v10. On older kernels, some features are unavailable but core filesystem sandboxing still works. `nono setup` lists the detected ABI and the features it enables.
 

@@ -2,7 +2,7 @@
 
 use super::http1::{self, HeaderField};
 use crate::error::{ProxyError, Result};
-use crate::line_reader::{MAX_LINE_SIZE, read_line_limited};
+use crate::line_reader::{MAX_HEADER_LINE_SIZE, read_line_limited};
 use crate::reverse;
 use base64::Engine as _;
 use sha1::{Digest, Sha1};
@@ -39,7 +39,7 @@ where
 {
     let read = async {
         let mut reader = BufReader::new(&mut *upstream);
-        let status_line_bytes = read_line_limited(&mut reader, MAX_LINE_SIZE)
+        let status_line_bytes = read_line_limited(&mut reader, MAX_HEADER_LINE_SIZE)
             .await?
             .ok_or_else(|| ProxyError::UpstreamConnect {
                 host: host.to_string(),
@@ -51,7 +51,7 @@ where
         let status = parse_status_line(&status_line)?;
         let mut header_bytes = Vec::new();
         loop {
-            let line = read_line_limited(&mut reader, MAX_LINE_SIZE)
+            let line = read_line_limited(&mut reader, MAX_HEADER_LINE_SIZE)
                 .await?
                 .ok_or_else(|| ProxyError::UpstreamConnect {
                     host: host.to_string(),
@@ -131,9 +131,9 @@ mod tests {
     // unbounded buffer until the 30s connect timeout (or OOM) kicks in.
     #[tokio::test]
     async fn read_response_rejects_unterminated_status_line() {
-        let (mut client, server) = tokio::io::duplex(MAX_LINE_SIZE * 2);
+        let (mut client, server) = tokio::io::duplex(MAX_HEADER_LINE_SIZE * 2);
         client
-            .write_all(&vec![b'a'; MAX_LINE_SIZE + 1])
+            .write_all(&vec![b'a'; MAX_HEADER_LINE_SIZE + 1])
             .await
             .unwrap();
         client.flush().await.unwrap();
@@ -148,13 +148,13 @@ mod tests {
     // though it's still under the cumulative MAX_HEADER_SIZE budget.
     #[tokio::test]
     async fn read_response_rejects_unterminated_header_line() {
-        let (mut client, server) = tokio::io::duplex(MAX_LINE_SIZE * 2);
+        let (mut client, server) = tokio::io::duplex(MAX_HEADER_LINE_SIZE * 2);
         client
             .write_all(b"HTTP/1.1 101 Switching Protocols\r\n")
             .await
             .unwrap();
         client
-            .write_all(&vec![b'a'; MAX_LINE_SIZE + 1])
+            .write_all(&vec![b'a'; MAX_HEADER_LINE_SIZE + 1])
             .await
             .unwrap();
         client.flush().await.unwrap();

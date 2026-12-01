@@ -417,7 +417,7 @@ where
     line_reader::read_line_limited_string(
         &mut buf_reader,
         &mut first_line,
-        line_reader::MAX_LINE_SIZE,
+        line_reader::MAX_HEADER_LINE_SIZE,
     )
     .await?;
     if first_line.is_empty() {
@@ -430,7 +430,7 @@ where
         let n = line_reader::read_line_limited_string(
             &mut buf_reader,
             &mut line,
-            line_reader::MAX_LINE_SIZE,
+            line_reader::MAX_HEADER_LINE_SIZE,
         )
         .await?;
         if n == 0 || line.trim().is_empty() {

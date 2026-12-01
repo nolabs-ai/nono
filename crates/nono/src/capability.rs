@@ -839,8 +839,12 @@ impl KernelAuditLog {
 
     /// Do not log filesystem denials beneath `path` (a Landlock quiet rule).
     ///
-    /// Access is still denied; only the audit record is omitted. A path that
-    /// does not exist when the sandbox is applied is skipped.
+    /// Access is still denied; only the audit record is omitted. `path` must
+    /// be absolute and canonical: it is opened without following symlinks,
+    /// so a path through a symlink (or a component swapped for one before
+    /// the sandbox is applied) is an error rather than quieting a different
+    /// subtree. A path that does not exist when the sandbox is applied is
+    /// skipped.
     #[must_use]
     pub fn quiet_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.quiet_paths.push(path.into());
@@ -1614,11 +1618,16 @@ impl CapabilitySet {
     /// `sendmsg(2)` to the explicit [`UnixSocketCapability`] grants.
     ///
     /// On Linux this makes Landlock handle `LANDLOCK_ACCESS_FS_RESOLVE_UNIX`
-    /// and grant it only beneath each socket grant: a `File` grant attaches
-    /// to the socket inode, and `DirChildren`/`DirSubtree` grants attach to
-    /// the directory. Landlock rules are recursive, so `DirChildren` is
-    /// enforced as a subtree by Landlock alone. Filesystem grants never
-    /// imply socket access. Applying a sandbox with this set fails on
+    /// and grant it only to each socket grant. Grant paths are reopened
+    /// without following symlinks when the sandbox is applied.
+    ///
+    /// - `File` attaches to the socket inode.
+    /// - `DirSubtree` attaches to the directory, covering its whole subtree.
+    /// - `DirChildren` attaches to each socket directly inside the directory
+    ///   when the sandbox is applied. Sockets in subdirectories, symlinks,
+    ///   and sockets that other processes create there later are denied.
+    ///
+    /// Filesystem grants never imply socket access. Applying a sandbox with this set fails on
     /// kernels older than Landlock ABI V9; check `DetectedAbi::has_resolve_unix`
     /// first. Sockets bound inside the sandbox remain reachable from it.
     ///

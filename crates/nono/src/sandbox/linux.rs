@@ -1576,12 +1576,11 @@ fn ensure_all_threads_covered(abi: &DetectedAbi) -> Result<()> {
 }
 
 /// Open the inode a quiet rule attaches to, or `None` if the path is missing.
+///
+/// Symlinks are never followed, so a quiet rule cannot be redirected to a
+/// subtree the caller did not choose; a non-canonical path is an error.
 fn open_quiet_path(path: &Path, root: Option<BorrowedFd<'_>>) -> Result<Option<OwnedFd>> {
-    let opened = match root {
-        None => open(path, OFlag::O_PATH | OFlag::O_CLOEXEC, Mode::empty()),
-        Some(root) => open_in_root(root, path),
-    };
-    match opened {
+    match open_no_symlinks(root, path) {
         Ok(fd) => Ok(Some(fd)),
         Err(nix::errno::Errno::ENOENT) => {
             debug!(
@@ -1591,7 +1590,8 @@ fn open_quiet_path(path: &Path, root: Option<BorrowedFd<'_>>) -> Result<Option<O
             Ok(None)
         }
         Err(e) => Err(NonoError::SandboxInit(format!(
-            "Cannot open audit quiet path {}: {}",
+            "Cannot open audit quiet path {} without following symlinks (it must be \
+             absolute and canonical): {}",
             path.display(),
             e
         ))),
@@ -6412,6 +6412,35 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, ["a.sock", "b.sock"]);
+    }
+
+    /// Quiet paths are opened without following symlinks.
+    #[test]
+    fn test_quiet_path_refuses_symlinks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().canonicalize().expect("canonical").join("real");
+        std::fs::create_dir(&real).expect("mkdir");
+        let link = real.with_file_name("link");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+
+        assert!(open_quiet_path(&real, None).expect("open").is_some());
+        assert!(
+            open_quiet_path(&real.with_file_name("missing"), None)
+                .expect("open")
+                .is_none()
+        );
+        for path in [
+            link.clone(),
+            link.join("."),
+            Path::new("relative").to_path_buf(),
+        ] {
+            match open_quiet_path(&path, None) {
+                Err(NonoError::SandboxInit(msg)) => {
+                    assert!(msg.contains("without following symlinks"), "{msg}")
+                }
+                other => panic!("{} was accepted: {other:?}", path.display()),
+            }
+        }
     }
 
     #[test]

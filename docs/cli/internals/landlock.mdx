@@ -59,7 +59,7 @@ Two newer access rights would deny traffic that earlier ABIs left alone, so nono
 
 ### Kernel support, library controls, and CLI sessions
 
-The nono library exposes every feature up to v10. A CLI session currently enables only some of them:
+The nono library uses each ABI up to v10, but does not yet expose every v10 quiet-rule option, and a CLI session enables less than the library offers:
 
 | Feature | Library | CLI session |
 |---------|---------|-------------|
@@ -68,7 +68,7 @@ The nono library exposes every feature up to v10. A CLI session currently enable
 | v9 `RESOLVE_UNIX` | Opt-in restriction to explicit socket grants | Not used: `af_unix_mediation = "pathname"` still relies on seccomp notification |
 | v10 UDP denial | Restricted network modes | Restricted network modes |
 | v10 UDP port grants | Caller sets them | Not configurable yet |
-| v10 quiet rules | Caller sets filesystem quiet paths | Not configurable yet |
+| v10 quiet rules | Caller sets filesystem quiet paths, which quiet every handled filesystem right; per-right selection, network-port, and scope quiet rules are not exposed | Not configurable yet |
 
 ## Access Rights Mapping
 

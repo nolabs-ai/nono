@@ -41,8 +41,11 @@ fn round_trip_minimal() {
     let json = r#"{ "version": "0.1.0" }"#;
     let manifest = CapabilityManifest::from_json(json).expect("parse");
     let serialized = manifest.to_json().expect("serialize");
-    let reparsed = CapabilityManifest::from_json(&serialized).expect("reparse");
-    assert_eq!(manifest.version.as_str(), reparsed.version.as_str());
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&serialized).expect("parse serialized JSON"),
+        serde_json::json!({"version": "0.1.0"})
+    );
+    CapabilityManifest::from_json(&serialized).expect("reparse");
 }
 
 #[test]

@@ -36,9 +36,6 @@ use zeroize::Zeroizing;
 /// memory ceiling consistent.
 const MAX_HEADER_SIZE: usize = 64 * 1024;
 
-type InterceptResponseRewrite<'a> =
-    Box<dyn Fn(u16, &[(String, String)], &[u8]) -> Result<Vec<u8>> + Send + Sync + 'a>;
-
 /// Resolved upstream proxy for the intercept path.
 ///
 /// When `Some`, the upstream leg of the intercepted request must chain
@@ -536,8 +533,20 @@ pub(crate) async fn select_intercept_route<'a>(
     let mut catchall_passthrough: Vec<(&str, &crate::route::LoadedRoute)> = Vec::new();
     let mut has_endpoint_only_route = false;
     let mut endpoint_authorized = false;
+    let mut ambiguous_path_refused = false;
     let mut endpoint_approvals: Vec<crate::endpoint_approval::PendingApproval<'_>> = Vec::new();
     let mut credential_approvals: Vec<crate::endpoint_approval::PendingApproval<'_>> = Vec::new();
+    // The catch-all exemption for ambiguous paths is decided per route, but
+    // which route is selected decides everything forwarded with the request:
+    // a managed credential, redeemed phantoms, approvals, rate limits. A
+    // route that refuses this path as ambiguous might match under another
+    // reading of it and change that selection, whether or not it forwards a
+    // credential itself. So the exemption holds only when no route on this
+    // upstream refuses the path; otherwise every endpoint-constrained route
+    // refuses it, exactly as before the exemption existed.
+    let path_refused_as_ambiguous = candidates
+        .iter()
+        .any(|(_, route)| route.endpoint_policy.refuses_ambiguous_path(method, path));
     for (prefix, route) in &candidates {
         if request
             .websocket_path
@@ -565,13 +574,18 @@ pub(crate) async fn select_intercept_route<'a>(
             .operation
             .filter(|_| resolves_operation)
             .map(|op| op.protocol.as_str());
-        match route
-            .endpoint_policy
-            .evaluate_request(&crate::config::EndpointRequest {
-                method,
-                path,
-                operation: operation_name,
-            }) {
+        let outcome = if path_refused_as_ambiguous {
+            crate::config::CompiledEndpointPolicy::ambiguous_path_denial()
+        } else {
+            route
+                .endpoint_policy
+                .evaluate_request(&crate::config::EndpointRequest {
+                    method,
+                    path,
+                    operation: operation_name,
+                })
+        };
+        match outcome {
             EndpointPolicyOutcome::Allow { rule_label } => {
                 audit::log_l7_policy_decision(
                     audit_log,
@@ -681,6 +695,8 @@ pub(crate) async fn select_intercept_route<'a>(
                 if !route.endpoint_policy.is_explicit() {
                     if !route.requires_managed_credential {
                         has_endpoint_only_route = true;
+                        ambiguous_path_refused |=
+                            rule_label == crate::config::AMBIGUOUS_PATH_RULE_LABEL;
                     }
                     continue;
                 }
@@ -718,8 +734,12 @@ pub(crate) async fn select_intercept_route<'a>(
     // gated the request but failed authorization. Mirrors `route::select_route`.
     if has_endpoint_only_route && !endpoint_authorized {
         let reason = format!(
-            "endpoint rules denied {} {}: no rule matched on {}:{}",
-            method, path, host, port
+            "endpoint rules denied {} {}: {} on {}:{}",
+            method,
+            path,
+            crate::config::endpoint_rules_denial_cause(ambiguous_path_refused),
+            host,
+            port
         );
         warn!("tls_intercept: {}", reason);
         audit::log_denied(
@@ -1275,6 +1295,54 @@ where
         return handle_websocket_upgrade(tls_stream, ctx, route, service, &req, cred).await;
     }
 
+    if let Some(endpoint) =
+        oauth_endpoint.filter(|endpoint| ctx.oauth_capture_store.has_command_store(endpoint))
+    {
+        let Some(body) = take_or_read_body(tls_stream, &req).await? else {
+            return Ok(());
+        };
+        let content_type = reverse::filter_headers(&req.header_bytes, "")
+            .into_iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            .map(|(_, value)| value);
+        let store = Arc::clone(&ctx.oauth_capture_store);
+        let endpoint = endpoint.clone();
+        let is_post = req.method == "POST";
+        let (mut body, refresh) = tokio::task::spawn_blocking(move || {
+            let body = Zeroizing::new(body);
+            let refresh = store.command_refresh(&endpoint, &body, content_type.as_deref(), is_post);
+            (body, refresh)
+        })
+        .await
+        .map_err(|_| ProxyError::Credential("OAuth refresh task failed".into()))?;
+        match refresh {
+            Ok(Some((content_type, body))) => {
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nPragma: no-cache\r\nConnection: close\r\n\r\n",
+                    body.len(),
+                );
+                tls_stream.write_all(headers.as_bytes()).await?;
+                tls_stream.write_all(&body).await?;
+                tls_stream.flush().await?;
+                audit::log_l7_request(
+                    ctx.audit_log,
+                    audit::ProxyMode::ConnectIntercept,
+                    &audit::EventContext::default(),
+                    ctx.host,
+                    &req.method,
+                    &req.path,
+                    200,
+                );
+                return Ok(());
+            }
+            Ok(None) => req.body = Some(std::mem::take(&mut *body)),
+            Err(_) => {
+                reverse::send_credential_capture_error(tls_stream, req.method == "HEAD").await?;
+                return Ok(());
+            }
+        }
+    }
+
     // --- Path / credential transformation ---
     // Shared with the HTTP/2 path so URL-mode injection cannot diverge.
     let transformed_path = reverse::transform_path_for_credential(cred, &req.path)?;
@@ -1496,40 +1564,31 @@ where
         method: &req.method,
         path: &req.path,
     };
-    let response_rewrite: Option<InterceptResponseRewrite<'_>> =
-        if let Some(endpoint) = oauth_endpoint {
-            Some(Box::new(
-                move |status: u16, headers: &[(String, String)], body: &[u8]| {
-                    if (200..300).contains(&status) {
-                        ctx.oauth_capture_store
-                            .rewrite_response_body(endpoint, headers, body)
-                    } else {
-                        ctx.oauth_capture_store
-                            .inspect_capture_host_response(&host_port, &path, status, body)
-                    }
-                },
-            ))
+    let response_rewrite: Option<forward::OwnedResponseRewrite> =
+        if let Some(endpoint) = oauth_endpoint.cloned() {
+            let store = Arc::clone(&ctx.oauth_capture_store);
+            Some(Box::new(move |status, headers, body| {
+                if (200..300).contains(&status) {
+                    store.rewrite_response_body(&endpoint, headers, body)
+                } else {
+                    store.inspect_capture_host_response(&host_port, &path, status, body)
+                }
+            }))
         } else if is_oauth_capture_host {
-            Some(Box::new(
-                move |status: u16, _headers: &[(String, String)], body: &[u8]| {
-                    ctx.oauth_capture_store
-                        .inspect_capture_host_response(&host_port, &path, status, body)
-                },
-            ))
+            let store = Arc::clone(&ctx.oauth_capture_store);
+            Some(Box::new(move |status, _headers, body| {
+                store.inspect_capture_host_response(&host_port, &path, status, body)
+            }))
         } else {
             None
         };
-    let response_rewrite_ref = response_rewrite
-        .as_ref()
-        .map(|rewrite| rewrite.as_ref() as forward::ResponseRewrite<'_>);
-
-    if let Err(e) = forward::forward_request_with_response_rewrite(
+    if let Err(e) = forward::forward_request_with_blocking_rewrite(
         tls_stream,
         request.as_bytes(),
         &body,
         upstream_spec,
         audit_ctx,
-        response_rewrite_ref,
+        response_rewrite,
     )
     .await
     {
@@ -2922,50 +2981,234 @@ mod tests {
     /// Two managed-credential routes sharing one upstream with disjoint
     /// `endpoint_rules` must each authorize their own path and inject their own
     /// credential; a path covered by neither is an un-credentialed passthrough.
+    fn cred_route(prefix: &str, path: &str) -> crate::config::RouteConfig {
+        crate::config::RouteConfig {
+            redeem_phantoms: Vec::new(),
+            prefix: prefix.to_string(),
+            upstream: "https://example.com".to_string(),
+            credential_key: Some(format!("env://{}_TOKEN", prefix.to_uppercase())),
+            inject_mode: crate::config::InjectMode::Header,
+            inject_header: "Authorization".to_string(),
+            credential_format: Some("Bearer {}".to_string()),
+            path_pattern: None,
+            path_replacement: None,
+            query_param_name: None,
+            proxy: None,
+            env_var: None,
+            phantom_format: None,
+            endpoint_rules: vec![crate::config::EndpointRule {
+                method: "GET".to_string(),
+                path: path.into(),
+            }],
+            tls_ca: None,
+            tls_client_cert: None,
+            tls_client_key: None,
+            oauth2: None,
+            aws_auth: None,
+            endpoint_policy: None,
+            spiffe: None,
+            upgrades: vec![],
+            rate_limit: None,
+        }
+    }
+
+    fn req<'a>(method: &'a str, path: &'a str) -> InterceptRouteRequest<'a> {
+        InterceptRouteRequest {
+            method,
+            path,
+            websocket_path: None,
+            operation: None,
+        }
+    }
+
+    /// #1956 review: the catch-all exemption for ambiguous paths must not
+    /// change credential selection. A `/**` credential route overlapping a
+    /// path-specific one is rejected for clean paths matching both, so an
+    /// ambiguous path (which the upstream may read as such a path) must not
+    /// get the `/**` route's credential on its own.
+    #[tokio::test]
+    async fn select_intercept_route_ambiguous_path_keeps_credential_selection_fail_closed() {
+        let ambiguous = "/other%2f..%2frepos%2fx";
+
+        let routes = vec![cred_route("all", "/**"), cred_route("repos", "/repos/**")];
+        let store = RouteStore::load(&routes).await.unwrap();
+        // Controls: a clean path matching both is rejected; one matching only
+        // the catch-all selects it.
+        assert!(matches!(
+            select_intercept_route(
+                &store,
+                "example.com",
+                443,
+                req("GET", "/repos/x"),
+                None,
+                None
+            )
+            .await,
+            RouteSelection::Rejected(_)
+        ));
+        match select_intercept_route(&store, "example.com", 443, req("GET", "/other"), None, None)
+            .await
+        {
+            RouteSelection::Selected(Some(selected)) => assert_eq!(selected.id, "all"),
+            _ => panic!("/other must select the catch-all route"),
+        }
+        if let RouteSelection::Selected(Some(selected)) = select_intercept_route(
+            &store,
+            "example.com",
+            443,
+            req("GET", ambiguous),
+            None,
+            None,
+        )
+        .await
+        {
+            panic!(
+                "ambiguous path must not inject a credential, selected route '{}'",
+                selected.id
+            );
+        }
+
+        // A lone catch-all credential route has no selection to change: the
+        // exemption applies.
+        let routes = vec![cred_route("all", "/**")];
+        let store = RouteStore::load(&routes).await.unwrap();
+        match select_intercept_route(
+            &store,
+            "example.com",
+            443,
+            req("GET", ambiguous),
+            None,
+            None,
+        )
+        .await
+        {
+            RouteSelection::Selected(Some(selected)) => assert_eq!(selected.id, "all"),
+            _ => panic!("a lone /** credential route must admit the ambiguous path"),
+        }
+    }
+
+    /// A credential-less route, optionally redeeming phantoms.
+    fn passthrough_route(prefix: &str, path: &str, redeem: &[&str]) -> crate::config::RouteConfig {
+        crate::config::RouteConfig {
+            credential_key: None,
+            credential_format: None,
+            redeem_phantoms: redeem.iter().map(|s| (*s).to_string()).collect(),
+            ..cred_route(prefix, path)
+        }
+    }
+
+    /// A managed-credential route with no endpoint rules.
+    fn no_rule_cred_route(prefix: &str) -> crate::config::RouteConfig {
+        crate::config::RouteConfig {
+            endpoint_rules: Vec::new(),
+            ..cred_route(prefix, "/unused")
+        }
+    }
+
+    fn catch_all_policy_rule() -> crate::config::EndpointPolicyRule {
+        crate::config::EndpointPolicyRule {
+            method: "GET".to_string(),
+            path: "/**".into(),
+            backend: None,
+            reason: None,
+            timeout_secs: None,
+            operations: None,
+        }
+    }
+
+    const AMBIGUOUS_REPOS_PATH: &str = "/other%2f..%2frepos%2fx";
+
+    async fn select_ambiguous<'a>(store: &'a RouteStore) -> RouteSelection<'a> {
+        let request = req("GET", AMBIGUOUS_REPOS_PATH);
+        select_intercept_route(store, "example.com", 443, request, None, None).await
+    }
+
+    /// #1956 review: a sibling that refuses the ambiguous path restores the
+    /// pre-exemption outcome for every route, whatever the sibling forwards.
+    /// A path-specific route that redeems nothing can still win selection for
+    /// a clean path, so dropping it must not let a `/**` sibling redeem.
+    #[tokio::test]
+    async fn select_intercept_route_ambiguous_path_refused_by_any_sibling_denies() {
+        for (specific_redeem, broad_redeem) in [
+            (&["repos-token"][..], &["broad-token"][..]),
+            (&[][..], &["broad-token"][..]),
+            (&[][..], &[][..]),
+        ] {
+            let routes = vec![
+                passthrough_route("repos", "/repos/**", specific_redeem),
+                passthrough_route("all", "/**", broad_redeem),
+            ];
+            let store = RouteStore::load(&routes).await.unwrap();
+            assert!(
+                matches!(
+                    select_ambiguous(&store).await,
+                    RouteSelection::Rejected(403)
+                ),
+                "specific={specific_redeem:?} broad={broad_redeem:?}"
+            );
+        }
+
+        // An explicit `/**` allow beside a path-specific credential route
+        // refuses the path, as an explicit policy did before the exemption.
+        let mut explicit = passthrough_route("explicit", "/unused", &[]);
+        explicit.endpoint_rules = Vec::new();
+        explicit.endpoint_policy = Some(crate::config::EndpointPolicyConfig {
+            allow: vec![catch_all_policy_rule()],
+            ..crate::config::EndpointPolicyConfig::default()
+        });
+        let routes = vec![cred_route("repos", "/repos/**"), explicit];
+        let store = RouteStore::load(&routes).await.unwrap();
+        assert!(matches!(
+            select_ambiguous(&store).await,
+            RouteSelection::Rejected(403)
+        ));
+
+        // A lone catch-all route has no selection to change: admitted.
+        let routes = vec![passthrough_route("all", "/**", &["broad-token"])];
+        let store = RouteStore::load(&routes).await.unwrap();
+        match select_ambiguous(&store).await {
+            RouteSelection::Selected(Some(selected)) => assert_eq!(selected.id, "all"),
+            _ => panic!("a lone /** route must admit the ambiguous path"),
+        }
+    }
+
+    /// #1956 review: a `/**` approval on a managed route must not be skipped.
+    /// With a path-specific sibling refusing the path, the approval route
+    /// hard-denies (as before the exemption) instead of being dropped in
+    /// favour of a no-rule route's credential without a prompt.
+    #[tokio::test]
+    async fn select_intercept_route_ambiguous_path_does_not_skip_approval_for_fallback() {
+        let mut approve = no_rule_cred_route("approve");
+        approve.endpoint_policy = Some(crate::config::EndpointPolicyConfig {
+            default: crate::config::EndpointPolicyDefault {
+                decision: crate::config::EndpointPolicyDecision::Allow,
+                backend: None,
+                timeout_secs: None,
+            },
+            approve: vec![catch_all_policy_rule()],
+            ..crate::config::EndpointPolicyConfig::default()
+        });
+        let routes = vec![
+            cred_route("repos", "/repos/**"),
+            approve,
+            no_rule_cred_route("fallback"),
+        ];
+        let store = RouteStore::load(&routes).await.unwrap();
+        // A backend that would grant: the denial must not depend on a prompt,
+        // and no credential may be selected even if one were answered.
+        let registry = decision_registry(|| Ok(nono::ApprovalDecision::Granted));
+        let request = req("GET", AMBIGUOUS_REPOS_PATH);
+        assert!(matches!(
+            select_intercept_route(&store, "example.com", 443, request, None, Some(&registry))
+                .await,
+            RouteSelection::Rejected(403)
+        ));
+    }
+
     /// Regression test: a sibling route's legacy default-deny must not
     /// hard-deny (403) a request another route on the same upstream allows.
     #[tokio::test]
     async fn select_intercept_route_disjoint_credential_routes_do_not_cross_deny() {
-        fn cred_route(prefix: &str, path: &str) -> crate::config::RouteConfig {
-            crate::config::RouteConfig {
-                redeem_phantoms: Vec::new(),
-                prefix: prefix.to_string(),
-                upstream: "https://example.com".to_string(),
-                credential_key: Some(format!("env://{}_TOKEN", prefix.to_uppercase())),
-                inject_mode: crate::config::InjectMode::Header,
-                inject_header: "Authorization".to_string(),
-                credential_format: Some("Bearer {}".to_string()),
-                path_pattern: None,
-                path_replacement: None,
-                query_param_name: None,
-                proxy: None,
-                env_var: None,
-                phantom_format: None,
-                endpoint_rules: vec![crate::config::EndpointRule {
-                    method: "GET".to_string(),
-                    path: path.into(),
-                }],
-                tls_ca: None,
-                tls_client_cert: None,
-                tls_client_key: None,
-                oauth2: None,
-                aws_auth: None,
-                endpoint_policy: None,
-                spiffe: None,
-                upgrades: vec![],
-                rate_limit: None,
-            }
-        }
-
-        fn req<'a>(method: &'a str, path: &'a str) -> InterceptRouteRequest<'a> {
-            InterceptRouteRequest {
-                method,
-                path,
-                websocket_path: None,
-                operation: None,
-            }
-        }
-
         let routes = vec![cred_route("foo", "/foo"), cred_route("bar", "/bar")];
         let store = RouteStore::load(&routes).await.unwrap();
 
@@ -5209,6 +5452,213 @@ mod tests {
             response.extend_from_slice(&buf[..n]);
         }
         String::from_utf8_lossy(&response).to_string()
+    }
+
+    fn command_oauth_capture_config(port: u16) -> crate::config::OAuthCaptureConfig {
+        use crate::config::{OAuthTokenResponseFieldConfig, OAuthTokenResponseFieldKind};
+
+        let mut config = oauth_capture_config(port);
+        config.token_endpoints[0]
+            .response_fields
+            .push(OAuthTokenResponseFieldConfig {
+                path: "id_token".into(),
+                kind: OAuthTokenResponseFieldKind::Jwt,
+                format: None,
+            });
+        config
+    }
+
+    fn command_oauth_id_phantom() -> String {
+        crate::jwt_phantom::jwt_shaped_phantom(&format!("nono_{}", "d".repeat(64))).unwrap()
+    }
+
+    #[derive(Debug)]
+    struct CommandOAuthBroker {
+        capture_phantoms: Option<Vec<String>>,
+    }
+    impl crate::oauth_capture::OAuthTokenStoreBackend for CommandOAuthBroker {
+        fn credential_name(&self) -> &str {
+            "broker"
+        }
+
+        fn cache_ttl(&self) -> std::time::Duration {
+            std::time::Duration::ZERO
+        }
+
+        fn put(
+            &self,
+            _: &crate::oauth_capture::LoadedOAuthEndpoint,
+            _: &[crate::oauth_capture::OAuthCapturedField<'_>],
+        ) -> Result<Vec<String>> {
+            Ok(self.capture_phantoms.clone().expect("unexpected capture"))
+        }
+
+        fn resolve(&self, _: &str, _: &str) -> Result<Option<Zeroizing<String>>> {
+            panic!("refresh must not resolve the real refresh token");
+        }
+
+        fn refresh(
+            &self,
+            _: &crate::oauth_capture::LoadedOAuthEndpoint,
+            phantom: &str,
+        ) -> Result<crate::oauth_capture::OAuthRefresh> {
+            if phantom != format!("nono_{}", "b".repeat(64)) {
+                return Err(ProxyError::Credential("fixture broker error".into()));
+            }
+            Ok(crate::oauth_capture::OAuthRefresh {
+                phantoms: [
+                    ("access_token".into(), format!("nono_{}", "a".repeat(64))),
+                    ("refresh_token".into(), phantom.to_owned()),
+                    ("id_token".into(), command_oauth_id_phantom()),
+                ]
+                .into(),
+                expires_in: Some(42),
+                refresh_token_expires_in: Some(84),
+                token_type: Some("Bearer".into()),
+                scope: Some(Zeroizing::new("openid profile".into())),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn oauth_capture_command_put_rejects_unredeemable_phantoms() {
+        use crate::oauth_capture::OAuthTokenStoreBackend;
+        use std::collections::HashMap;
+        use std::time::Duration;
+
+        let ca = Arc::new(crate::tls_intercept::ca::EphemeralCa::generate().unwrap());
+        let connector = https_connector_trusting(ca.cert_pem());
+        let token = Zeroizing::new("session-tok".to_owned());
+        let filter = ProxyFilter::allow_all();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("providers.json");
+
+        for (access_phantom, status) in [
+            ("service-unredeemable-token".to_owned(), "502"),
+            (format!("service-{}-token", "a".repeat(64)), "200"),
+        ] {
+            let (port, upstream_request) = spawn_mock_https_upstream(
+                &ca,
+                r#"{"access_token":"upstream-access","refresh_token":"upstream-refresh","id_token":"upstream-id"}"#,
+            )
+            .await;
+            let mut config = command_oauth_capture_config(port);
+            config.token_endpoints[0].response_fields[0].format = Some("service-{}-token".into());
+            let refresh_phantom = format!("nono_{}", "b".repeat(64));
+            let id_phantom = command_oauth_id_phantom();
+            let backend: Arc<dyn OAuthTokenStoreBackend> = Arc::new(CommandOAuthBroker {
+                capture_phantoms: Some(vec![
+                    access_phantom.clone(),
+                    refresh_phantom.clone(),
+                    id_phantom.clone(),
+                ]),
+            });
+            let store = OAuthCaptureStore::load_with_command_stores(
+                &[config],
+                Some(path.clone()),
+                HashMap::from([("github".into(), backend)]),
+            )
+            .unwrap();
+            let ctx = oauth_intercept_ctx(
+                ca.clone(),
+                &connector,
+                &filter,
+                &token,
+                Arc::new(store),
+                port,
+            );
+            let body = "grant_type=authorization_code&code=synthetic";
+            let request = format!(
+                "POST /copilot_internal/v2/token HTTP/1.1\r\nHost: localhost:{port}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len(),
+            );
+            let response = tokio::time::timeout(
+                Duration::from_secs(2),
+                drive_token_endpoint_request(&ctx, request),
+            )
+            .await
+            .unwrap();
+            let request = tokio::time::timeout(Duration::from_secs(2), upstream_request)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(request.ends_with(body));
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {status}")),
+                "{response}"
+            );
+            assert!(!response.contains("upstream-access"));
+            assert!(!response.contains("upstream-refresh"));
+            assert!(!response.contains("upstream-id"));
+            if status == "200" {
+                let (_, body) = response.split_once("\r\n\r\n").unwrap();
+                let json: serde_json::Value = serde_json::from_str(body).unwrap();
+                assert_eq!(json["access_token"], access_phantom);
+                assert_eq!(json["refresh_token"], refresh_phantom);
+                assert_eq!(json["id_token"], id_phantom);
+            }
+            assert!(!path.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn oauth_capture_command_refresh_never_connects_upstream() {
+        use std::collections::HashMap;
+        use std::time::Duration;
+
+        let ca = Arc::new(crate::tls_intercept::ca::EphemeralCa::generate().unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let backend: Arc<dyn crate::oauth_capture::OAuthTokenStoreBackend> =
+            Arc::new(CommandOAuthBroker {
+                capture_phantoms: None,
+            });
+        let store = OAuthCaptureStore::load_with_command_stores(
+            &[command_oauth_capture_config(port)],
+            None,
+            HashMap::from([("github".into(), backend)]),
+        )
+        .unwrap();
+        let connector = https_connector_trusting(ca.cert_pem());
+        let token = Zeroizing::new("session-tok".to_owned());
+        let filter = ProxyFilter::allow_all();
+        let ctx = oauth_intercept_ctx(ca, &connector, &filter, &token, Arc::new(store), port);
+
+        for (digit, status) in [('b', "200"), ('c', "503")] {
+            let refresh = format!("nono_{}", digit.to_string().repeat(64));
+            let body = format!("grant_type=refresh_token&refresh_token={refresh}");
+            let request = format!(
+                "POST /copilot_internal/v2/token HTTP/1.1\r\nHost: localhost:{port}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len(),
+            );
+            let response = tokio::time::timeout(
+                Duration::from_secs(2),
+                drive_token_endpoint_request(&ctx, request),
+            )
+            .await
+            .unwrap();
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {status}")),
+                "{response}"
+            );
+            assert!(!response.contains("fixture broker error"));
+            if status == "200" {
+                let (_, body) = response.split_once("\r\n\r\n").unwrap();
+                let json: serde_json::Value = serde_json::from_str(body).unwrap();
+                assert_eq!(json["refresh_token"], refresh);
+                assert_eq!(json["access_token"], format!("nono_{}", "a".repeat(64)));
+                assert_eq!(json["id_token"], command_oauth_id_phantom());
+                assert_eq!(json["expires_in"], 42);
+                assert_eq!(json["refresh_token_expires_in"], 84);
+                assert_eq!(json["token_type"], "Bearer");
+                assert_eq!(json["scope"], "openid profile");
+            }
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), listener.accept())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

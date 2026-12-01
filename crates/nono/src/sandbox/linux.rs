@@ -79,6 +79,12 @@ pub enum RawSandboxStage {
     AddNetRule,
     RestrictSelf,
     InstallStaticFilter,
+    /// Another thread of the process could not receive the static seccomp
+    /// filter (`SECCOMP_FILTER_FLAG_TSYNC` returned its thread ID).
+    SyncStaticFilter,
+    /// The process has more than one thread, or its thread count could not
+    /// be read, and the Landlock ABI lacks all-thread enforcement (TSYNC).
+    MultiThreaded,
     InstallNotifyFilter,
     /// `unshare(2)` of the requested namespace set.
     UnshareNamespaces,
@@ -190,9 +196,48 @@ impl PreparedLandlockSandbox {
     /// [`Self::create_ruleset`]: the kernel audit logging flags and, on ABI
     /// V8+, `LANDLOCK_RESTRICT_SELF_TSYNC`. [`Self::apply_raw`] uses them
     /// itself.
+    ///
+    /// When another Landlock layer will be stacked on top of this one, use
+    /// [`Self::restrict_self_flags_for_outer_layer`] for the layer applied
+    /// first: `LOG_SUBDOMAINS_OFF` on an outer layer also silences the
+    /// denials of every layer stacked on it.
+    ///
+    /// Without TSYNC in these flags (ABI below V8), the domain covers only
+    /// the calling thread; call [`Self::ensure_thread_coverage_raw`] first.
     #[must_use]
     pub fn restrict_self_flags(&self) -> u32 {
         self.restrict_flags
+    }
+
+    /// [`Self::restrict_self_flags`] without `LOG_SUBDOMAINS_OFF`, for a
+    /// layer that another nono layer is stacked on, so that the inner
+    /// layer's own denials are still logged.
+    #[must_use]
+    pub fn restrict_self_flags_for_outer_layer(&self) -> u32 {
+        self.restrict_flags & !LANDLOCK_RESTRICT_SELF_LOG_SUBDOMAINS_OFF
+    }
+
+    /// Fail unless restricting the calling thread covers the whole process.
+    ///
+    /// Always succeeds on ABI V8+, where the prepared flags include TSYNC.
+    /// Below V8 it reads `/proc/self/stat` without heap allocation and
+    /// fails with [`RawSandboxStage::MultiThreaded`] unless the process has
+    /// exactly one thread. [`Self::apply_raw`] calls this itself.
+    pub fn ensure_thread_coverage_raw(&self) -> std::result::Result<(), RawSandboxError> {
+        if self.restrict_flags & LANDLOCK_RESTRICT_SELF_TSYNC != 0 {
+            return Ok(());
+        }
+        match raw_thread_count() {
+            Ok(1) => Ok(()),
+            Ok(_) => Err(RawSandboxError {
+                stage: RawSandboxStage::MultiThreaded,
+                errno: libc::EBUSY,
+            }),
+            Err(errno) => Err(RawSandboxError {
+                stage: RawSandboxStage::MultiThreaded,
+                errno,
+            }),
+        }
     }
 
     /// Create the kernel ruleset without restricting the calling process.
@@ -290,7 +335,12 @@ impl PreparedLandlockSandbox {
 
     /// Apply this prepared policy without heap allocation or libc coordination
     /// wrappers. This is intended for the child side of raw `clone(2)`.
+    ///
+    /// Fails before restricting anything when the ABI lacks TSYNC and the
+    /// process has more than one thread (see
+    /// [`Self::ensure_thread_coverage_raw`]).
     pub fn apply_raw(&self) -> std::result::Result<(), RawSandboxError> {
+        self.ensure_thread_coverage_raw()?;
         let ruleset_fd = self.create_ruleset_raw()?;
         // SAFETY: ruleset_fd is newly owned and all syscall arguments are scalar.
         unsafe {
@@ -943,11 +993,51 @@ fn open_in_root(root: BorrowedFd<'_>, path: &Path) -> nix::Result<OwnedFd> {
     }
 }
 
+const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+const RESOLVE_IN_ROOT: u64 = 0x10;
+
 /// `openat2(RESOLVE_IN_ROOT)` of `path` beneath `root`, refusing magic links.
 fn open_in_root_strict(root: BorrowedFd<'_>, path: &Path) -> nix::Result<OwnedFd> {
+    openat2_path(root.as_raw_fd(), path, RESOLVE_IN_ROOT)
+}
+
+/// Open the canonical `path` as an `O_PATH` descriptor without following any
+/// symlink (or magic link) in any component, inside `root` when given.
+///
+/// Used where the opened object must be the one at the path the caller
+/// approved: a component replaced by a symlink after canonicalisation fails
+/// with `ELOOP` instead of redirecting the grant.
+fn open_no_symlinks(root: Option<BorrowedFd<'_>>, path: &Path) -> nix::Result<OwnedFd> {
+    match root {
+        Some(root) => openat2_path(
+            root.as_raw_fd(),
+            path,
+            RESOLVE_IN_ROOT | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
+        ),
+        None => {
+            if !path.is_absolute() {
+                return Err(nix::errno::Errno::EINVAL);
+            }
+            openat2_path(
+                libc::AT_FDCWD,
+                path,
+                RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
+            )
+        }
+    }
+}
+
+/// `openat2(O_PATH | O_CLOEXEC)` of `path` relative to `dirfd` with the given
+/// `RESOLVE_*` flags. With `RESOLVE_IN_ROOT`, an absolute `path` is taken
+/// relative to `dirfd`.
+fn openat2_path(dirfd: RawFd, path: &Path, resolve: u64) -> nix::Result<OwnedFd> {
     use std::os::unix::ffi::OsStrExt;
-    const RESOLVE_IN_ROOT: u64 = 0x10;
-    let relative = path.strip_prefix("/").unwrap_or(path);
+    let relative = if resolve & RESOLVE_IN_ROOT != 0 {
+        path.strip_prefix("/").unwrap_or(path)
+    } else {
+        path
+    };
     let relative = if relative.as_os_str().is_empty() {
         Path::new(".")
     } else {
@@ -965,14 +1055,14 @@ fn open_in_root_strict(root: BorrowedFd<'_>, path: &Path) -> nix::Result<OwnedFd
     let how = RawOpenHow {
         flags: (libc::O_PATH | libc::O_CLOEXEC) as u64,
         mode: 0,
-        resolve: RESOLVE_IN_ROOT,
+        resolve,
     };
     // SAFETY: `relative` is NUL-terminated and `how` is a live stack value of
-    // the size passed; `root` is a valid borrowed descriptor.
+    // the size passed; `dirfd` is a valid descriptor or AT_FDCWD.
     let fd = unsafe {
         libc::syscall(
             libc::SYS_openat2,
-            root.as_raw_fd(),
+            dirfd,
             relative.as_ptr(),
             &how as *const RawOpenHow,
             std::mem::size_of::<RawOpenHow>(),
@@ -1206,44 +1296,44 @@ fn udp_port_rules(caps: &CapabilitySet) -> Vec<(u16, BitFlags<AccessNet>)> {
     rules
 }
 
-/// Open the inode that a pathname UNIX socket grant's `ResolveUnix` rule
-/// attaches to.
+/// Open the inodes that a pathname UNIX socket grant's `ResolveUnix` rules
+/// attach to.
 ///
-/// A `File` grant attaches to the socket inode itself, so a socket that is
-/// replaced after launch is no longer granted (fail closed). Directory grants
-/// attach to the directory; Landlock rules are recursive, so `DirChildren`
-/// cannot be narrower than `DirSubtree` here.
+/// The grant path is reopened without following symlinks in any component
+/// (it was canonicalised when the grant was made), so a component swapped
+/// for a symlink before enforcement fails instead of redirecting the grant.
 ///
-/// Returns `Ok(None)` when no rule can be attached: the path does not exist
-/// yet, or a `File` grant names something other than a socket. Connects to
-/// that path are then denied, except to sockets bound inside the sandbox,
-/// which Landlock always allows.
-fn open_unix_socket_rule(
+/// - `File` attaches to the socket inode itself, so a socket that is
+///   replaced after launch is no longer granted (fail closed).
+/// - `DirSubtree` attaches to the directory; Landlock rules are recursive.
+/// - `DirChildren` cannot be a directory rule, because that would also grant
+///   every nested subdirectory. Instead it attaches one rule to each socket
+///   directly inside the directory when the sandbox is applied. Symlinks and
+///   sockets in subdirectories are not granted, and neither are sockets
+///   created there by other processes after launch (fail closed).
+///
+/// Returns no descriptors when no rule can be attached: the path does not
+/// exist yet, or a `File` grant names something other than a socket.
+/// Connects to that path are then denied, except to sockets bound inside the
+/// sandbox, which Landlock always allows.
+fn open_unix_socket_rules(
     cap: &UnixSocketCapability,
     root: Option<BorrowedFd<'_>>,
-) -> Result<Option<OwnedFd>> {
+) -> Result<Vec<OwnedFd>> {
     use std::os::unix::fs::FileTypeExt;
 
-    let opened = match root {
-        None => open(
-            &cap.resolved,
-            OFlag::O_PATH | OFlag::O_CLOEXEC,
-            Mode::empty(),
-        ),
-        Some(root) => open_in_root(root, &cap.resolved),
-    };
-    let path_fd = match opened {
+    let path_fd = match open_no_symlinks(root, &cap.resolved) {
         Ok(fd) => fd,
         Err(nix::errno::Errno::ENOENT) => {
             debug!(
                 "UNIX socket grant {} does not exist; no ResolveUnix rule added",
                 cap.resolved.display()
             );
-            return Ok(None);
+            return Ok(Vec::new());
         }
         Err(e) => {
             return Err(NonoError::SandboxInit(format!(
-                "Cannot open UNIX socket grant path {}: {}",
+                "Cannot open UNIX socket grant path {} without following symlinks: {}",
                 cap.resolved.display(),
                 e
             )));
@@ -1268,17 +1358,87 @@ fn open_unix_socket_rule(
                     "UNIX socket grant {} is not a socket; no ResolveUnix rule added",
                     cap.resolved.display()
                 );
-                return Ok(None);
+                return Ok(Vec::new());
             }
+            Ok(vec![file.into()])
         }
-        SocketScope::DirChildren | SocketScope::DirSubtree => {
+        SocketScope::DirSubtree => {
             if !metadata.is_dir() {
                 return Err(NonoError::ExpectedDirectory(cap.resolved.clone()));
             }
+            Ok(vec![file.into()])
+        }
+        SocketScope::DirChildren => {
+            if !metadata.is_dir() {
+                return Err(NonoError::ExpectedDirectory(cap.resolved.clone()));
+            }
+            open_direct_child_sockets(&OwnedFd::from(file), &cap.resolved)
         }
     }
+}
 
-    Ok(Some(file.into()))
+/// Open each socket directly inside the directory `dir` (an `O_PATH`
+/// descriptor), without following symlinks. Entries are opened relative to
+/// `dir`, so a concurrent rename of the directory cannot redirect them.
+fn open_direct_child_sockets(dir: &OwnedFd, grant: &Path) -> Result<Vec<OwnedFd>> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let list_err = |e: nix::errno::Errno| {
+        NonoError::SandboxInit(format!(
+            "Cannot list UNIX socket grant directory {}: {}",
+            grant.display(),
+            e
+        ))
+    };
+    let mut entries = nix::dir::Dir::openat(
+        dir,
+        ".",
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(list_err)?;
+    let mut sockets = Vec::new();
+    for entry in entries.iter() {
+        let entry = entry.map_err(list_err)?;
+        let name = entry.file_name();
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        let child = match nix::fcntl::openat(
+            dir,
+            name,
+            OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            // Removed since it was listed: nothing to grant.
+            Err(nix::errno::Errno::ENOENT) => continue,
+            Err(e) => {
+                return Err(NonoError::SandboxInit(format!(
+                    "Cannot open {} in UNIX socket grant directory {}: {}",
+                    std::ffi::OsStr::from_bytes(name.to_bytes()).to_string_lossy(),
+                    grant.display(),
+                    e
+                )));
+            }
+        };
+        let stat = nix::sys::stat::fstat(&child).map_err(|e| {
+            NonoError::SandboxInit(format!(
+                "Cannot inspect entry of UNIX socket grant directory {}: {}",
+                grant.display(),
+                e
+            ))
+        })?;
+        if stat.st_mode & libc::S_IFMT == libc::S_IFSOCK {
+            sockets.push(child);
+        }
+    }
+    debug!(
+        "UNIX socket grant {} (dir-children): {} socket(s) granted",
+        grant.display(),
+        sockets.len()
+    );
+    Ok(sockets)
 }
 
 /// Reject kernel audit logging settings this ABI cannot honour.
@@ -1318,6 +1478,67 @@ fn restrict_self_flags(audit: &crate::capability::KernelAuditLog, abi: &Detected
         flags |= LANDLOCK_RESTRICT_SELF_TSYNC;
     }
     flags
+}
+
+/// Count the threads of the calling process from `/proc/self/stat` without
+/// heap allocation, for the raw apply path. Returns an errno on failure.
+fn raw_thread_count() -> std::result::Result<usize, i32> {
+    let mut buf = [0_u8; 1024];
+    // SAFETY: the path is a NUL-terminated literal; other arguments are scalars.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat,
+            libc::AT_FDCWD,
+            c"/proc/self/stat".as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(raw_errno());
+    }
+    let mut len = 0_usize;
+    let result = loop {
+        let Some(rest) = buf.get_mut(len..) else {
+            break Err(libc::EOVERFLOW);
+        };
+        if rest.is_empty() {
+            break Err(libc::EOVERFLOW);
+        }
+        // SAFETY: `rest` is live, writable stack storage of the length passed.
+        let n = unsafe { libc::syscall(libc::SYS_read, fd, rest.as_mut_ptr(), rest.len()) };
+        if n < 0 {
+            break Err(raw_errno());
+        }
+        if n == 0 {
+            break Ok(());
+        }
+        len = len.saturating_add(n as usize);
+    };
+    // SAFETY: `fd` was opened above and is closed exactly once.
+    unsafe { libc::syscall(libc::SYS_close, fd) };
+    result?;
+    parse_stat_num_threads(buf.get(..len).unwrap_or(&[])).ok_or(libc::EINVAL)
+}
+
+/// Parse `num_threads` (field 20) from the contents of `/proc/<pid>/stat`.
+/// The command name (field 2) may contain spaces and parentheses, so fields
+/// are counted from the last `)`.
+fn parse_stat_num_threads(stat: &[u8]) -> Option<usize> {
+    let close = stat.iter().rposition(|&b| b == b')')?;
+    // Fields 3.. follow the command name; num_threads is the 18th of them.
+    let field = stat
+        .get(close.checked_add(1)?..)?
+        .split(|&b| b == b' ' || b == b'\n')
+        .filter(|f| !f.is_empty())
+        .nth(17)?;
+    let mut value = 0_usize;
+    for &b in field {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        value = value.checked_mul(10)?.checked_add(usize::from(b - b'0'))?;
+    }
+    if field.is_empty() { None } else { Some(value) }
 }
 
 /// Count the threads of the calling process from `/proc/self/task`.
@@ -1631,21 +1852,20 @@ fn prepare_with_abi_inner(
     if handled_fs.contains(AccessFs::ResolveUnix) {
         let resolve_unix = BitFlags::from(AccessFs::ResolveUnix).bits();
         for cap in caps.unix_socket_capabilities() {
-            let Some(path_fd) = open_unix_socket_rule(cap, root)? else {
-                continue;
-            };
-            let path_fd = move_fd_above_stdio(path_fd).map_err(|e| {
-                NonoError::SandboxInit(format!(
-                    "Cannot reserve Landlock rule descriptor for UNIX socket grant {}: {}",
-                    cap.resolved.display(),
-                    e
-                ))
-            })?;
-            path_rules.push(PreparedPathRule {
-                path_fd,
-                allowed_access: resolve_unix,
-                add_flags: 0,
-            });
+            for path_fd in open_unix_socket_rules(cap, root)? {
+                let path_fd = move_fd_above_stdio(path_fd).map_err(|e| {
+                    NonoError::SandboxInit(format!(
+                        "Cannot reserve Landlock rule descriptor for UNIX socket grant {}: {}",
+                        cap.resolved.display(),
+                        e
+                    ))
+                })?;
+                path_rules.push(PreparedPathRule {
+                    path_fd,
+                    allowed_access: resolve_unix,
+                    add_flags: 0,
+                });
+            }
         }
     }
     let quiet_paths = caps.kernel_audit_log().quiet_paths();
@@ -2048,29 +2268,26 @@ fn apply_with_abi_inner(
             })?;
     }
 
-    // ResolveUnix rules for explicit pathname AF_UNIX socket grants. Landlock
-    // PathBeneath is recursive, so SocketScope::DirChildren is enforced here
-    // as a subtree; the CLI's seccomp AF_UNIX mediation narrows it to direct
-    // children.
+    // ResolveUnix rules for explicit pathname AF_UNIX socket grants. See
+    // open_unix_socket_rules for how each SocketScope maps to rules.
     if handled_fs.contains(AccessFs::ResolveUnix) {
         for cap in caps.unix_socket_capabilities() {
-            let Some(path_fd) = open_unix_socket_rule(cap, None)? else {
-                continue;
-            };
-            debug!(
-                "Adding ResolveUnix rule for UNIX socket grant {} ({})",
-                cap.resolved.display(),
-                cap.scope.label()
-            );
-            ruleset = ruleset
-                .add_rule(PathBeneath::new(path_fd, AccessFs::ResolveUnix))
-                .map_err(|e| {
-                    NonoError::SandboxInit(format!(
-                        "Cannot add Landlock ResolveUnix rule for {}: {}",
-                        cap.resolved.display(),
-                        e
-                    ))
-                })?;
+            for path_fd in open_unix_socket_rules(cap, None)? {
+                debug!(
+                    "Adding ResolveUnix rule for UNIX socket grant {} ({})",
+                    cap.resolved.display(),
+                    cap.scope.label()
+                );
+                ruleset = ruleset
+                    .add_rule(PathBeneath::new(path_fd, AccessFs::ResolveUnix))
+                    .map_err(|e| {
+                        NonoError::SandboxInit(format!(
+                            "Cannot add Landlock ResolveUnix rule for {}: {}",
+                            cap.resolved.display(),
+                            e
+                        ))
+                    })?;
+            }
         }
     }
 
@@ -2178,9 +2395,18 @@ pub fn restrict_execute(paths: &[impl AsRef<Path>]) -> Result<()> {
 }
 
 /// Like [`restrict_execute`], but configure kernel audit logging for this
-/// layer. Each Landlock layer logs its own denials, so pass the same
+/// layer: the logging flags and quiet paths of `audit` apply to its execute
+/// denials. Each Landlock layer logs its own denials, so pass the same
 /// [`KernelAuditLog`](crate::KernelAuditLog) as the main sandbox to log
 /// execute denials consistently.
+///
+/// This layer is stacked on the main sandbox, so if the main sandbox was
+/// applied with [`KernelAuditLog::suppress_subdomains`](crate::KernelAuditLog::suppress_subdomains),
+/// the kernel also drops this layer's denials. Set `suppress_subdomains`
+/// only on this, the innermost, layer to keep them.
+///
+/// Quiet paths require ABI V10+ and log flags V7+; otherwise this returns
+/// an error without restricting anything.
 pub fn restrict_execute_with_audit(
     paths: &[impl AsRef<Path>],
     audit: &crate::capability::KernelAuditLog,
@@ -2193,6 +2419,13 @@ pub fn restrict_execute_with_audit(
             abi.version_string()
         )));
     }
+    if !audit.quiet_paths().is_empty() && !abi.has_quiet_rules() {
+        return Err(NonoError::SandboxInit(format!(
+            "Command sandbox execute restriction: audit quiet paths require Landlock ABI \
+             V10+; detected {}",
+            abi.version_string()
+        )));
+    }
     ensure_all_threads_covered(&abi)?;
     if !abi.has_execute() {
         return Err(NonoError::SandboxInit(format!(
@@ -2201,14 +2434,24 @@ pub fn restrict_execute_with_audit(
         )));
     }
 
-    let mut ruleset = Ruleset::default()
+    let mut ruleset_builder = Ruleset::default()
         .set_compatibility(CompatLevel::HardRequirement)
         .handle_access(AccessFs::Execute)
         .map_err(|e| {
             NonoError::SandboxInit(format!(
                 "Command sandbox execute restriction: kernel does not support Landlock Execute: {e}"
             ))
-        })?
+        })?;
+    if !audit.quiet_paths().is_empty() {
+        ruleset_builder = ruleset_builder
+            .quiet_access(AccessFs::Execute)
+            .map_err(|e| {
+                NonoError::SandboxInit(format!(
+                    "Command sandbox execute restriction: audit quiet access: {e}"
+                ))
+            })?;
+    }
+    let mut ruleset = ruleset_builder
         .set_compatibility(CompatLevel::BestEffort)
         .handle_access(AccessFs::Refer)
         .map_err(|e| {
@@ -2252,6 +2495,22 @@ pub fn restrict_execute_with_audit(
             .map_err(|e| {
                 NonoError::SandboxInit(format!(
                     "Command sandbox execute restriction: add_rule for / (Refer): {e}"
+                ))
+            })?;
+    }
+
+    // Quiet rules: execute denials beneath these paths are not audit-logged.
+    for path in audit.quiet_paths() {
+        let Some(path_fd) = open_quiet_path(path, None)? else {
+            continue;
+        };
+        ruleset = ruleset
+            .set_compatibility(CompatLevel::HardRequirement)
+            .add_rule(PathBeneath::new(path_fd, BitFlags::<AccessFs>::EMPTY).quiet(true))
+            .map_err(|e| {
+                NonoError::SandboxInit(format!(
+                    "Command sandbox execute restriction: audit quiet rule for {}: {e}",
+                    path.display()
                 ))
             })?;
     }
@@ -2369,6 +2628,7 @@ struct SeccompNotifAddfd {
 
 // Seccomp constants not in libc crate
 const SECCOMP_SET_MODE_FILTER: libc::c_uint = 1;
+const SECCOMP_FILTER_FLAG_TSYNC: libc::c_uint = 1;
 const SECCOMP_FILTER_FLAG_NEW_LISTENER: libc::c_uint = 1 << 3;
 const SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV: libc::c_uint = 1 << 4;
 
@@ -3161,6 +3421,8 @@ fn install_static_network_filter_program_raw<T: AsRef<[SockFilterInsn]>>(
         filter: program.as_ptr(),
     };
 
+    // SAFETY: `prog` points at `program`, which outlives both syscalls; all
+    // other arguments are scalars.
     unsafe {
         if libc::syscall(libc::SYS_prctl, libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 {
             return Err(RawSandboxError {
@@ -3168,16 +3430,26 @@ fn install_static_network_filter_program_raw<T: AsRef<[SockFilterInsn]>>(
                 errno: raw_errno(),
             });
         }
-        if libc::syscall(
+        // TSYNC installs the filter on every thread of the process (and sets
+        // no_new_privs on them), matching Landlock's TSYNC on ABI V8+. The
+        // kernel returns a positive thread ID when a thread cannot be
+        // synchronized; that thread would be left unfiltered, so fail.
+        let ret = libc::syscall(
             libc::SYS_seccomp,
             SECCOMP_SET_MODE_FILTER,
-            0_u32,
+            SECCOMP_FILTER_FLAG_TSYNC,
             &prog as *const SockFprog,
-        ) < 0
-        {
+        );
+        if ret < 0 {
             return Err(RawSandboxError {
                 stage: RawSandboxStage::InstallStaticFilter,
                 errno: raw_errno(),
+            });
+        }
+        if ret > 0 {
+            return Err(RawSandboxError {
+                stage: RawSandboxStage::SyncStaticFilter,
+                errno: libc::ESRCH,
             });
         }
     }
@@ -5903,7 +6175,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn test_resolve_unix_directory_grant_covers_subtree() {
+    fn test_resolve_unix_directory_grant_scopes() {
         let detected = match detect_abi() {
             Ok(detected) if detected.has_resolve_unix() => detected,
             _ => return,
@@ -5914,19 +6186,42 @@ mod tests {
         let (child, _l1) = bind_listener(&granted_dir, "child.sock");
         let (nested, _l2) = bind_listener(&granted_dir.join("nested"), "nested.sock");
         let (outside, _l3) = bind_listener(dir.path(), "outside.sock");
-        // DirChildren is enforced as a subtree by Landlock alone.
-        let caps = restricted_socket_caps(vec![
+        let link = granted_dir.join("link.sock");
+        std::os::unix::fs::symlink(&outside, &link).expect("symlink");
+
+        // DirChildren: direct child only, on both apply paths.
+        let children = restricted_socket_caps(vec![
             UnixSocketCapability::new_dir(&granted_dir, crate::UnixSocketMode::Connect)
                 .expect("dir grant"),
         ]);
+        let prepared = prepare_landlock_with_abi(&children, &detected).expect("prepare");
+        for use_raw in [false, true] {
+            let results = connect_results_after_apply(&[&child, &nested, &outside, &link], || {
+                if use_raw {
+                    prepared.apply_raw().is_ok()
+                } else {
+                    apply_auto_with_abi(&children, &detected).is_ok()
+                }
+            });
+            assert_eq!(
+                results,
+                vec![0, 1, 1, 1],
+                "dir-children raw={use_raw}: 0=connected, 1=EACCES, 2=other, 3=apply"
+            );
+        }
 
-        let results = connect_results_after_apply(&[&child, &nested, &outside], || {
-            apply_auto_with_abi(&caps, &detected).is_ok()
+        // DirSubtree: the whole subtree, still not a symlink to outside.
+        let subtree = restricted_socket_caps(vec![
+            UnixSocketCapability::new_dir_subtree(&granted_dir, crate::UnixSocketMode::Connect)
+                .expect("dir grant"),
+        ]);
+        let results = connect_results_after_apply(&[&child, &nested, &outside, &link], || {
+            apply_auto_with_abi(&subtree, &detected).is_ok()
         });
         assert_eq!(
             results,
-            vec![0, 0, 1],
-            "0=connected, 1=EACCES, 2=other, 3=apply"
+            vec![0, 0, 1, 1],
+            "dir-subtree: 0=connected, 1=EACCES, 2=other, 3=apply"
         );
     }
 
@@ -6027,7 +6322,8 @@ mod tests {
             restricted.attr.handled_access_fs & resolve_unix,
             resolve_unix
         );
-        // Only the existing socket and the directory get rules.
+        // The socket gets a rule from its file grant and one from the
+        // dir-children grant; the missing and non-socket grants get none.
         assert_eq!(restricted.path_rules.len(), 2);
         assert!(
             restricted
@@ -6048,9 +6344,134 @@ mod tests {
             source: Default::default(),
         };
         assert!(matches!(
-            open_unix_socket_rule(&cap, None),
+            open_unix_socket_rules(&cap, None),
             Err(NonoError::ExpectedUnixSocket(_))
         ));
+    }
+
+    /// A grant path whose component is swapped for a symlink after the grant
+    /// was made must not be followed to another object.
+    #[test]
+    fn test_unix_socket_grant_refuses_symlink_swap() {
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let approved = dir.path().join("approved");
+        let attacker = dir.path().join("attacker");
+        std::fs::create_dir(&approved).expect("mkdir approved");
+        std::fs::create_dir(&attacker).expect("mkdir attacker");
+        let _l1 = UnixListener::bind(approved.join("s.sock")).expect("bind approved");
+        let _l2 = UnixListener::bind(attacker.join("s.sock")).expect("bind attacker");
+        let file =
+            UnixSocketCapability::new_file(approved.join("s.sock"), crate::UnixSocketMode::Connect)
+                .expect("file grant");
+        let subtree =
+            UnixSocketCapability::new_dir_subtree(&approved, crate::UnixSocketMode::Connect)
+                .expect("dir grant");
+        assert_eq!(open_unix_socket_rules(&file, None).expect("open").len(), 1);
+
+        std::fs::rename(&approved, dir.path().join("moved")).expect("rename");
+        std::os::unix::fs::symlink(&attacker, &approved).expect("symlink");
+        for cap in [&file, &subtree] {
+            match open_unix_socket_rules(cap, None) {
+                Err(NonoError::SandboxInit(msg)) => {
+                    assert!(msg.contains("without following symlinks"), "{msg}");
+                }
+                other => panic!("{:?} grant followed a symlink: {other:?}", cap.scope),
+            }
+        }
+    }
+
+    /// A dir-children grant attaches to each direct child socket, never to
+    /// the directory, sockets in subdirectories, or symlinks.
+    #[test]
+    fn test_dir_children_grant_opens_only_direct_child_sockets() {
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let granted = dir.path().join("granted");
+        std::fs::create_dir_all(granted.join("nested")).expect("mkdir");
+        let _l1 = UnixListener::bind(granted.join("a.sock")).expect("bind a");
+        let _l2 = UnixListener::bind(granted.join("b.sock")).expect("bind b");
+        let _l3 = UnixListener::bind(granted.join("nested/n.sock")).expect("bind nested");
+        let _l4 = UnixListener::bind(dir.path().join("outside.sock")).expect("bind outside");
+        std::os::unix::fs::symlink(dir.path().join("outside.sock"), granted.join("link.sock"))
+            .expect("symlink");
+        std::fs::write(granted.join("regular"), b"").expect("write");
+        let cap = UnixSocketCapability::new_dir(&granted, crate::UnixSocketMode::Connect)
+            .expect("dir grant");
+
+        let fds = open_unix_socket_rules(&cap, None).expect("open");
+        let mut names: Vec<_> = fds
+            .iter()
+            .map(|fd| {
+                std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+                    .expect("readlink")
+                    .file_name()
+                    .expect("name")
+                    .to_owned()
+            })
+            .collect();
+        names.sort();
+        assert_eq!(names, ["a.sock", "b.sock"]);
+    }
+
+    #[test]
+    fn test_parse_stat_num_threads() {
+        let stat = b"1234 (we ird) name)) S 1 1234 1234 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 7 0 99 1000 50\n";
+        assert_eq!(parse_stat_num_threads(stat), Some(7));
+        assert_eq!(parse_stat_num_threads(b"1 (x) S 1 2"), None);
+        assert_eq!(parse_stat_num_threads(b"no paren"), None);
+        let own = std::fs::read("/proc/self/stat").expect("read stat");
+        assert!(parse_stat_num_threads(&own).is_some_and(|n| n >= 1));
+    }
+
+    /// Without TSYNC the raw apply path refuses a multi-threaded process
+    /// before restricting anything.
+    #[test]
+    fn test_raw_apply_fails_closed_when_multithreaded_without_tsync() {
+        let caps = audit_caps(crate::KernelAuditLog::new());
+        let prepared =
+            prepare_landlock_with_abi(&caps, &DetectedAbi::new(ABI::V7)).expect("prepare");
+        assert_eq!(
+            prepared.restrict_self_flags() & LANDLOCK_RESTRICT_SELF_TSYNC,
+            0
+        );
+        // The test harness runs tests on worker threads, so this process is
+        // multi-threaded; the check must fail without touching the process.
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || rx.recv());
+        let err = prepared
+            .ensure_thread_coverage_raw()
+            .expect_err("multi-threaded process must be refused");
+        assert_eq!(err.stage(), RawSandboxStage::MultiThreaded);
+        assert_eq!(err.errno(), libc::EBUSY);
+        let err = prepared.apply_raw().expect_err("apply_raw must refuse");
+        assert_eq!(err.stage(), RawSandboxStage::MultiThreaded);
+        drop(tx);
+        let _ = holder.join();
+
+        let tsync = prepare_landlock_with_abi(&caps, &DetectedAbi::new(ABI::V8)).expect("prepare");
+        assert!(tsync.ensure_thread_coverage_raw().is_ok());
+    }
+
+    #[test]
+    fn test_outer_layer_flags_drop_only_subdomains_off() {
+        let caps = audit_caps(
+            crate::KernelAuditLog::new()
+                .log_after_exec(true)
+                .suppress_subdomains(true),
+        );
+        let prepared =
+            prepare_landlock_with_abi(&caps, &DetectedAbi::new(ABI::V8)).expect("prepare");
+        assert_eq!(
+            prepared.restrict_self_flags(),
+            LANDLOCK_RESTRICT_SELF_LOG_NEW_EXEC_ON
+                | LANDLOCK_RESTRICT_SELF_LOG_SUBDOMAINS_OFF
+                | LANDLOCK_RESTRICT_SELF_TSYNC
+        );
+        assert_eq!(
+            prepared.restrict_self_flags_for_outer_layer(),
+            LANDLOCK_RESTRICT_SELF_LOG_NEW_EXEC_ON | LANDLOCK_RESTRICT_SELF_TSYNC
+        );
     }
 
     fn audit_caps(audit: crate::KernelAuditLog) -> CapabilitySet {
@@ -6201,6 +6622,75 @@ mod tests {
                 "sibling must get EACCES (raw={use_raw}; 0=allowed, 2=other, 3=apply)"
             );
         }
+    }
+
+    /// The static seccomp network filter reaches threads that already exist,
+    /// so a sibling thread cannot keep creating network sockets.
+    #[test]
+    fn test_static_network_filter_covers_sibling_threads() {
+        // SAFETY: fork is used in a test helper; child exits via _exit.
+        let child_pid = unsafe { libc::fork() };
+        assert!(child_pid >= 0, "fork() for seccomp TSYNC probe failed");
+        if child_pid == 0 {
+            let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+            let sibling = std::thread::spawn(move || {
+                if go_rx.recv().is_err() {
+                    return 2;
+                }
+                // SAFETY: scalar arguments; a returned fd is closed below.
+                let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+                if fd >= 0 {
+                    // SAFETY: fd was just returned by socket().
+                    unsafe { libc::close(fd) };
+                    0
+                } else {
+                    1
+                }
+            });
+            let installed =
+                install_static_network_filter_raw(StaticNetworkFilter::BlockAll).is_ok();
+            let code = if installed && go_tx.send(()).is_ok() {
+                sibling.join().unwrap_or(2)
+            } else {
+                3
+            };
+            // SAFETY: _exit is async-signal-safe and ends the forked child.
+            unsafe { libc::_exit(code) };
+        }
+        let mut status = 0;
+        // SAFETY: child_pid is the pid returned by fork in the parent.
+        let waited = unsafe { libc::waitpid(child_pid, &mut status, 0) };
+        assert_eq!(
+            waited, child_pid,
+            "waitpid() for seccomp TSYNC probe failed"
+        );
+        assert!(
+            libc::WIFEXITED(status),
+            "seccomp TSYNC probe did not exit normally"
+        );
+        assert_eq!(
+            libc::WEXITSTATUS(status),
+            1,
+            "sibling UDP socket() must fail (0=created, 2=other, 3=install)"
+        );
+    }
+
+    /// The execute layer refuses quiet paths it cannot install instead of
+    /// silently dropping them.
+    #[test]
+    fn test_restrict_execute_rejects_quiet_paths_below_v10() {
+        let detected = match detect_abi() {
+            Ok(detected) if !detected.has_quiet_rules() => detected,
+            _ => return,
+        };
+        let audit = crate::KernelAuditLog::new().quiet_path("/usr");
+        // Fails before any restriction, so running in-process is safe.
+        let err = restrict_execute_with_audit(&["/usr"], &audit).expect_err("must refuse");
+        assert!(
+            err.to_string().contains("require Landlock ABI V10+"),
+            "{err} on {}",
+            detected.version_string()
+        );
     }
 
     /// The kernel accepts the V7 logging flags on both apply paths.

@@ -48,7 +48,7 @@ der = { version = "0.8", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock.workspace = true
-nix = { workspace = true, features = ["fs", "user"] }
+nix = { workspace = true, features = ["dir", "fs", "user"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 nix = { workspace = true, features = ["fs", "user"] }

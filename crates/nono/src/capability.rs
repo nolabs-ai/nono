@@ -827,6 +827,10 @@ impl KernelAuditLog {
 
     /// Do not log denials from Landlock domains nested inside this sandbox
     /// (`LANDLOCK_RESTRICT_SELF_LOG_SUBDOMAINS_OFF`).
+    ///
+    /// Layers stacked on this sandbox afterwards, such as
+    /// `Sandbox::restrict_execute_with_audit`, are nested domains too: their
+    /// denials are dropped as well.
     #[must_use]
     pub fn suppress_subdomains(mut self, enabled: bool) -> Self {
         self.suppress_subdomains = enabled;

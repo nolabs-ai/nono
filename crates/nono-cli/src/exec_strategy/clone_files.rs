@@ -796,12 +796,23 @@ fn child_exec(
         if libc::syscall(libc::SYS_prctl, libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 {
             die(126);
         }
+        // The gate is stacked first, so it must not carry LOG_SUBDOMAINS_OFF
+        // or it would silence the denials of the session ruleset on top.
         if let Some(fd) = gate
-            && libc::syscall(libc::SYS_landlock_restrict_self, fd, 0_u32) < 0
+            && libc::syscall(
+                libc::SYS_landlock_restrict_self,
+                fd,
+                baseline.restrict_self_flags_for_outer_layer(),
+            ) < 0
         {
             die(126);
         }
-        if libc::syscall(libc::SYS_landlock_restrict_self, ruleset, 0_u32) < 0 {
+        if libc::syscall(
+            libc::SYS_landlock_restrict_self,
+            ruleset,
+            baseline.restrict_self_flags(),
+        ) < 0
+        {
             die(126);
         }
     }

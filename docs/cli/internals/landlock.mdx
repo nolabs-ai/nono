@@ -57,6 +57,19 @@ Two newer access rights would deny traffic that earlier ABIs left alone, so nono
 - **v9 `RESOLVE_UNIX`** is handled only when pathname UNIX sockets are restricted to explicit grants. Filesystem grants never imply socket access.
 - **v10 UDP rights** are handled only in restricted network modes (`--block-net` and proxy-only). With network access allowed, UDP is unaffected, including when TCP port lists are set.
 
+### Kernel support, library controls, and CLI sessions
+
+The nono library exposes every feature up to v10. A CLI session currently enables only some of them:
+
+| Feature | Library | CLI session |
+|---------|---------|-------------|
+| v7 audit logging flags | Caller sets them | Not configurable yet; kernel defaults apply |
+| v8 `TSYNC` | Always on v8+; below v8, applying a sandbox in a multi-threaded process fails | Always on v8+ (nono applies the sandbox in a single-threaded child) |
+| v9 `RESOLVE_UNIX` | Opt-in restriction to explicit socket grants | Not used: `af_unix_mediation = "pathname"` still relies on seccomp notification |
+| v10 UDP denial | Restricted network modes | Restricted network modes |
+| v10 UDP port grants | Caller sets them | Not configurable yet |
+| v10 quiet rules | Caller sets filesystem quiet paths | Not configurable yet |
+
 ## Access Rights Mapping
 
 nono maps its capability flags to Landlock access rights:

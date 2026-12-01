@@ -26,7 +26,7 @@ use crate::tool_sandbox::protocol::{
     send_stdio_fds, validate_ipc_request, write_frame, write_response,
 };
 use landlock::{
-    AccessFs, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr,
+    AccessFs, CompatLevel, Compatible, PathBeneath, PathFd, RestrictSelfAttr, Ruleset, RulesetAttr,
     RulesetCreatedAttr,
 };
 use nix::libc;
@@ -941,10 +941,12 @@ fn prepare_launcher_command(
             sandbox
                 .apply_raw()
                 .map_err(|error| std::io::Error::from_raw_os_error(error.errno()))?;
+            // The gate is stacked on the sandbox, so it takes the full
+            // prepared flags (TSYNC on V8+ and the audit logging flags).
             if libc::syscall(
                 libc::SYS_landlock_restrict_self,
                 exec_gate.as_raw_fd(),
-                0_u32,
+                sandbox.restrict_self_flags(),
             ) < 0
             {
                 return Err(std::io::Error::last_os_error());
@@ -3285,6 +3287,8 @@ fn apply_outer_exec_gate(
     abi: nono::DetectedAbi,
 ) -> Result<()> {
     let status = prepare_outer_exec_gate(paths, writable_dirs, abi)?
+        .all_threads(abi.has_tsync())
+        .map_err(|err| NonoError::SandboxInit(format!("command-mediation TSYNC: {err}")))?
         .restrict_self()
         .map_err(|err| NonoError::SandboxInit(format!("command-mediation restrict_self: {err}")))?;
     ensure_outer_exec_gate_fully_enforced(status.ruleset)

@@ -5987,7 +5987,7 @@ mod tests {
         );
     }
 
-        /// Some HTTP clients compress every request body. The rewrite cannot read
+    /// Some HTTP clients compress every request body. The rewrite cannot read
     /// a compressed body, so a refresh phantom inside it would reach the
     /// upstream unresolved. It must be refused instead.
     #[tokio::test]

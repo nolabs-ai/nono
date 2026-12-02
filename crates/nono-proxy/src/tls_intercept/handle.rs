@@ -2519,7 +2519,7 @@ fn has_unreadable_body_coding(header_bytes: &[u8]) -> bool {
     // previous header) so a coding cannot hide on a continuation line.
     let mut headers: Vec<String> = Vec::new();
     for line in text.lines() {
-        if line.starts_with([' ', '\t']) {
+        if line.starts_with([' ', '\t'])
             && let Some(last) = headers.last_mut()
         {
             last.push(' ');

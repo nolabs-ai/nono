@@ -227,6 +227,17 @@ fn migrate_claude_json(legacy: &Path, canonical: &Path, claude_dir: &Path) {
     // Neither existed: nothing to migrate, Claude Code creates canonical fresh.
 }
 
+/// Whether the host environment or the profile's `set_vars` already chose
+/// Claude Code's config directory. nono's `~/.claude` default (and its
+/// migration) must not override either: `set_vars` are appended in order, so a
+/// later default would win over the profile's own value.
+#[cfg(unix)]
+fn claude_config_dir_is_chosen(profile_set_vars: Option<&[(String, String)]>) -> bool {
+    std::env::var_os("CLAUDE_CONFIG_DIR").is_some()
+        || profile_set_vars
+            .is_some_and(|vars| vars.iter().any(|(key, _)| key == "CLAUDE_CONFIG_DIR"))
+}
+
 /// Env vars that point Claude Code at `claude_dir`.
 ///
 /// Claude Code appends a hash of the config dir to its Keychain service name
@@ -1775,7 +1786,7 @@ pub(crate) fn prepare_sandbox(args: &SandboxArgs, silent: bool) -> Result<Prepar
         let claude_dir = home_path.join(".claude");
         if let Err(error) = std::fs::create_dir_all(&claude_dir) {
             warn!("Failed to create ~/.claude: {error}");
-        } else if std::env::var_os("CLAUDE_CONFIG_DIR").is_none() {
+        } else if !claude_config_dir_is_chosen(profile_set_vars.as_deref()) {
             // Reuse claude_global_config_path for the oauth-suffix filename.
             #[cfg(target_os = "macos")]
             let (legacy_json, redirected_json) = {
@@ -2470,6 +2481,23 @@ mod tests {
             collect_missing_cli_requested_paths(&args).is_empty(),
             "macOS exact-file grants should not be reported as skipped when the file is absent"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn profile_set_claude_config_dir_is_not_overridden() {
+        let _lock = crate::test_env::ENV_LOCK.lock().expect("env lock");
+        let env = crate::test_env::EnvVarGuard::set_all(&[("CLAUDE_CONFIG_DIR", "")]);
+        env.remove("CLAUDE_CONFIG_DIR");
+
+        assert!(!claude_config_dir_is_chosen(None));
+        let other = vec![("HOME".to_string(), "/home/u".to_string())];
+        assert!(!claude_config_dir_is_chosen(Some(&other)));
+        let chosen = vec![(
+            "CLAUDE_CONFIG_DIR".to_string(),
+            "/run/session/auth".to_string(),
+        )];
+        assert!(claude_config_dir_is_chosen(Some(&chosen)));
     }
 
     #[cfg(unix)]

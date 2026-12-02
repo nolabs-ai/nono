@@ -89,6 +89,10 @@
       "$ref": "#/$defs/SessionRecordingConfig",
       "description": "Session terminal recording. Records the session's terminal into its audit log. Settings can only be raised by extending profiles and launch flags."
     },
+    "show_approval_view": {
+      "type": ["boolean", "null"],
+      "description": "Show the pending remote approval view in PTY sessions. Set to false to keep the agent terminal visible. Omit or set to null to inherit. Defaults to true when no profile sets it."
+    },
     "open_urls": {
       "oneOf": [
         { "$ref": "#/$defs/OpenUrlConfig" },

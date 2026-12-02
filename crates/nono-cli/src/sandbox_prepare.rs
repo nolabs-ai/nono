@@ -552,6 +552,7 @@ pub(crate) struct PreparedSandbox {
     pub(crate) rollback_exclude_globs: Vec<String>,
     /// `session_recording` from the profile (NEP-0010).
     pub(crate) session_recording: Option<profile::SessionRecordingConfig>,
+    pub(crate) show_approval_view: bool,
     pub(crate) network_profile: Option<String>,
     pub(crate) allow_domain: Vec<profile::AllowDomainEntry>,
     pub(crate) deny_domain: Vec<String>,
@@ -1589,6 +1590,7 @@ pub(crate) fn prepare_sandbox(args: &SandboxArgs, silent: bool) -> Result<Prepar
                 rollback_exclude_patterns,
                 rollback_exclude_globs,
                 session_recording: None,
+                show_approval_view: true,
                 network_profile: None,
                 allow_domain,
                 deny_domain: Vec::new(),
@@ -2023,6 +2025,10 @@ pub(crate) fn prepare_sandbox(args: &SandboxArgs, silent: bool) -> Result<Prepar
             rollback_exclude_patterns: profile_rollback_patterns,
             rollback_exclude_globs: profile_rollback_globs,
             session_recording: profile_session_recording,
+            show_approval_view: loaded_profile
+                .as_ref()
+                .and_then(|profile| profile.show_approval_view)
+                .unwrap_or(true),
             network_profile: profile_network_profile,
             allow_domain: profile_allow_domain,
             deny_domain: profile_deny_domain,
@@ -3086,6 +3092,7 @@ mod tests {
             rollback_exclude_patterns: Vec::new(),
             rollback_exclude_globs: Vec::new(),
             session_recording: None,
+            show_approval_view: true,
             network_profile: None,
             allow_domain: Vec::new(),
             deny_domain: Vec::new(),

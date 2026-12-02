@@ -114,6 +114,7 @@ fn test_schema_top_level_profile_matches_rust_model() {
             "session_hooks",
             "rollback",
             "session_recording",
+            "show_approval_view",
             "open_urls",
             "allow_launch_services",
             "allow_gpu",

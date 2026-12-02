@@ -3111,6 +3111,10 @@ pub struct Profile {
     /// Session terminal recording (NEP-0010). `None` when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_recording: Option<SessionRecordingConfig>,
+    /// Show the pending remote approval view in PTY sessions. Defaults to true
+    /// after inheritance is resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_approval_view: Option<bool>,
     /// Supervisor-delegated URL opening (e.g., for OAuth2 login flows).
     /// When `None` (absent from JSON), inherits from the base profile.
     /// When `Some`, replaces the base profile's config entirely, allowing
@@ -3274,6 +3278,8 @@ struct ProfileDeserialize {
     #[serde(default)]
     session_recording: Option<SessionRecordingConfig>,
     #[serde(default)]
+    show_approval_view: Option<bool>,
+    #[serde(default)]
     open_urls: Option<OpenUrlConfig>,
     #[serde(default)]
     allow_launch_services: Option<bool>,
@@ -3317,6 +3323,7 @@ impl From<ProfileDeserialize> for Profile {
             session_hooks: raw.session_hooks,
             rollback: raw.rollback,
             session_recording: raw.session_recording,
+            show_approval_view: raw.show_approval_view,
             open_urls: raw.open_urls,
             allow_launch_services: raw.allow_launch_services,
             allow_gpu: raw.allow_gpu,
@@ -4581,6 +4588,7 @@ fn merge_profiles(base: Profile, child: Profile) -> Profile {
             base.session_recording,
             child.session_recording,
         ),
+        show_approval_view: child.show_approval_view.or(base.show_approval_view),
         open_urls: match child.open_urls {
             Some(child_urls) => Some(child_urls),
             None => base.open_urls,
@@ -7850,6 +7858,7 @@ mod tests {
                 exclude_globs: vec!["*.pyc".to_string()],
             },
             session_recording: None,
+            show_approval_view: None,
             open_urls: Some(OpenUrlConfig {
                 allow_origins: vec!["https://base.example.com".to_string()],
                 allow_localhost: false,
@@ -7944,6 +7953,7 @@ mod tests {
                 exclude_globs: vec![],
             },
             session_recording: None,
+            show_approval_view: None,
             open_urls: Some(OpenUrlConfig {
                 allow_origins: vec!["https://child.example.com".to_string()],
                 allow_localhost: true,
@@ -7961,6 +7971,22 @@ mod tests {
     }
 
     // --- merge_profiles unit tests ---
+
+    #[test]
+    fn test_merge_profiles_inherits_and_overrides_approval_view() {
+        let hidden = r#"{"show_approval_view": false}"#;
+        let shown = r#"{"show_approval_view": true}"#;
+        for (base, child, expected) in [
+            ("{}", "{}", None),
+            (hidden, "{}", Some(false)),
+            (hidden, shown, Some(true)),
+            (shown, hidden, Some(false)),
+        ] {
+            let base = serde_json::from_str(base).expect("base profile");
+            let child = serde_json::from_str(child).expect("child profile");
+            assert_eq!(merge_profiles(base, child).show_approval_view, expected);
+        }
+    }
 
     #[test]
     fn test_merge_profiles_appends_filesystem_paths() {

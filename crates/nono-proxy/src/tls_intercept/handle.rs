@@ -2520,11 +2520,11 @@ fn has_unreadable_body_coding(header_bytes: &[u8]) -> bool {
     let mut headers: Vec<String> = Vec::new();
     for line in text.lines() {
         if line.starts_with([' ', '\t']) {
-            if let Some(last) = headers.last_mut() {
-                last.push(' ');
-                last.push_str(line.trim());
-                continue;
-            }
+            && let Some(last) = headers.last_mut()
+        {
+            last.push(' ');
+            last.push_str(line.trim());
+            continue;
         }
         headers.push(line.to_string());
     }

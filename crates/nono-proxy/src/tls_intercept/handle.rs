@@ -1163,7 +1163,18 @@ where
     let host_port = format!("{}:{}", ctx.host.to_lowercase(), ctx.port);
     let is_oauth_capture_host = ctx.oauth_capture_store.host_policy(&host_port).is_some();
     let oauth_endpoint = ctx.oauth_capture_store.lookup(&host_port, &req.path);
-    let selected = if oauth_endpoint.is_some() {
+    // A profile-listed non-token path on a capture host that no credential
+    // route serves is forwarded without credentials; its response still goes
+    // through `inspect_capture_host_response` below.
+    let oauth_passthrough = oauth_endpoint.is_none()
+        && ctx
+            .oauth_capture_store
+            .is_passthrough(&host_port, &req.path)
+        && ctx
+            .route_store
+            .lookup_all_by_upstream(&host_port)
+            .is_empty();
+    let selected = if oauth_endpoint.is_some() || oauth_passthrough {
         None
     } else {
         match select_intercept_route(
@@ -5279,6 +5290,7 @@ mod tests {
                 request_body: OAuthTokenRequestBodyFormat::Auto,
                 response_body: OAuthTokenRequestBodyFormat::Auto,
                 request_nonce_fields: vec!["refresh_token".to_string()],
+                passthrough_paths: Vec::new(),
             }],
             admitted_consumers: vec!["proxy.github_oauth".to_string()],
         }
@@ -5880,6 +5892,7 @@ mod tests {
                     request_body: OAuthTokenRequestBodyFormat::Json,
                     response_body: OAuthTokenRequestBodyFormat::Json,
                     request_nonce_fields: vec!["client_secret".to_string()],
+                    passthrough_paths: Vec::new(),
                 },
                 OAuthTokenEndpointConfig {
                     host: format!("https://localhost:{port}"),
@@ -5895,6 +5908,7 @@ mod tests {
                         "refresh_token".to_string(),
                         "client_secret".to_string(),
                     ],
+                    passthrough_paths: Vec::new(),
                 },
             ],
             admitted_consumers: vec!["proxy.example_mcp".to_string()],
@@ -6293,6 +6307,73 @@ mod tests {
             !response.contains(&client_secret_phantom),
             "the phantom must not be echoed to the client, got: {response}"
         );
+    }
+
+    fn passthrough_oauth_capture_configs(port: u16) -> Vec<crate::config::OAuthCaptureConfig> {
+        let mut configs = dcr_oauth_capture_configs(port);
+        configs[0].token_endpoints[1].passthrough_paths = vec!["/v1/oauth/hello".to_string()];
+        configs
+    }
+
+    async fn drive_passthrough_request(
+        response_body: &'static str,
+        path: &str,
+    ) -> (String, tokio::sync::oneshot::Receiver<String>) {
+        let ca = Arc::new(crate::tls_intercept::ca::EphemeralCa::generate().unwrap());
+        let (port, upstream_rx) = spawn_mock_https_upstream(&ca, response_body).await;
+        let store =
+            Arc::new(OAuthCaptureStore::load(&passthrough_oauth_capture_configs(port)).unwrap());
+        let connector = https_connector_trusting(ca.cert_pem());
+        let filter = ProxyFilter::allow_all();
+        let session_token = Zeroizing::new("session-tok".to_string());
+        let ctx = oauth_intercept_ctx(
+            Arc::clone(&ca),
+            &connector,
+            &filter,
+            &session_token,
+            store,
+            port,
+        );
+        let request = format!("GET {path} HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n");
+        (
+            drive_token_endpoint_request(&ctx, request).await,
+            upstream_rx,
+        )
+    }
+
+    /// A listed non-token path on a capture host with no credential route is
+    /// forwarded rather than rejected for lack of a route.
+    #[tokio::test]
+    async fn capture_host_passthrough_path_is_forwarded() {
+        let (response, upstream_rx) =
+            drive_passthrough_request(r#"{"ok":true}"#, "/v1/oauth/hello?probe=1").await;
+        assert!(response.starts_with("HTTP/1.1 200"), "got: {response}");
+        assert!(response.ends_with(r#"{"ok":true}"#), "got: {response}");
+        let upstream_received = upstream_rx.await.unwrap();
+        assert!(
+            upstream_received.starts_with("GET /v1/oauth/hello?probe=1 HTTP/1.1"),
+            "got: {upstream_received}"
+        );
+    }
+
+    #[tokio::test]
+    async fn capture_host_unlisted_path_is_still_rejected() {
+        let (response, _upstream_rx) =
+            drive_passthrough_request(r#"{"ok":true}"#, "/v1/oauth/other").await;
+        assert!(response.starts_with("HTTP/1.1 502"), "got: {response}");
+    }
+
+    /// The passthrough path is not a token endpoint, so a token-shaped
+    /// response must fail closed instead of reaching the sandbox.
+    #[tokio::test]
+    async fn capture_host_passthrough_path_rejects_token_response() {
+        let (response, _upstream_rx) =
+            drive_passthrough_request(r#"{"access_token":"real-access"}"#, "/v1/oauth/hello").await;
+        assert!(
+            !response.contains("real-access"),
+            "a token on a passthrough path must not reach the client, got: {response}"
+        );
+        assert!(!response.starts_with("HTTP/1.1 200"), "got: {response}");
     }
 
     /// Records the upstream and reason each endpoint approval request shows.

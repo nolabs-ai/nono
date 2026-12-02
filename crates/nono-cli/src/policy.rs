@@ -136,6 +136,8 @@ pub struct ProfileDef {
     #[serde(default)]
     pub rollback: profile::RollbackConfig,
     #[serde(default)]
+    pub show_approval_view: Option<bool>,
+    #[serde(default)]
     pub open_urls: Option<profile::OpenUrlConfig>,
     #[serde(default)]
     pub allow_launch_services: Option<bool>,
@@ -178,6 +180,7 @@ impl ProfileDef {
             session_hooks: profile::SessionHooks::default(),
             rollback: self.rollback.clone(),
             session_recording: None,
+            show_approval_view: self.show_approval_view,
             open_urls: self.open_urls.clone(),
             allow_launch_services: self.allow_launch_services,
             allow_gpu: self.allow_gpu,

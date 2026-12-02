@@ -274,6 +274,7 @@ pub(crate) struct ExecutionFlags {
     /// Expanded `environment.set_vars` (key, expanded-value), `None` if absent.
     pub(crate) set_vars: Option<Vec<(String, String)>>,
     pub(crate) startup_timeout_secs: Option<u64>,
+    pub(crate) show_approval_view: bool,
     /// Resolved budget for recording denied network syscalls individually
     /// (CLI flag, then profile, then default).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -353,6 +354,7 @@ impl ExecutionFlags {
             case_insensitive_env_vars: prepared.case_insensitive_env_vars,
             set_vars: prepared.set_vars.clone(),
             startup_timeout_secs: None,
+            show_approval_view: prepared.show_approval_view,
             network_denial_audit: crate::profile::NetworkDenialAuditLimits::resolve(
                 prepared.network_denial_audit,
                 None,
@@ -512,6 +514,7 @@ pub(crate) fn prepare_run_launch_plan(
         trust,
         network,
         startup_timeout_secs,
+        show_approval_view: prepared.show_approval_view && !run_args.no_approval_view,
         network_denial_audit: crate::profile::NetworkDenialAuditLimits::resolve(
             prepared.network_denial_audit,
             run_args.network_denial_audit_rate,
@@ -793,6 +796,7 @@ mod tests {
             no_diagnostics: false,
             diagnostics_json: false,
             startup_timeout_secs: None,
+            no_approval_view: false,
             network_denial_audit_rate: None,
             network_denial_audit_burst: None,
             no_audit: false,

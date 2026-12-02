@@ -379,6 +379,7 @@ pub struct PtyProxy {
     /// Last visible screen state for attach restoration.
     screen: ScreenState,
     approval_view: crate::approval_status::ApprovalView,
+    show_approval_view: bool,
     /// Configured in-band detach byte sequence.
     detach_sequence: Vec<u8>,
     /// Number of bytes currently matched against `detach_sequence`.
@@ -487,6 +488,7 @@ impl PtyProxy {
         session_id: &str,
         attach_initial_client: bool,
         detach_sequence: Option<&[u8]>,
+        show_approval_view: bool,
     ) -> Result<Self> {
         let attach_path = crate::session::session_socket_path(session_id)?;
         remove_stale_attach_socket(&attach_path)?;
@@ -526,6 +528,7 @@ impl PtyProxy {
             scrollback: VecDeque::with_capacity(SCROLLBACK_LIMIT_BYTES.min(64 * 1024)),
             screen: ScreenState::new(winsize.ws_row as usize, winsize.ws_col as usize),
             approval_view: crate::approval_status::ApprovalView::default(),
+            show_approval_view,
             detach_sequence: detach_sequence
                 .filter(|sequence| !sequence.is_empty())
                 .map_or_else(|| DEFAULT_DETACH_SEQUENCE.to_vec(), ToOwned::to_owned),
@@ -1154,7 +1157,7 @@ impl PtyProxy {
         pending: &std::collections::BTreeMap<uuid::Uuid, crate::approval_status::PendingApproval>,
         now: Instant,
     ) {
-        if self.client.is_none() {
+        if !self.show_approval_view || self.client.is_none() {
             return;
         }
         let Some(frame) = self.approval_view.render(pending, now) else {
@@ -3364,6 +3367,7 @@ mod tests {
             scrollback: VecDeque::new(),
             screen: ScreenState::new(24, 80),
             approval_view: crate::approval_status::ApprovalView::default(),
+            show_approval_view: true,
             capture: None,
             client_label: "local".to_string(),
             attach_count: 0,
@@ -3500,6 +3504,29 @@ mod tests {
                 "agent drawing keeps its scroll region and origin mode"
             );
         }
+    }
+
+    #[test]
+    fn disabled_approval_view_keeps_relaying_agent_input_and_output() {
+        let (master, mut agent) = UnixStream::pair().expect("agent stream");
+        let mut proxy =
+            build_test_proxy_with_master(master.into(), DEFAULT_DETACH_SEQUENCE.as_slice());
+        let (client, mut user) = UnixStream::pair().expect("client stream");
+        proxy.client = Some(AttachedClient::socket(client.into()));
+        proxy.show_approval_view = false;
+
+        let pending = approval_pending();
+        proxy.update_approval_view(&pending, Instant::now() + Duration::from_secs(1));
+        assert!(proxy.approval_view.frame.is_none());
+        assert!(client_output(&mut user).is_empty());
+
+        agent.write_all(b"agent output").expect("agent output");
+        assert!(proxy.proxy_master_to_client());
+        assert_eq!(client_output(&mut user), b"agent output");
+
+        user.write_all(b"x").expect("user input");
+        assert!(proxy.proxy_client_to_master());
+        assert_eq!(client_output(&mut agent), b"x");
     }
 
     #[test]

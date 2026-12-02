@@ -1243,6 +1243,15 @@ pub(crate) fn cmd_show(args: ProfileShowArgs) -> Result<()> {
         }
     }
 
+    if let Some(show) = profile.show_approval_view {
+        println!();
+        println!(
+            "  {}  {}",
+            theme::fg("Remote approval view:", t.subtext).bold(),
+            theme::fg(if show { "on" } else { "off" }, t.text)
+        );
+    }
+
     // Session recording
     if let Some(recording) = profile
         .session_recording
@@ -1439,6 +1448,9 @@ fn profile_to_json(
 
     if let Some(recording) = profile.session_recording.as_ref() {
         val["session_recording"] = serde_json::json!(recording);
+    }
+    if let Some(show) = profile.show_approval_view {
+        val["show_approval_view"] = serde_json::json!(show);
     }
 
     // Env credentials

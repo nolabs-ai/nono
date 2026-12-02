@@ -319,6 +319,7 @@ mod tests {
             rollback_exclude_patterns: Vec::new(),
             rollback_exclude_globs: Vec::new(),
             session_recording: None,
+            show_approval_view: true,
             network_profile: Some("developer".to_string()),
             allow_domain: vec![profile::AllowDomainEntry::Plain(
                 "docs.python.org".to_string(),
@@ -405,6 +406,7 @@ mod tests {
             rollback_exclude_patterns: Vec::new(),
             rollback_exclude_globs: Vec::new(),
             session_recording: None,
+            show_approval_view: true,
             network_profile: Some("developer".to_string()),
             allow_domain: vec![profile::AllowDomainEntry::Plain(
                 "docs.python.org".to_string(),

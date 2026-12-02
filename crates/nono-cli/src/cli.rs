@@ -2005,6 +2005,16 @@ pub struct RunArgs {
     #[arg(long, alias = "detach", help_heading = "OPTIONS")]
     pub detached: bool,
 
+    /// Keep the agent terminal visible while waiting for remote approval
+    #[arg(
+        long,
+        env = NO_APPROVAL_VIEW_ENV,
+        value_parser = clap::builder::BoolishValueParser::new(),
+        action = clap::ArgAction::SetTrue,
+        help_heading = "OPTIONS"
+    )]
+    pub no_approval_view: bool,
+
     /// How long (seconds) to wait for a detached session to become attachable.
     /// Only meaningful with --detached. Env: NONO_DETACH_STARTUP_TIMEOUT.
     #[arg(
@@ -2176,6 +2186,8 @@ pub struct RunArgs {
     #[arg(long, short = 'h', action = clap::ArgAction::Help, help_heading = "OPTIONS")]
     pub help: Option<bool>,
 }
+
+pub(crate) const NO_APPROVAL_VIEW_ENV: &str = "NONO_NO_APPROVAL_VIEW";
 
 #[derive(Parser, Debug)]
 #[command(trailing_var_arg = true)]
@@ -4024,6 +4036,28 @@ mod tests {
                 );
             }
             _ => panic!("Expected Run command"),
+        }
+    }
+
+    #[test]
+    fn test_no_approval_view_boolean_env_and_flag_precedence() {
+        let _env_lock = crate::test_env::ENV_LOCK.lock().expect("env lock");
+        for (value, flags, expected) in [
+            ("0", &[][..], false),
+            ("false", &[][..], false),
+            ("1", &[][..], true),
+            ("true", &[][..], true),
+            ("false", &["--no-approval-view"][..], true),
+        ] {
+            let _env = crate::test_env::EnvVarGuard::set_all(&[(NO_APPROVAL_VIEW_ENV, value)]);
+            let cli = Cli::parse_from(["nono", "run"].into_iter().chain(flags.iter().copied()));
+            let Commands::Run(args) = cli.command else {
+                panic!("expected run command");
+            };
+            assert_eq!(
+                args.no_approval_view, expected,
+                "env value {value:?}, flags {flags:?}"
+            );
         }
     }
 

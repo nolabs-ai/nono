@@ -241,6 +241,23 @@ HashiCorp Vault CLI's `vault login -method=oidc` flow GETs
 and thereafter sends it in a header; nothing is re-injected into a request
 body, so its token endpoint has no `request_nonce_fields`.
 
+### `passthrough_paths`
+
+Optional. A token host is intercepted so nono can capture tokens, but only
+token endpoint paths are handled; any other request to it is rejected with
+`502` unless a credential route serves that host. Some clients call another
+path on the token host first, for example a reachability probe. List those
+exact paths to forward them unchanged:
+
+```json
+"passthrough_paths": ["/v1/oauth/hello"]
+```
+
+Passthrough requests carry no resolved credentials, and a response containing
+a configured token field is rejected rather than returned. Paths are matched
+exactly, ignoring the query string, and must not name a token endpoint path.
+They apply only when no credential route serves the host.
+
 ### `api_hosts` and `credential_routes`
 
 `api_hosts` declares where phantoms may be resolved:
@@ -551,7 +568,8 @@ provider. The provider section looks like this:
             { "path": "refresh_token", "kind": "opaque" }
           ],
           "request_body": "auto",
-          "request_nonce_fields": ["refresh_token"]
+          "request_nonce_fields": ["refresh_token"],
+          "passthrough_paths": ["/v1/oauth/hello"]
         }
       ],
       "api_hosts": [

@@ -305,6 +305,7 @@ pub struct ExecConfig<'a> {
     /// Optional startup timeout for known interactive CLIs that were launched
     /// without their recommended built-in profile.
     pub startup_timeout: Option<StartupTimeoutConfig<'a>>,
+    pub show_approval_view: bool,
     /// Seccomp-notify policy for this session. Controls which notify fds are
     /// installed in the child and how the supervisor handles their events.
     #[cfg(target_os = "linux")]
@@ -456,6 +457,7 @@ pub fn execute_direct(config: &ExecConfig<'_>) -> Result<()> {
 
     const BLOCKED_EXTRA: &[&str] = &[
         "NONO_CAP_FILE",
+        crate::cli::NO_APPROVAL_VIEW_ENV,
         DETACHED_LAUNCH_ENV,
         DETACHED_SESSION_ID_ENV,
         DETACHED_CWD_PROMPT_RESPONSE_ENV,
@@ -666,6 +668,7 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
     const BLOCKED_EXTRA: &[&str] = &[
         "NONO_CAP_FILE",
         "NONO_SUPERVISOR_PATH",
+        crate::cli::NO_APPROVAL_VIEW_ENV,
         DETACHED_LAUNCH_ENV,
         DETACHED_SESSION_ID_ENV,
         DETACHED_CWD_PROMPT_RESPONSE_ENV,
@@ -1383,6 +1386,7 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                     session_id,
                     attach_initial_client,
                     detach_sequence,
+                    config.show_approval_view,
                 ) {
                     Ok(mut proxy) => {
                         if let Some(mut capture) = terminal_capture {

@@ -803,6 +803,7 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
             .or(recommended_profile_ref),
         ignored_denial_paths: &flags.ignored_denial_paths,
         suppressed_system_service_operations: &flags.suppressed_system_service_operations,
+        show_approval_view: flags.show_approval_view,
         startup_timeout: flags
             .startup_timeout_secs
             .filter(|&secs| secs > 0)

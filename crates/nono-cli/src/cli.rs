@@ -2005,6 +2005,16 @@ pub struct RunArgs {
     #[arg(long, alias = "detach", help_heading = "OPTIONS")]
     pub detached: bool,
 
+    /// Keep the agent terminal visible while waiting for remote approval
+    #[arg(
+        long,
+        env = NO_APPROVAL_VIEW_ENV,
+        value_parser = clap::builder::BoolishValueParser::new(),
+        action = clap::ArgAction::SetTrue,
+        help_heading = "OPTIONS"
+    )]
+    pub no_approval_view: bool,
+
     /// How long (seconds) to wait for a detached session to become attachable.
     /// Only meaningful with --detached. Env: NONO_DETACH_STARTUP_TIMEOUT.
     #[arg(
@@ -2176,6 +2186,8 @@ pub struct RunArgs {
     #[arg(long, short = 'h', action = clap::ArgAction::Help, help_heading = "OPTIONS")]
     pub help: Option<bool>,
 }
+
+pub(crate) const NO_APPROVAL_VIEW_ENV: &str = "NONO_NO_APPROVAL_VIEW";
 
 #[derive(Parser, Debug)]
 #[command(trailing_var_arg = true)]

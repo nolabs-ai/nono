@@ -132,6 +132,13 @@ Reattaching shows outstanding requests. Without a PTY, nono prints the existing
 request and completion notices. Presentation never changes approval decisions
 or enables a local fallback for platform requests.
 
+Use `nono run --no-approval-view -- <command>` for one run or set
+`"show_approval_view": false` at the top level of a profile to keep the agent
+terminal visible while the remote backend decides. Omitting the profile field
+inherits the base value and defaults to `true` when unset. A derived profile
+can explicitly set it to `true`. Local terminal prompts still appear when the
+selected backend requires a local decision.
+
 ### Terminal approval deadline
 
 Terminal approval has a total deadline set by the terminal backend's

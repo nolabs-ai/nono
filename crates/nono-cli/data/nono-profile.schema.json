@@ -430,6 +430,11 @@
           "items": { "type": "string", "minLength": 1 },
           "minItems": 1,
           "description": "Request body fields where phantom tokens must be resolved before refresh-token or token-exchange requests are sent upstream."
+        },
+        "passthrough_paths": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Other exact paths on this token endpoint host that are forwarded without credentials when no credential route serves the host, such as a client reachability probe. Must not name a token endpoint path; token-shaped responses on these paths are still rejected."
         }
       }
     },

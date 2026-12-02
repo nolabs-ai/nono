@@ -57,6 +57,12 @@ pub struct CredentialProviderTokenEndpoint {
     /// JSON request fields where phantom tokens must be resolved on refresh.
     #[serde(default)]
     pub request_nonce_fields: Vec<String>,
+    /// Other exact paths on this token host that are forwarded unchanged:
+    /// no capture, no phantom resolution, and token-shaped responses are
+    /// still rejected. For client checks such as a reachability probe. Only
+    /// honoured when no credential route serves the host.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passthrough_paths: Vec<String>,
 }
 
 pub type CredentialProviderResponseFields = Vec<CredentialProviderResponseField>;
@@ -207,6 +213,28 @@ pub(super) fn validate_credential_provider_entries(profile: &Profile) -> Result<
                     ),
                     field,
                 )?;
+            }
+            for path in &endpoint.passthrough_paths {
+                let label = format!(
+                    "credential_providers.{name}.token_endpoints[{index}].passthrough_paths"
+                );
+                validate_provider_path(&label, path)?;
+                // Matching ignores the query, so a query here could never match.
+                if path.contains(['?', '#']) {
+                    return Err(NonoError::ProfileParse(format!(
+                        "{label} entries must be paths without a query or fragment"
+                    )));
+                }
+                // A token endpoint must always be captured, never forwarded raw.
+                if provider
+                    .token_endpoints
+                    .iter()
+                    .any(|other| other.host == endpoint.host && other.path == *path)
+                {
+                    return Err(NonoError::ProfileParse(format!(
+                        "{label} must not name a token endpoint path"
+                    )));
+                }
             }
         }
         for (index, api_host) in provider.api_hosts.iter().enumerate() {
@@ -561,6 +589,7 @@ mod tests {
                     request_body: CredentialProviderRequestBodyFormat::Auto,
                     // Capture-only endpoint: intentionally no request_nonce_fields.
                     request_nonce_fields: vec![],
+                    passthrough_paths: Vec::new(),
                 }],
                 api_hosts: vec!["https://vault.example.com".to_string()],
                 inject_header: inject_header.map(str::to_string),
@@ -625,6 +654,32 @@ mod tests {
         // Raw-token header + empty request_nonce_fields (capture-only) is valid.
         let profile = provider_with(Some("X-Vault-Token"), Some("{}"));
         validate_credential_provider_entries(&profile).expect("valid provider");
+    }
+
+    #[test]
+    fn passthrough_paths_are_validated() {
+        let with_paths = |paths: &[&str]| {
+            let mut profile = provider_with(None, None);
+            if let Some(provider) = profile.credential_providers.get_mut("vault_oidc") {
+                provider.token_endpoints[0].passthrough_paths =
+                    paths.iter().map(|path| path.to_string()).collect();
+            }
+            profile
+        };
+
+        validate_credential_provider_entries(&with_paths(&["/v1/sys/health"]))
+            .expect("plain path is allowed");
+        let err =
+            validate_credential_provider_entries(&with_paths(&["/v1/auth/oidc/oidc/callback"]))
+                .expect_err("token endpoint path must be rejected");
+        assert!(
+            err.to_string()
+                .contains("must not name a token endpoint path")
+        );
+        for invalid in ["", "v1/sys/health", "/v1/sys/health?x=1"] {
+            validate_credential_provider_entries(&with_paths(&[invalid]))
+                .expect_err("invalid passthrough path must be rejected");
+        }
     }
 
     #[test]

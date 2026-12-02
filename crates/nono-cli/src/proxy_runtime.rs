@@ -2785,6 +2785,7 @@ fn synthesize_credential_provider_proxy_config(
                 },
                 response_body: nono_proxy::config::OAuthTokenRequestBodyFormat::Auto,
                 request_nonce_fields: endpoint.request_nonce_fields.clone(),
+                passthrough_paths: endpoint.passthrough_paths.clone(),
             });
             if let Some(host_port) = origin_host_port(&endpoint.host)? {
                 push_unique(&mut proxy_config.allowed_hosts, host_port);
@@ -6653,6 +6654,7 @@ mod tests {
                     ],
                     request_body: crate::profile::CredentialProviderRequestBodyFormat::Auto,
                     request_nonce_fields: vec!["refresh_token".to_string()],
+                    passthrough_paths: Vec::new(),
                 }],
                 api_hosts: vec!["https://api.openai.com".to_string()],
                 inject_header: None,
@@ -6730,6 +6732,7 @@ mod tests {
                     }],
                     request_body: crate::profile::CredentialProviderRequestBodyFormat::Auto,
                     request_nonce_fields: vec![],
+                    passthrough_paths: Vec::new(),
                 }],
                 api_hosts: vec!["https://vault.us1.ddbuild.io".to_string()],
                 inject_header: Some("X-Vault-Token".to_string()),

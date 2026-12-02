@@ -4040,6 +4040,28 @@ mod tests {
     }
 
     #[test]
+    fn test_no_approval_view_boolean_env_and_flag_precedence() {
+        let _env_lock = crate::test_env::ENV_LOCK.lock().expect("env lock");
+        for (value, flags, expected) in [
+            ("0", &[][..], false),
+            ("false", &[][..], false),
+            ("1", &[][..], true),
+            ("true", &[][..], true),
+            ("false", &["--no-approval-view"][..], true),
+        ] {
+            let _env = crate::test_env::EnvVarGuard::set_all(&[(NO_APPROVAL_VIEW_ENV, value)]);
+            let cli = Cli::parse_from(["nono", "run"].into_iter().chain(flags.iter().copied()));
+            let Commands::Run(args) = cli.command else {
+                panic!("expected run command");
+            };
+            assert_eq!(
+                args.no_approval_view, expected,
+                "env value {value:?}, flags {flags:?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_run_network_denial_audit_flags_parse() {
         let cli = Cli::parse_from([
             "nono",

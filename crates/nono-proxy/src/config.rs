@@ -763,6 +763,22 @@ fn normalise_no_proxy_host(host: &str) -> String {
 /// silently reintroduce the vars this prefix suppresses (see #2286).
 pub const ENDPOINT_ROUTE_PREFIX: &str = "_ep_";
 
+/// Default limit for a buffered HTTP/1.x request body.
+pub const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Largest configurable limit for a buffered HTTP/1.x request body.
+pub const MAX_CONFIGURABLE_REQUEST_BODY_BYTES: usize = 128 * 1024 * 1024;
+
+/// Validate a per-route HTTP/1.x request body limit.
+pub fn validate_max_request_body_bytes(limit: usize) -> crate::error::Result<()> {
+    if !(1..=MAX_CONFIGURABLE_REQUEST_BODY_BYTES).contains(&limit) {
+        return Err(crate::error::ProxyError::Config(format!(
+            "max_request_body_bytes must be between 1 and {MAX_CONFIGURABLE_REQUEST_BODY_BYTES}"
+        )));
+    }
+    Ok(())
+}
+
 /// Configuration for a reverse proxy credential route.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RouteConfig {
@@ -924,6 +940,12 @@ pub struct RouteConfig {
     /// stream and cannot count individual requests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit: Option<RouteRateLimitConfig>,
+
+    /// Maximum buffered HTTP/1.x request body size for this route, in bytes.
+    /// Defaults to 16 MiB. An AWS body read before route selection uses the
+    /// default cap. HTTP/2 request bodies are streamed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_request_body_bytes: Option<usize>,
 }
 
 /// A WebSocket path allow-listed on one concrete upstream route.

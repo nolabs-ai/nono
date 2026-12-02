@@ -25,6 +25,7 @@ use crate::forward::{AuditCtx, UpstreamScheme, UpstreamSpec, UpstreamStrategy};
 use crate::route::RouteStore;
 use crate::token;
 use base64::Engine as _;
+use std::borrow::Cow;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,9 +35,6 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tracing::{debug, warn};
 use zeroize::Zeroizing;
-
-/// Maximum request body size (16 MiB). Prevents DoS from malicious Content-Length.
-pub(crate) const MAX_REQUEST_BODY: usize = 16 * 1024 * 1024;
 
 pub(crate) fn auth_mechanism_for_inject_mode(
     mode: &InjectMode,
@@ -580,12 +578,13 @@ pub async fn handle_reverse_proxy(
         }
     };
 
-    let strip_header = cred.map(|c| c.proxy_header_name.as_str()).unwrap_or("");
-    let filtered_headers = filter_headers(remaining_header, strip_header);
-    let body = match read_request_body(stream, remaining_header, buffered_body).await? {
-        Some(body) => body,
-        None => return Ok(()),
+    let Some((headers, body)) =
+        read_reverse_route_body(stream, &version, remaining_header, buffered_body, route).await?
+    else {
+        return Ok(());
     };
+    let strip_header = cred.map(|c| c.proxy_header_name.as_str()).unwrap_or("");
+    let filtered_headers = filter_headers(&headers, strip_header);
 
     let upstream_authority = format_host_header(upstream_scheme, &upstream_host, upstream_port);
     let scheme_str = match upstream_scheme {
@@ -854,15 +853,14 @@ async fn handle_spiffe_route(
         return Ok(());
     }
 
-    let inject_header_str = inject_header.as_deref().unwrap_or("");
-    let filtered_headers = filter_headers_multi(
-        remaining_header,
-        &[inject_header_str, "Authorization", "x-api-key"],
-    );
-    let body = match read_request_body(stream, remaining_header, buffered_body).await? {
-        Some(body) => body,
-        None => return Ok(()),
+    let Some((headers, body)) =
+        read_reverse_route_body(stream, version, remaining_header, buffered_body, route).await?
+    else {
+        return Ok(());
     };
+    let inject_header_str = inject_header.as_deref().unwrap_or("");
+    let filtered_headers =
+        filter_headers_multi(&headers, &[inject_header_str, "Authorization", "x-api-key"]);
 
     let upstream_authority = format_host_header(upstream_scheme, &upstream_host, upstream_port);
     let mut request = Zeroizing::new(format!(
@@ -1385,7 +1383,7 @@ async fn handle_spiffe_assertion_credential(
     service: &str,
     upstream_path: &str,
     method: &str,
-    _version: &str,
+    version: &str,
     stream: &mut TcpStream,
     remaining_header: &[u8],
     buffered_body: &[u8],
@@ -1410,6 +1408,7 @@ async fn handle_spiffe_assertion_credential(
         service,
         upstream_path,
         method,
+        version,
         stream,
         remaining_header,
         buffered_body,
@@ -1428,6 +1427,7 @@ async fn handle_oauth2_like(
     service: &str,
     upstream_path: &str,
     method: &str,
+    version: &str,
     stream: &mut TcpStream,
     remaining_header: &[u8],
     buffered_body: &[u8],
@@ -1487,16 +1487,15 @@ async fn handle_oauth2_like(
         return Ok(());
     }
 
+    let Some((headers, body)) =
+        read_reverse_route_body(stream, version, remaining_header, buffered_body, route).await?
+    else {
+        return Ok(());
+    };
     // Strip the phantom header (whatever the client used) and any auth headers
     // the client may have sent — we inject the real OAuth Bearer token below.
-    let filtered_headers = filter_headers_multi(
-        remaining_header,
-        &[inject_header, "Authorization", "x-api-key"],
-    );
-    let body = match read_request_body(stream, remaining_header, buffered_body).await? {
-        Some(b) => b,
-        None => return Ok(()),
-    };
+    let filtered_headers =
+        filter_headers_multi(&headers, &[inject_header, "Authorization", "x-api-key"]);
 
     let upstream_authority = format_host_header(upstream_scheme, &upstream_host, upstream_port);
     let scheme_str = match upstream_scheme {
@@ -1589,7 +1588,7 @@ async fn handle_oauth2_credential(
     service: &str,
     upstream_path: &str,
     method: &str,
-    _version: &str,
+    version: &str,
     stream: &mut TcpStream,
     remaining_header: &[u8],
     buffered_body: &[u8],
@@ -1605,6 +1604,7 @@ async fn handle_oauth2_credential(
         service,
         upstream_path,
         method,
+        version,
         stream,
         remaining_header,
         buffered_body,
@@ -1613,7 +1613,90 @@ async fn handle_oauth2_credential(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Read an authorized reverse route's body and return the headers that should
+/// be forwarded.
+async fn read_reverse_route_body<'a>(
+    stream: &mut TcpStream,
+    version: &str,
+    header_bytes: &'a [u8],
+    buffered_body: &[u8],
+    route: &crate::route::LoadedRoute,
+) -> Result<Option<(Cow<'a, [u8]>, Vec<u8>)>> {
+    let limit = route.request_body_limit();
+    let Some(headers) =
+        handle_expect_continue(stream, version, header_bytes, buffered_body, limit).await?
+    else {
+        return Ok(None);
+    };
+    let body = read_request_body(stream, &headers, buffered_body, limit).await?;
+    Ok(body.map(|body| (headers, body)))
+}
+
+/// Handle `Expect: 100-continue` for a buffered request and remove the header
+/// before forwarding. Return `None` once a final response has been sent.
+pub(crate) async fn handle_expect_continue<'a, S>(
+    stream: &mut S,
+    version: &str,
+    header_bytes: &'a [u8],
+    buffered_body: &[u8],
+    max_request_body_bytes: usize,
+) -> Result<Option<Cow<'a, [u8]>>>
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    let Ok(text) = std::str::from_utf8(header_bytes) else {
+        return Ok(Some(Cow::Borrowed(header_bytes)));
+    };
+    let mut expects_continue = false;
+    for line in text.lines() {
+        if let Some((name, value)) = split_header_name_value(line)
+            && name.eq_ignore_ascii_case("expect")
+        {
+            for expectation in value
+                .split(',')
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+            {
+                if !expectation.eq_ignore_ascii_case("100-continue") {
+                    send_error_generic(stream, 417, "Expectation Failed").await?;
+                    return Ok(None);
+                }
+                expects_continue = true;
+            }
+        }
+    }
+    if !expects_continue {
+        return Ok(Some(Cow::Borrowed(header_bytes)));
+    }
+    if let Some(value) = content_length_value(text) {
+        if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            send_error_generic(stream, 400, "Bad Request").await?;
+            return Ok(None);
+        }
+        // A decimal length that does not fit in usize is over the cap too.
+        if !value
+            .parse::<usize>()
+            .is_ok_and(|len| len <= max_request_body_bytes)
+        {
+            send_request_body_too_large(stream, max_request_body_bytes).await?;
+            return Ok(None);
+        }
+    }
+    // HTTP/1.0 ignores 100-continue. A newer client may have sent body bytes already.
+    if version != "HTTP/1.0" && buffered_body.is_empty() {
+        stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+        stream.flush().await?;
+    }
+    let kept: String = text
+        .split_inclusive('\n')
+        .filter(|line| {
+            split_header_name_value(line)
+                .is_none_or(|(name, _)| !name.eq_ignore_ascii_case("expect"))
+        })
+        .collect();
+    Ok(Some(Cow::Owned(kept.into_bytes())))
+}
+
 /// Read request body from the client stream with size limit.
 ///
 /// `buffered_body` contains bytes the BufReader read ahead beyond headers.
@@ -1627,15 +1710,17 @@ pub(crate) async fn read_request_body<S>(
     stream: &mut S,
     header_bytes: &[u8],
     buffered_body: &[u8],
+    max_request_body_bytes: usize,
 ) -> Result<Option<Vec<u8>>>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     if has_chunked_transfer_encoding(header_bytes) {
-        return match read_chunked_request_body(stream, buffered_body).await {
-            Ok(body) => Ok(Some(body)),
-            Err(ProxyError::HttpParse(ref msg)) if msg.contains("exceeds size limit") => {
-                send_error_generic(stream, 413, "Payload Too Large").await?;
+        return match read_chunked_request_body(stream, buffered_body, max_request_body_bytes).await
+        {
+            Ok(Some(body)) => Ok(Some(body)),
+            Ok(None) => {
+                send_request_body_too_large(stream, max_request_body_bytes).await?;
                 Ok(None)
             }
             Err(_) => {
@@ -1645,25 +1730,34 @@ where
         };
     }
     if let Some(len) = extract_content_length(header_bytes) {
-        if len > MAX_REQUEST_BODY {
-            send_error_generic(stream, 413, "Payload Too Large").await?;
+        if len > max_request_body_bytes {
+            send_request_body_too_large(stream, max_request_body_bytes).await?;
             return Ok(None);
         }
-        let mut buf = Vec::with_capacity(len);
         let pre = buffered_body.len().min(len);
-        buf.extend_from_slice(&buffered_body[..pre]);
-        let remaining = len - pre;
-        if remaining > 0 {
-            let mut rest = vec![0u8; remaining];
-            stream.read_exact(&mut rest).await.map_err(|e| {
+        let mut buf = buffered_body[..pre].to_vec();
+        append_body_bytes(stream, &mut buf, len - pre)
+            .await
+            .map_err(|e| {
                 ProxyError::HttpParse(format!("truncated Content-Length request body: {e}"))
             })?;
-            buf.extend_from_slice(&rest);
-        }
         Ok(Some(buf))
     } else {
         Ok(Some(Vec::new()))
     }
+}
+
+/// Read exactly the validated byte count as it arrives. A length in the
+/// headers must not allocate a full request buffer by itself.
+async fn append_body_bytes<S>(stream: &mut S, body: &mut Vec<u8>, len: usize) -> std::io::Result<()>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    let read = stream.take(len as u64).read_to_end(body).await?;
+    if read != len {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(())
 }
 
 /// Split one header line into a trimmed field name and the raw value.
@@ -1711,15 +1805,19 @@ pub(crate) fn should_reframe_with_content_length(header_bytes: &[u8]) -> bool {
 /// Cap on trailer header lines after the final `0` chunk (DoS bound).
 const MAX_CHUNK_TRAILER_LINES: usize = 64;
 
-async fn read_chunked_request_body<S>(stream: &mut S, buffered_body: &[u8]) -> Result<Vec<u8>>
+/// Return `None` when decoded bytes would exceed the limit.
+async fn read_chunked_request_body<S>(
+    stream: &mut S,
+    buffered_body: &[u8],
+    max_request_body_bytes: usize,
+) -> Result<Option<Vec<u8>>>
 where
     S: tokio::io::AsyncRead + Unpin,
 {
-    let prefix = std::io::Cursor::new(buffered_body.to_vec());
+    let prefix = std::io::Cursor::new(buffered_body);
     let chained = prefix.chain(stream);
     let mut reader = BufReader::new(chained);
     let mut out = Vec::new();
-    let mut total = 0usize;
     loop {
         let mut size_line = String::new();
         if crate::line_reader::read_line_limited_string(
@@ -1737,19 +1835,15 @@ where
         let size_text = size_line.trim_end().split(';').next().unwrap_or("");
         let size = usize::from_str_radix(size_text.trim(), 16)
             .map_err(|_| ProxyError::HttpParse("invalid chunk size".to_string()))?;
-        total = total
-            .checked_add(size)
-            .ok_or_else(|| ProxyError::HttpParse("chunked request size overflow".to_string()))?;
-        if total > MAX_REQUEST_BODY {
-            return Err(ProxyError::HttpParse(
-                "chunked request exceeds size limit".to_string(),
-            ));
+        if size > max_request_body_bytes.saturating_sub(out.len()) {
+            return Ok(None);
         }
         if size > 0 {
-            let mut chunk = vec![0u8; size];
-            reader.read_exact(&mut chunk).await.map_err(|e| {
-                ProxyError::HttpParse(format!("truncated chunked request body: {e}"))
-            })?;
+            append_body_bytes(&mut reader, &mut out, size)
+                .await
+                .map_err(|e| {
+                    ProxyError::HttpParse(format!("truncated chunked request body: {e}"))
+                })?;
             let mut crlf = [0u8; 2];
             reader.read_exact(&mut crlf).await.map_err(|e| {
                 ProxyError::HttpParse(format!("truncated chunked request body: {e}"))
@@ -1759,7 +1853,6 @@ where
                     "malformed chunk data terminator".to_string(),
                 ));
             }
-            out.extend_from_slice(&chunk);
             continue;
         }
         let mut trailer_lines = 0usize;
@@ -1778,7 +1871,7 @@ where
                 ));
             }
             if trailer == "\r\n" || trailer == "\n" {
-                return Ok(out);
+                return Ok(Some(out));
             }
             trailer_lines = trailer_lines.checked_add(1).ok_or_else(|| {
                 ProxyError::HttpParse("chunked request trailer count overflow".to_string())
@@ -1790,6 +1883,20 @@ where
             }
         }
     }
+}
+
+pub(crate) async fn send_request_body_too_large<S>(
+    stream: &mut S,
+    max_request_body_bytes: usize,
+) -> Result<()>
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    warn!(
+        max_request_body_bytes,
+        "proxy request body exceeds buffer limit"
+    );
+    send_error_generic(stream, 413, "Payload Too Large").await
 }
 
 /// Generic equivalent of `send_error` used by [`read_request_body`].
@@ -2131,17 +2238,17 @@ pub(crate) fn filter_headers_for_upgrade(
 /// Header names are matched after `split(':')` and trim, matching hop-header
 /// stripping. Missing `:` or a non-integer value fail closed (`None`).
 pub(crate) fn extract_content_length(header_bytes: &[u8]) -> Option<usize> {
-    let header_str = std::str::from_utf8(header_bytes).ok()?;
-    for line in header_str.lines() {
-        let Some((name, value)) = split_header_name_value(line) else {
-            continue;
-        };
-        if !name.eq_ignore_ascii_case("content-length") {
-            continue;
-        }
-        return value.trim().parse().ok();
-    }
-    None
+    content_length_value(std::str::from_utf8(header_bytes).ok()?)?
+        .parse()
+        .ok()
+}
+
+fn content_length_value(header_text: &str) -> Option<&str> {
+    header_text
+        .lines()
+        .filter_map(split_header_name_value)
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .map(|(_, value)| value.trim())
 }
 
 /// Outcome of scanning a request for an HTTP `Upgrade` attempt.
@@ -2916,6 +3023,7 @@ pub(crate) fn injected_credential_header_names(cred: Option<&LoadedCredential>) 
 mod tests {
     use super::*;
     use crate::capture::tests::FailureKind;
+    use crate::config::DEFAULT_MAX_REQUEST_BODY_BYTES;
 
     #[tokio::test]
     async fn reverse_proxy_reports_credential_capture_failure() {
@@ -3699,6 +3807,7 @@ mod tests {
             spiffe: None,
             upgrades: vec![],
             rate_limit: None,
+            max_request_body_bytes: None,
         };
         vec![
             crate::config::RouteConfig {
@@ -3778,7 +3887,7 @@ mod tests {
         client.write_all(chunked.as_bytes()).await.unwrap();
         drop(client);
         let mut stream = server;
-        let body = read_request_body(&mut stream, headers, &[])
+        let body = read_request_body(&mut stream, headers, &[], DEFAULT_MAX_REQUEST_BODY_BYTES)
             .await
             .unwrap()
             .expect("body");
@@ -3792,7 +3901,7 @@ mod tests {
         client.write_all(b"0\r\n\r\n").await.unwrap();
         drop(client);
         let mut stream = server;
-        let body = read_request_body(&mut stream, headers, &[])
+        let body = read_request_body(&mut stream, headers, &[], DEFAULT_MAX_REQUEST_BODY_BYTES)
             .await
             .unwrap()
             .expect("body");
@@ -3800,12 +3909,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_request_body_limits_the_sum_of_decoded_chunks() {
+        let headers = b"Transfer-Encoding: chunked\r\n\r\n";
+        let (mut client, mut server) = tokio::io::duplex(256);
+        client
+            .write_all(b"2\r\nhe\r\n3\r\nllo\r\n0\r\n\r\n")
+            .await
+            .unwrap();
+        let body = read_request_body(&mut server, headers, &[], 5)
+            .await
+            .unwrap();
+        assert_eq!(body.as_deref(), Some(b"hello".as_slice()));
+
+        let (mut client, mut server) = tokio::io::duplex(256);
+        client.write_all(b"2\r\nhe\r\n4\r\n").await.unwrap();
+        client.shutdown().await.unwrap();
+        let body = read_request_body(&mut server, headers, &[], 5)
+            .await
+            .unwrap();
+        assert!(body.is_none());
+        drop(server);
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 413"), "{response:?}");
+    }
+
+    #[tokio::test]
     async fn read_request_body_malformed_chunk_returns_none_after_400() {
         let headers = b"Transfer-Encoding: chunked\r\n\r\n";
         let (mut client, mut server) = tokio::io::duplex(4096);
         client.write_all(b"not-hex\r\n").await.unwrap();
-        let read_task =
-            tokio::spawn(async move { read_request_body(&mut server, headers, &[]).await });
+        let read_task = tokio::spawn(async move {
+            read_request_body(&mut server, headers, &[], DEFAULT_MAX_REQUEST_BODY_BYTES).await
+        });
         let mut response = Vec::new();
         client.read_to_end(&mut response).await.unwrap();
         let result = read_task.await.unwrap().unwrap();
@@ -3821,7 +3957,7 @@ mod tests {
         client.write_all(b"hello").await.unwrap();
         drop(client);
         let mut stream = server;
-        let body = read_request_body(&mut stream, headers, &[])
+        let body = read_request_body(&mut stream, headers, &[], DEFAULT_MAX_REQUEST_BODY_BYTES)
             .await
             .unwrap()
             .expect("body");
@@ -3836,10 +3972,15 @@ mod tests {
         client.write_all(b"lo\r\n0\r\n\r\n").await.unwrap();
         drop(client);
         let mut stream = server;
-        let body = read_request_body(&mut stream, headers, buffered)
-            .await
-            .unwrap()
-            .expect("body");
+        let body = read_request_body(
+            &mut stream,
+            headers,
+            buffered,
+            DEFAULT_MAX_REQUEST_BODY_BYTES,
+        )
+        .await
+        .unwrap()
+        .expect("body");
         assert_eq!(body, b"hello");
     }
 
@@ -3853,8 +3994,9 @@ mod tests {
         payload.push_str("\r\n");
         let (mut client, mut server) = tokio::io::duplex(64 * 1024);
         client.write_all(payload.as_bytes()).await.unwrap();
-        let read_task =
-            tokio::spawn(async move { read_request_body(&mut server, headers, &[]).await });
+        let read_task = tokio::spawn(async move {
+            read_request_body(&mut server, headers, &[], DEFAULT_MAX_REQUEST_BODY_BYTES).await
+        });
         let mut response = Vec::new();
         client.read_to_end(&mut response).await.unwrap();
         let result = read_task.await.unwrap().unwrap();

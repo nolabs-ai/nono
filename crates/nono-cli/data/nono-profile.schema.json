@@ -1261,6 +1261,13 @@
           ],
           "description": "Optional per-route request-rate limit (RouteRateLimiter). Caps the rate of L7 requests forwarded to this credential's upstream to contain a runaway or compromised agent. Applies only to L7-visible traffic (reverse-proxy and TLS-intercepted CONNECT); it has no effect on opaque CONNECT tunnels."
         },
+        "max_request_body_bytes": {
+          "oneOf": [
+            { "type": "integer", "minimum": 1, "maximum": 134217728 },
+            { "type": "null" }
+          ],
+          "description": "Maximum buffered HTTP/1.x request body size for this credential route in bytes. Defaults to 16 MiB. A body read for AWS operation matching before route selection still uses the 16 MiB cap."
+        },
         "endpoint_policy": {
           "oneOf": [
             { "$ref": "#/$defs/EndpointPolicyConfig" },

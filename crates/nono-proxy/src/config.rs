@@ -358,6 +358,10 @@ pub struct OAuthTokenEndpointConfig {
     /// forwarding token refresh/exchange requests upstream.
     #[serde(default)]
     pub request_nonce_fields: Vec<String>,
+    /// Other exact paths on this token host forwarded without capture or
+    /// credential handling. Responses are still checked for token material.
+    #[serde(default)]
+    pub passthrough_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

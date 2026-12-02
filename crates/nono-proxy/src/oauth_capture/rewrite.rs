@@ -906,6 +906,7 @@ mod tests {
                 request_body: OAuthTokenRequestBodyFormat::Auto,
                 response_body: OAuthTokenRequestBodyFormat::Auto,
                 request_nonce_fields: vec!["refresh_token".to_string()],
+                passthrough_paths: Vec::new(),
             }],
             admitted_consumers: vec!["proxy.anthropic".to_string()],
         }])
@@ -948,6 +949,7 @@ mod tests {
                 request_body: OAuthTokenRequestBodyFormat::Auto,
                 response_body: OAuthTokenRequestBodyFormat::Auto,
                 request_nonce_fields: vec![],
+                passthrough_paths: Vec::new(),
             }],
             admitted_consumers: vec!["proxy.github".to_string()],
         }])
@@ -1267,6 +1269,7 @@ mod tests {
                 request_body: OAuthTokenRequestBodyFormat::Auto,
                 response_body: OAuthTokenRequestBodyFormat::Form,
                 request_nonce_fields: vec![],
+                passthrough_paths: Vec::new(),
             }],
             admitted_consumers: vec!["proxy.github".to_string()],
         }])
@@ -1303,6 +1306,7 @@ mod tests {
                 request_body: OAuthTokenRequestBodyFormat::Auto,
                 response_body: OAuthTokenRequestBodyFormat::Auto,
                 request_nonce_fields: vec![],
+                passthrough_paths: Vec::new(),
             }],
             admitted_consumers: vec!["proxy.github".to_string()],
         }])
@@ -1420,6 +1424,7 @@ mod tests {
                 request_body: OAuthTokenRequestBodyFormat::Auto,
                 response_body: OAuthTokenRequestBodyFormat::Json,
                 request_nonce_fields: vec![],
+                passthrough_paths: Vec::new(),
             }],
             admitted_consumers: vec!["proxy.github".to_string()],
         }])
@@ -1453,6 +1458,7 @@ mod tests {
                 request_body: OAuthTokenRequestBodyFormat::Auto,
                 response_body: OAuthTokenRequestBodyFormat::Form,
                 request_nonce_fields: vec![],
+                passthrough_paths: Vec::new(),
             }],
             admitted_consumers: vec!["proxy.github".to_string()],
         }])
@@ -1490,6 +1496,7 @@ mod tests {
                     "refresh_token".to_string(),
                     "client_secret".to_string(),
                 ],
+                passthrough_paths: Vec::new(),
             }],
             admitted_consumers: vec!["proxy.atlassian_mcp".to_string()],
         }
@@ -1710,6 +1717,7 @@ mod tests {
                 request_body: OAuthTokenRequestBodyFormat::Auto,
                 response_body: OAuthTokenRequestBodyFormat::Auto,
                 request_nonce_fields: vec![],
+                passthrough_paths: Vec::new(),
             }],
             admitted_consumers: vec!["proxy.github".to_string()],
         };
@@ -1753,6 +1761,7 @@ mod tests {
             request_body: OAuthTokenRequestBodyFormat::Json,
             response_body: OAuthTokenRequestBodyFormat::Json,
             request_nonce_fields: vec!["client_secret".to_string()],
+            passthrough_paths: Vec::new(),
         };
         let token = OAuthTokenEndpointConfig {
             host: "https://auth.atlassian.com".to_string(),
@@ -1765,6 +1774,7 @@ mod tests {
             request_body: OAuthTokenRequestBodyFormat::Form,
             response_body: OAuthTokenRequestBodyFormat::Json,
             request_nonce_fields: vec!["client_secret".to_string()],
+            passthrough_paths: Vec::new(),
         };
         let store = OAuthCaptureStore::load(&[OAuthCaptureConfig {
             provider: "atlassian_mcp".to_string(),

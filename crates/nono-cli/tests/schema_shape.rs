@@ -1388,6 +1388,7 @@ fn test_schema_credential_provider_def_matches_rust_model() {
             "response_fields",
             "request_body",
             "request_nonce_fields",
+            "passthrough_paths",
         ],
     );
     assert_schema_properties(

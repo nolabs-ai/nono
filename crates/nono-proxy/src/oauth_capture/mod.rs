@@ -221,6 +221,22 @@ impl OAuthCaptureStore {
         })
     }
 
+    /// Whether a profile allows `path_and_query` on this capture host to be
+    /// forwarded without capture. Exact path match; the query is ignored.
+    pub fn is_passthrough(&self, host_port: &str, path_and_query: &str) -> bool {
+        let path = path_and_query.split('?').next().unwrap_or(path_and_query);
+        self.by_host
+            .get(&host_port.to_lowercase())
+            .is_some_and(|indexes| {
+                indexes.iter().any(|index| {
+                    self.endpoints[*index]
+                        .passthrough_paths
+                        .iter()
+                        .any(|allowed| allowed == path)
+                })
+            })
+    }
+
     pub fn lookup(&self, host_port: &str, path_and_query: &str) -> Option<&LoadedOAuthEndpoint> {
         let path = path_and_query.split('?').next().unwrap_or(path_and_query);
         let host_port = host_port.to_lowercase();
@@ -453,6 +469,7 @@ mod tests {
                 request_body: OAuthTokenRequestBodyFormat::Auto,
                 response_body: OAuthTokenRequestBodyFormat::Auto,
                 request_nonce_fields: vec!["refresh_token".to_string()],
+                passthrough_paths: Vec::new(),
             }],
             admitted_consumers: vec!["proxy.openai_oauth".to_string()],
         }
@@ -788,6 +805,7 @@ mod tests {
                 request_body: OAuthTokenRequestBodyFormat::Auto,
                 response_body: OAuthTokenRequestBodyFormat::Auto,
                 request_nonce_fields: vec!["refresh_token".to_string()],
+                passthrough_paths: Vec::new(),
             }],
             admitted_consumers: vec!["proxy.codex_oauth".to_string()],
         }])
@@ -829,6 +847,7 @@ mod tests {
                 request_body: OAuthTokenRequestBodyFormat::Auto,
                 response_body: OAuthTokenRequestBodyFormat::Auto,
                 request_nonce_fields: vec!["refresh_token".to_string()],
+                passthrough_paths: Vec::new(),
             }],
             admitted_consumers: vec!["proxy.codex_oauth".to_string()],
         }])
@@ -917,6 +936,21 @@ mod tests {
     }
 
     #[test]
+    fn passthrough_matches_listed_paths_on_capture_host_only() {
+        let mut config = codex_config();
+        config.token_endpoints[0].passthrough_paths = vec!["/v1/oauth/hello".to_string()];
+        let listed = OAuthCaptureStore::load(&[config]).unwrap();
+
+        assert!(listed.is_passthrough("auth.openai.com:443", "/v1/oauth/hello"));
+        assert!(listed.is_passthrough("AUTH.openai.com:443", "/v1/oauth/hello?x=1"));
+        assert!(!listed.is_passthrough("auth.openai.com:443", "/v1/oauth/hello/"));
+        assert!(!listed.is_passthrough("auth.openai.com:443", "/oauth/token"));
+        assert!(!listed.is_passthrough("auth.openai.com:8443", "/v1/oauth/hello"));
+        assert!(!listed.is_passthrough("api.openai.com:443", "/v1/oauth/hello"));
+        assert!(!store().is_passthrough("auth.openai.com:443", "/v1/oauth/hello"));
+    }
+
+    #[test]
     fn request_rewrite_passes_form_body_without_phantom() {
         let store = store();
         let endpoint = store.lookup("auth.openai.com:443", "/oauth/token").unwrap();
@@ -980,6 +1014,7 @@ mod tests {
                     request_body: OAuthTokenRequestBodyFormat::Auto,
                     response_body: OAuthTokenRequestBodyFormat::Auto,
                     request_nonce_fields: vec!["refresh_token".to_string()],
+                    passthrough_paths: Vec::new(),
                 }],
                 admitted_consumers: vec!["proxy.github".to_string()],
             },
@@ -992,6 +1027,7 @@ mod tests {
                     request_body: OAuthTokenRequestBodyFormat::Auto,
                     response_body: OAuthTokenRequestBodyFormat::Auto,
                     request_nonce_fields: vec!["refresh_token".to_string()],
+                    passthrough_paths: Vec::new(),
                 }],
                 admitted_consumers: vec!["proxy.other".to_string()],
             },
@@ -1189,6 +1225,7 @@ mod tests {
                 request_body: OAuthTokenRequestBodyFormat::Auto,
                 response_body: OAuthTokenRequestBodyFormat::Auto,
                 request_nonce_fields: vec!["refresh_token".to_string()],
+                passthrough_paths: Vec::new(),
             }],
             admitted_consumers: vec!["proxy.anthropic".to_string()],
         }])
@@ -1256,6 +1293,7 @@ mod tests {
                 request_body: OAuthTokenRequestBodyFormat::Auto,
                 response_body: OAuthTokenRequestBodyFormat::Auto,
                 request_nonce_fields: vec!["refresh_token".to_string()],
+                passthrough_paths: Vec::new(),
             }],
             admitted_consumers: vec!["proxy.anthropic".to_string()],
         }]);
@@ -1308,6 +1346,7 @@ mod tests {
                     request_body: OAuthTokenRequestBodyFormat::Auto,
                     response_body: OAuthTokenRequestBodyFormat::Auto,
                     request_nonce_fields: vec!["refresh_token".to_string()],
+                    passthrough_paths: Vec::new(),
                 }],
                 admitted_consumers: vec!["proxy.anthropic".to_string()],
             },
@@ -1324,6 +1363,7 @@ mod tests {
                     request_body: OAuthTokenRequestBodyFormat::Auto,
                     response_body: OAuthTokenRequestBodyFormat::Auto,
                     request_nonce_fields: vec!["refresh_token".to_string()],
+                    passthrough_paths: Vec::new(),
                 }],
                 admitted_consumers: vec!["proxy.other".to_string()],
             },

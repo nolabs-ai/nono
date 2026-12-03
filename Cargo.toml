@@ -14,7 +14,6 @@ rust-version = "1.95"
 authors = ["Luke Hinds"]
 license = "Apache-2.0"
 repository = "https://github.com/nolabs-ai/nono"
-homepage = "https://github.com/nolabs-ai/nono"
 
 [workspace.dependencies]
 # Error handling
@@ -34,8 +33,8 @@ zeroize = { version = "1", features = ["alloc", "serde"] }
 # Sigstore signing and verification. Keep these on the same release line;
 # Dependabot groups sigstore-* updates so API and dependency-graph migrations
 # arrive together.
-sigstore-sign = "0.16.0"
-sigstore-verify = { version = "0.16.0", default-features = false }
+sigstore-sign = "0.17.0"
+sigstore-verify = { version = "0.17.0", default-features = false }
 
 # Hashing
 sha2 = "0.11"

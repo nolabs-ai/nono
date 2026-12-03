@@ -441,6 +441,37 @@ pub(crate) fn refresh(state: &PlatformState) -> Result<Option<AssignmentClaims>>
     refresh_inner(state, true).map_err(RefreshFailure::error)
 }
 
+pub(crate) fn load_advisory_base() -> Result<profile::bundle::ManagedProfile> {
+    let Some(state) = platform_client::load_policy_state()? else {
+        return Err(NonoError::ProfileInheritance(
+            "'@platform' requires an enrolled device with a fresh advisory assignment".into(),
+        ));
+    };
+    let claims = refresh_inner(&state, false).map_err(RefreshFailure::error)?;
+    let assignment = claims
+        .as_ref()
+        .filter(|claims| claims.management_mode == "advisory")
+        .and_then(|claims| claims.policy.as_ref())
+        .ok_or_else(|| {
+            NonoError::ProfileInheritance(
+                "'@platform' requires advisory mode and a fresh verified platform assignment"
+                    .into(),
+            )
+        })?;
+    load_assigned_base(&state, assignment)
+}
+
+fn load_assigned_base(
+    state: &PlatformState,
+    assignment: &AssignedBundle,
+) -> Result<profile::bundle::ManagedProfile> {
+    let root = load(state)?
+        .trust_root
+        .ok_or_else(|| NonoError::ConfigParse("missing policy trust root".into()))?;
+    let (profile, policy) = profile::bundle::parse_sources(&policy_sources(assignment, &root)?)?;
+    Ok(profile::bundle::ManagedProfile { profile, policy })
+}
+
 pub(crate) fn cached(state: &PlatformState) -> Result<Option<AssignmentClaims>> {
     let cache = load(state)?;
     match (&cache.response, &cache.trust_root) {
@@ -554,6 +585,35 @@ fn prepare_start_inner(args: &mut SandboxArgs, silent: bool) -> Result<()> {
         }
         session.policy_source = "platform".into();
         args.managed_profile = Some(loaded);
+    } else if mode == "advisory"
+        && args
+            .profile
+            .as_deref()
+            .is_some_and(|name| profile::extends_platform_assigned(name, &args.extends))
+    {
+        // A thin local profile layered over the assigned profile. Requires this
+        // launch's fresh verified assignment: never a cache or local fallback.
+        let policy = claims
+            .as_ref()
+            .and_then(|c| c.policy.as_ref())
+            .ok_or_else(|| {
+                NonoError::ActionRequired(
+                    "profile extends '@platform' but the platform policy could not be refreshed"
+                        .into(),
+                )
+            })?;
+        let profile::bundle::ManagedProfile {
+            profile: assigned,
+            policy,
+        } = load_assigned_base(&state, policy)?;
+        let local_name = args.profile.clone().unwrap_or_default();
+        let layered =
+            profile::load_profile_over_assigned(&local_name, &args.extends, &assigned, &policy)?;
+        session.policy_source = "platform+local".into();
+        args.managed_profile = Some(profile::bundle::ManagedProfile {
+            profile: layered,
+            policy,
+        });
     }
     if !silent {
         eprint!("{}", display::session_summary(&session));

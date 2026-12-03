@@ -175,7 +175,11 @@ pub(crate) fn run_sandbox(mut run_args: RunArgs, silent: bool) -> Result<()> {
         &command,
         loaded_profile.as_ref().map(|(name, profile)| {
             let source = if run_args.sandbox.managed_profile.is_some() {
-                "<platform-policy>"
+                run_args
+                    .sandbox
+                    .profile
+                    .as_deref()
+                    .unwrap_or("<platform-policy>")
             } else {
                 name.as_str()
             };

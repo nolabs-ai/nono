@@ -1216,6 +1216,17 @@ On macOS, to hide specific expected Seatbelt violations (such as
 operation name to `diagnostics.suppress_system_services` in your profile
 instead. See [Profiles and Groups](/cli/features/profiles-groups#suppressing-expected-macos-system-service-diagnostics).
 
+#### `--no-approval-view`
+
+Keep the agent terminal visible while a remote approval is pending. The request
+still waits for the configured backend. To apply this to every session using a
+profile, set its top-level `show_approval_view` field to `false`.
+Launchers can also set `NONO_NO_APPROVAL_VIEW=1` for the nono process.
+
+```bash
+nono run --no-approval-view -- my-agent
+```
+
 #### `--capability-elevation`
 
 Enable runtime capability elevation for this session. When active, the sandbox installs a seccomp-notify filter (Linux) and a PTY multiplexer so that file access beyond the initial capability set can be approved interactively at runtime.

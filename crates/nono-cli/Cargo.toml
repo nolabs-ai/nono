@@ -6,7 +6,6 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "CLI for nono capability-based sandbox"
 readme = "README.md"
 keywords = ["sandbox", "security", "cli", "landlock", "seatbelt"]
@@ -71,7 +70,7 @@ keyring = { version = "4", features = ["v1"], optional = true, default-features 
 
 # Keyless (Sigstore/Fulcio/Rekor) signing for instruction file attestation
 sigstore-sign.workspace = true
-tokio = { version = "1", features = ["io-std", "macros", "rt-multi-thread", "signal"] }
+tokio = { version = "1", features = ["io-std", "macros", "process", "rt-multi-thread", "signal"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
 # Explicit provider for the terminal WebSocket: both rustls providers are in
 # the graph, so rustls has no process default (see connect_client.rs).
@@ -114,16 +113,12 @@ core-foundation = "0.10"
 core-foundation-sys = "0.8"
 x509-parser = "0.18"
 
-[build-dependencies]
-toml.workspace = true
-serde.workspace = true
-
 [dev-dependencies]
 # Path-only on purpose: `cargo package` strips a versionless path
 # dev-dependency, so publishing nono-cli does not require this crate on
 # crates.io.
 nono-test-support = { path = "../nono-test-support" }
-jsonschema = "0.61"
+jsonschema = "0.63"
 proptest = "1"
 
 [lints]

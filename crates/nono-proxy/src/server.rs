@@ -1334,11 +1334,18 @@ pub async fn start_with_network_approval(
 
     info!("Proxy server listening on {}", local_addr);
 
-    let mut oauth_capture_store = OAuthCaptureStore::load_with_persistence(
+    let audit_log = if config.enable_network_audit {
+        Some(audit::new_audit_log())
+    } else {
+        None
+    };
+    let mut oauth_capture_store = OAuthCaptureStore::load_with_command_stores(
         &config.oauth_capture,
         config.oauth_capture_store_path.clone(),
+        config.oauth_capture_command_stores.clone(),
     )?;
     oauth_capture_store.set_secret_registry(config.secret_registry.clone());
+    oauth_capture_store.set_audit_log(audit_log.clone());
     let oauth_capture_store = Arc::new(oauth_capture_store);
     let effective_nonce_resolver: Option<Arc<dyn crate::token::NonceResolver>> =
         if oauth_capture_store.is_empty() {
@@ -1438,11 +1445,6 @@ pub async fn start_with_network_approval(
 
     // Shutdown channel
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let audit_log = if config.enable_network_audit {
-        Some(audit::new_audit_log())
-    } else {
-        None
-    };
 
     // Compute NO_PROXY hosts: allowed_hosts that can be reached via
     // direct TCP connections (i.e. their port is in direct_connect_ports).
@@ -1732,7 +1734,7 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
     line_reader::read_line_limited_string(
         &mut buf_reader,
         &mut first_line,
-        line_reader::MAX_LINE_SIZE,
+        line_reader::MAX_HEADER_LINE_SIZE,
     )
     .await?;
 
@@ -1747,7 +1749,7 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
         let n = line_reader::read_line_limited_string(
             &mut buf_reader,
             &mut line,
-            line_reader::MAX_LINE_SIZE,
+            line_reader::MAX_HEADER_LINE_SIZE,
         )
         .await?;
         if n == 0 || line.trim().is_empty() {
@@ -1884,7 +1886,7 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
                                     line_reader::read_line_limited_string(
                                         &mut buf_reader,
                                         &mut retry_line,
-                                        line_reader::MAX_LINE_SIZE,
+                                        line_reader::MAX_HEADER_LINE_SIZE,
                                     )
                                     .await?;
                                     if retry_line.is_empty() {
@@ -1896,7 +1898,7 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
                                         let n = line_reader::read_line_limited_string(
                                             &mut buf_reader,
                                             &mut line,
-                                            line_reader::MAX_LINE_SIZE,
+                                            line_reader::MAX_HEADER_LINE_SIZE,
                                         )
                                         .await?;
                                         if n == 0 || line.trim().is_empty() {
@@ -2640,6 +2642,7 @@ async fn enforce_forward_http_endpoint_rules(
 
     let mut has_endpoint_only_route = false;
     let mut endpoint_authorized = false;
+    let mut ambiguous_path_refused = false;
     for (prefix, route) in &candidates {
         if route.endpoint_policy.allows_all_without_l7() {
             // Catch-all route for this host: no L7 constraint.
@@ -2671,6 +2674,8 @@ async fn enforce_forward_http_endpoint_rules(
                 if !route.endpoint_policy.is_explicit() {
                     if !route.requires_managed_credential {
                         has_endpoint_only_route = true;
+                        ambiguous_path_refused |=
+                            rule_label == crate::config::AMBIGUOUS_PATH_RULE_LABEL;
                     }
                     continue;
                 }
@@ -2689,8 +2694,12 @@ async fn enforce_forward_http_endpoint_rules(
     // `select_intercept_route`).
     if has_endpoint_only_route && !endpoint_authorized {
         let reason = format!(
-            "endpoint rules denied {} {}: no rule matched on {}:{}",
-            method, path, host, port
+            "endpoint rules denied {} {}: {} on {}:{}",
+            method,
+            path,
+            crate::config::endpoint_rules_denial_cause(ambiguous_path_refused),
+            host,
+            port
         );
         log_forward_endpoint_denial(state, host, port, None, &reason).await;
         return true;
@@ -5067,6 +5076,7 @@ mod tests {
                     request_body: crate::config::OAuthTokenRequestBodyFormat::Auto,
                     response_body: crate::config::OAuthTokenRequestBodyFormat::Auto,
                     request_nonce_fields: vec!["refresh_token".to_string()],
+                    passthrough_paths: Vec::new(),
                 }],
                 admitted_consumers: vec!["proxy.openai_oauth".to_string()],
             }],

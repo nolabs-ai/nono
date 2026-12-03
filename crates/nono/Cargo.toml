@@ -6,7 +6,6 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Capability-based sandboxing library using Landlock (Linux) and Seatbelt (macOS)"
 readme = "README.md"
 keywords = ["sandbox", "security", "capability", "landlock", "seatbelt"]
@@ -61,7 +60,7 @@ prettyplease = "0.3"
 
 [dev-dependencies]
 tempfile.workspace = true
-jsonschema = "0.61"
+jsonschema = "0.63"
 
 [lints]
 workspace = true

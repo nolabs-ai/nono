@@ -417,6 +417,9 @@ impl DetectedAbi {
                 "Pathname UNIX socket control (ResolveUnix) {NOT_YET_ENFORCED}"
             ));
         }
+        if self.abi >= ABI::V10 {
+            features.push(format!("UDP network filtering {NOT_YET_ENFORCED}"));
+        }
         features
     }
 }
@@ -435,6 +438,7 @@ fn abi_version_string(abi: ABI) -> &'static str {
         ABI::V7 => "V7",
         ABI::V8 => "V8",
         ABI::V9 => "V9",
+        ABI::V10 => "V10",
         _ => "unknown",
     }
 }
@@ -488,7 +492,8 @@ impl std::fmt::Display for DetectedAbi {
 pub const MAX_ENFORCED_ABI: ABI = ABI::V6;
 
 /// ABI probe order: highest to lowest.
-const ABI_PROBE_ORDER: [ABI; 9] = [
+const ABI_PROBE_ORDER: [ABI; 10] = [
+    ABI::V10,
     ABI::V9,
     ABI::V8,
     ABI::V7,
@@ -4947,6 +4952,7 @@ mod tests {
         assert_eq!(DetectedAbi::new(ABI::V7).version_string(), "V7");
         assert_eq!(DetectedAbi::new(ABI::V8).version_string(), "V8");
         assert_eq!(DetectedAbi::new(ABI::V9).version_string(), "V9");
+        assert_eq!(DetectedAbi::new(ABI::V10).version_string(), "V10");
     }
 
     #[test]
@@ -4967,12 +4973,17 @@ mod tests {
     fn test_enforced_abi_is_clamped() {
         assert_eq!(DetectedAbi::new(ABI::V1).enforced_abi(), ABI::V1);
         assert_eq!(DetectedAbi::new(ABI::V6).enforced_abi(), ABI::V6);
-        for abi in [ABI::V7, ABI::V8, ABI::V9] {
+        for abi in [ABI::V7, ABI::V8, ABI::V9, ABI::V10] {
             let detected = DetectedAbi::new(abi);
             assert_eq!(detected.enforced_abi(), MAX_ENFORCED_ABI);
             assert!(!AccessFs::from_all(detected.enforced_abi()).contains(AccessFs::ResolveUnix));
         }
-        assert_eq!(DetectedAbi::new(ABI::V9).enforced_version_string(), "V6");
+        let v10 = DetectedAbi::new(ABI::V10);
+        assert_eq!(v10.enforced_version_string(), "V6");
+        assert_eq!(
+            AccessNet::from_all(v10.enforced_abi()),
+            AccessNet::BindTcp | AccessNet::ConnectTcp
+        );
     }
 
     #[test]
@@ -5002,6 +5013,11 @@ mod tests {
             .filter(|n| n.contains(NOT_YET_ENFORCED))
             .count();
         assert_eq!(marked, 3);
+        assert!(
+            DetectedAbi::new(ABI::V10)
+                .feature_names()
+                .contains(&format!("UDP network filtering {NOT_YET_ENFORCED}"))
+        );
     }
 
     #[test]
@@ -5037,7 +5053,9 @@ mod tests {
 
     #[test]
     fn test_detect_abi_kernel_newer_than_crate_saturates() {
-        let detected = detect_abi_with(Some(10), probe_always_succeeds).expect("simulated V10");
+        let newer = ABI_PROBE_ORDER[0] as u32 + 1;
+        let detected =
+            detect_abi_with(Some(newer), probe_always_succeeds).expect("simulated newer ABI");
         assert_eq!(detected.abi, ABI_PROBE_ORDER[0]);
     }
 

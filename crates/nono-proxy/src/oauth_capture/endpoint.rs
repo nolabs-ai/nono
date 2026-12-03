@@ -13,7 +13,20 @@ pub struct LoadedOAuthEndpoint {
     pub(super) request_body: OAuthTokenRequestBodyFormat,
     pub(super) response_body: OAuthTokenRequestBodyFormat,
     pub(super) request_nonce_fields: Vec<String>,
+    pub(super) passthrough_paths: Vec<String>,
     pub(super) admitted_consumers: HashSet<String>,
+}
+
+impl LoadedOAuthEndpoint {
+    /// Token endpoint authority used by the credential provider request.
+    pub fn host_port(&self) -> &str {
+        &self.host_port
+    }
+
+    /// Configured token endpoint path, without caller-supplied query data.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +71,7 @@ pub(super) fn load_endpoint(
         request_body: endpoint.request_body,
         response_body: endpoint.response_body,
         request_nonce_fields: endpoint.request_nonce_fields.clone(),
+        passthrough_paths: endpoint.passthrough_paths.clone(),
         admitted_consumers,
     })
 }

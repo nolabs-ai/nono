@@ -709,7 +709,7 @@ fn prepare_profile_with_options(
         let resolved_command_binaries = validate_command_policy_runtime_support(&profile)?;
 
         // For direct registry refs the pack key may not yet be in packs if
-        // load_registry_profile found the pack installed but the profile JSON
+        // package loading found the pack installed but the profile JSON
         // predates the injection convention. Guard with a fallback.
         if profile::is_registry_ref(profile_name) {
             let key = profile_name
@@ -1353,6 +1353,7 @@ mod tests {
                 api_hosts: Vec::new(),
                 inject_header: None,
                 credential_format: None,
+                store: None,
                 credential_store: Some(profile::CredentialProviderStore::FileJson {
                     path: "$HOME/.codex-nono-oauth/auth.json".to_string(),
                     phantom_fields: vec!["tokens.access_token".to_string()],
@@ -1408,6 +1409,7 @@ mod tests {
                 api_hosts: Vec::new(),
                 inject_header: None,
                 credential_format: None,
+                store: None,
                 credential_store: Some(profile::CredentialProviderStore::FileJson {
                     path: "$HOME/.codex-nono-oauth/auth.json".to_string(),
                     phantom_fields: vec!["tokens.access_token".to_string()],

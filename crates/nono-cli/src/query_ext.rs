@@ -539,19 +539,6 @@ fn parse_host_input(input: &str) -> (String, Option<String>) {
     }
 }
 
-/// Normalize a URL path for endpoint rule matching (mirrors proxy behavior).
-fn normalize_path(path: &str) -> String {
-    let path = path.split('?').next().unwrap_or(path);
-    let binary = urlencoding::decode_binary(path.as_bytes());
-    let decoded = String::from_utf8_lossy(&binary);
-    let segments: Vec<&str> = decoded.split('/').filter(|s| !s.is_empty()).collect();
-    if segments.is_empty() {
-        "/".to_string()
-    } else {
-        format!("/{}", segments.join("/"))
-    }
-}
-
 /// `nono why` has no request method, so endpoint policies are evaluated for
 /// the method a plain fetch uses.
 const QUERY_ENDPOINT_METHOD: &str = "GET";
@@ -585,12 +572,16 @@ fn endpoint_path_result(
     };
 
     let Some(policy) = &de.endpoint_policy else {
-        return if path_matches_endpoint_rules(path, &de.endpoints) {
+        let verdict = endpoint_rules_verdict(path, &de.endpoints);
+        return if verdict == EndpointRulesVerdict::Allowed {
             allowed()
         } else {
+            let cause = nono_proxy::config::endpoint_rules_denial_cause(
+                verdict == EndpointRulesVerdict::AmbiguousPath,
+            );
             denied(
                 "endpoint_restricted",
-                format!("{domain} is allowed but {path} does not match any endpoint rule"),
+                format!("{domain} is allowed but {path} is refused by its endpoint rules: {cause}"),
                 Some(format!("--allow-domain https://{}{}", domain, path)),
             )
         };
@@ -628,24 +619,69 @@ fn endpoint_path_result(
     }
 }
 
+use nono_proxy::config::EndpointRulesVerdict;
+
+/// `true` if the proxy would allow `path` for at least one method.
+#[cfg(test)]
 fn path_matches_endpoint_rules(
     path: &str,
     rules: &[crate::sandbox_state::EndpointRuleState],
 ) -> bool {
+    endpoint_rules_verdict(path, rules) == EndpointRulesVerdict::Allowed
+}
+
+/// The proxy's verdict for `path` across methods: `Allowed` if at least one
+/// method is allowed, otherwise why it is refused. `nono why` has no request
+/// method here, so the check stays method-agnostic, but each method is
+/// evaluated by the proxy's own matcher so the answer matches enforcement
+/// (including ambiguous-path refusal).
+fn endpoint_rules_verdict(
+    path: &str,
+    rules: &[crate::sandbox_state::EndpointRuleState],
+) -> EndpointRulesVerdict {
     if rules.is_empty() {
-        return true;
+        return EndpointRulesVerdict::Allowed;
     }
-    let normalized = normalize_path(path);
-    rules.iter().any(|r| {
-        let Ok(glob) = globset::GlobBuilder::new(&r.path)
-            .literal_separator(true)
-            .build()
-        else {
-            return false;
+    let to_proxy_rule =
+        |r: &crate::sandbox_state::EndpointRuleState| nono_proxy::config::EndpointRule {
+            method: r.method.clone(),
+            path: r.path.clone(),
         };
-        let matcher = glob.compile_matcher();
-        matcher.is_match(&normalized)
-    })
+    let all_rules: Vec<_> = rules.iter().map(to_proxy_rule).collect();
+    // The rules seen by a method no rule names: the `*` rules alone.
+    // Evaluated on their own so no probe method name can collide with a
+    // method a rule does name.
+    let wildcard_rules: Vec<_> = rules
+        .iter()
+        .filter(|r| r.method == "*")
+        .map(to_proxy_rule)
+        .collect();
+    // Rules that do not compile authorize nothing.
+    let (Ok(compiled), Ok(wildcard_only)) = (
+        nono_proxy::config::CompiledEndpointRules::compile(&all_rules),
+        nono_proxy::config::CompiledEndpointRules::compile(&wildcard_rules),
+    ) else {
+        return EndpointRulesVerdict::NoRuleMatched;
+    };
+    // Methods fall into classes with one verdict each: every method a rule
+    // names, plus all the methods that only `*` rules apply to. The second
+    // class matters: with `* /**` and `GET /x`, an ambiguous path is refused
+    // for GET but allowed for HEAD.
+    let mut verdicts: Vec<EndpointRulesVerdict> = rules
+        .iter()
+        .filter(|r| r.method != "*")
+        .map(|r| compiled.check(&r.method, path))
+        .collect();
+    if !wildcard_only.is_empty() {
+        verdicts.push(wildcard_only.check("*", path));
+    }
+    if verdicts.contains(&EndpointRulesVerdict::Allowed) {
+        EndpointRulesVerdict::Allowed
+    } else if verdicts.contains(&EndpointRulesVerdict::AmbiguousPath) {
+        EndpointRulesVerdict::AmbiguousPath
+    } else {
+        EndpointRulesVerdict::NoRuleMatched
+    }
 }
 
 /// Query whether a Landlock scope is requested and enforced.
@@ -1606,6 +1642,97 @@ mod tests {
             false,
         );
         assert!(matches!(result, QueryResult::Allowed { .. }));
+    }
+
+    // #1956: `nono why` must agree with the proxy on encoded separators.
+    #[test]
+    fn test_query_network_endpoint_rules_ambiguous_path_matches_proxy() {
+        let caps = CapabilitySet::new().set_network_mode(nono::NetworkMode::ProxyOnly {
+            port: 0,
+            bind_ports: vec![],
+        });
+        let allowed = vec!["registry.npmjs.org".to_string()];
+        let endpoints_for = |method: &str, path: &str| {
+            vec![crate::sandbox_state::DomainEndpointState {
+                domain: "registry.npmjs.org".to_string(),
+                endpoint_policy: None,
+                endpoints: vec![crate::sandbox_state::EndpointRuleState {
+                    method: method.to_string(),
+                    path: path.into(),
+                }],
+            }]
+        };
+        let query = |endpoints: &[crate::sandbox_state::DomainEndpointState], url: &str| {
+            query_network(url, 443, &caps, &allowed, &[], endpoints, false)
+        };
+        let scoped = "https://registry.npmjs.org/@mozilla%2ffirefox-devtools-mcp";
+
+        // A catch-all rule has no path boundary: allowed, as the proxy does.
+        assert!(matches!(
+            query(&endpoints_for("GET", "/**"), scoped),
+            QueryResult::Allowed { .. }
+        ));
+
+        // A path-specific rule refuses the ambiguous path, as the proxy does,
+        // and the detail names the cause.
+        match query(&endpoints_for("GET", "/@mozilla/**"), scoped) {
+            QueryResult::Denied {
+                reason, details, ..
+            } => {
+                assert_eq!(reason, "endpoint_restricted");
+                assert!(
+                    details.as_deref().is_some_and(|d| d.contains("ambiguous")),
+                    "{details:?}"
+                );
+            }
+            other => panic!("expected Denied, got {other:?}"),
+        }
+        assert!(matches!(
+            query(
+                &endpoints_for("GET", "/@mozilla/**"),
+                "https://registry.npmjs.org/@mozilla/firefox-devtools-mcp"
+            ),
+            QueryResult::Allowed { .. }
+        ));
+    }
+
+    // #1956 review: methods only `*` rules apply to are their own class.
+    #[test]
+    fn test_endpoint_rules_verdict_probes_wildcard_only_methods() {
+        let rule = |method: &str, path: &str| crate::sandbox_state::EndpointRuleState {
+            method: method.to_string(),
+            path: path.into(),
+        };
+
+        // GET is path-sensitive and refuses the ambiguous path, but HEAD and
+        // others fall under `* /**` alone and are allowed.
+        let rules = vec![rule("*", "/**"), rule("GET", "/metadata")];
+        assert_eq!(
+            endpoint_rules_verdict("/a%2fb", &rules),
+            EndpointRulesVerdict::Allowed
+        );
+
+        // No probe method name can collide with a method a rule names.
+        let rules = vec![
+            rule("*", "/**"),
+            rule("NONO-WHY-ANY-OTHER-METHOD", "/metadata"),
+        ];
+        assert_eq!(
+            endpoint_rules_verdict("/a%2fb", &rules),
+            EndpointRulesVerdict::Allowed
+        );
+
+        // Refused for every method class: ambiguity is the cause only where
+        // a rule for the method could have matched.
+        let rules = vec![rule("*", "/repos/**")];
+        assert_eq!(
+            endpoint_rules_verdict("/repos%2fx", &rules),
+            EndpointRulesVerdict::AmbiguousPath
+        );
+        assert_eq!(
+            endpoint_rules_verdict("/other", &rules),
+            EndpointRulesVerdict::NoRuleMatched
+        );
     }
 
     #[test]

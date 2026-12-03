@@ -25,6 +25,50 @@ A changed key requires re-enrollment; rotation remains separate work.
   a fresh verified response. Local grants, profile selection and audit suppression
   are refused. `wrap` is refused because it has no supervisor.
 
+### Local layer over the assigned profile (advisory only)
+
+A local profile may list the reserved base `@platform` in `extends`
+(or pass `--extends @platform`) and select it with `--profile`. The
+profile is then merged over the verified assigned profile with the normal
+`extends` rules, so the platform policy is the base and the local profile is a
+thin layer on top. The session runs as a managed session using the delivered
+group policy; startup reports `Source: Platform + local layer` and records
+`policy_source: platform+local` with the usual `profile` override.
+
+For example, a profile selected with `nono run --profile ./project.json -- <command>`
+can combine local bases and the assignment:
+
+```json
+{
+  "extends": ["local-common", "@platform", "local-project"],
+  "filesystem": { "read": ["$HOME/extra"] }
+}
+```
+
+Bases merge left to right, then the selected profile is applied. CLI `--extends`
+bases precede the profile's declared bases. A local base may itself extend
+`@platform`; the same rules apply throughout the inheritance graph. Local launch
+settings, including `binary` and `command_args`, keep their normal meaning.
+
+Profile inspection and draft promotion use a fresh verified advisory assignment
+when inheritance reaches `@platform`. Policy bundle exports require
+self-contained sources and reject this device-specific reference.
+
+* `@` is a reserved namespace for built-in bases and cannot be a profile name;
+  `@platform` is the only one defined, and any other `@` name is an error.
+* Advisory mode only. An unenrolled client, a missing assignment or `audit_only`
+  cannot resolve the reserved name. `enforced` rejects local profile selection
+  before consulting local files. These cases fail startup with an error.
+* It needs this launch's fresh verified assignment. There is no cache or
+  offline fallback, so an unreachable platform stops the session instead of
+  silently dropping the base. Without `@platform`, an explicit local
+  profile still replaces the assignment and keeps its offline fallback.
+* The layer cannot depend on packs, and its hooks stay inert, as for delivered
+  hooks. Advisory mode lets the layer widen as well as narrow the base, subject
+  to normal inheritance rules. In particular, delivered groups marked
+  `required: true` cannot be excluded, including through inherited local bases;
+  an attempted exclusion fails startup and names the required groups.
+
 Mode is the strictest applicable subject, group or ancestor-unit assignment,
 resolved independently of profile precedence. Assignment mode and content come
 from one database snapshot. Tenant and device identities come from the enrolled

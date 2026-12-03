@@ -24,6 +24,9 @@ pub struct CredentialProviderDef {
     /// token. Defaults to `Bearer {}`. Use `{}` for a raw token (e.g. Vault).
     #[serde(default)]
     pub credential_format: Option<String>,
+    /// cmd:// credential provider that owns token capture, resolution, and refresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<String>,
     /// Optional provider-specific logout/session detection.
     #[serde(default)]
     pub credential_store: Option<CredentialProviderStore>,
@@ -54,6 +57,12 @@ pub struct CredentialProviderTokenEndpoint {
     /// JSON request fields where phantom tokens must be resolved on refresh.
     #[serde(default)]
     pub request_nonce_fields: Vec<String>,
+    /// Other exact paths on this token host that are forwarded unchanged:
+    /// no capture, no phantom resolution, and token-shaped responses are
+    /// still rejected. For client checks such as a reachability probe. Only
+    /// honoured when no credential route serves the host.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passthrough_paths: Vec<String>,
 }
 
 pub type CredentialProviderResponseFields = Vec<CredentialProviderResponseField>;
@@ -205,6 +214,28 @@ pub(super) fn validate_credential_provider_entries(profile: &Profile) -> Result<
                     field,
                 )?;
             }
+            for path in &endpoint.passthrough_paths {
+                let label = format!(
+                    "credential_providers.{name}.token_endpoints[{index}].passthrough_paths"
+                );
+                validate_provider_path(&label, path)?;
+                // Matching ignores the query, so a query here could never match.
+                if path.contains(['?', '#']) {
+                    return Err(NonoError::ProfileParse(format!(
+                        "{label} entries must be paths without a query or fragment"
+                    )));
+                }
+                // A token endpoint must always be captured, never forwarded raw.
+                if provider
+                    .token_endpoints
+                    .iter()
+                    .any(|other| other.host == endpoint.host && other.path == *path)
+                {
+                    return Err(NonoError::ProfileParse(format!(
+                        "{label} must not name a token endpoint path"
+                    )));
+                }
+            }
         }
         for (index, api_host) in provider.api_hosts.iter().enumerate() {
             validate_provider_origin(
@@ -323,7 +354,49 @@ fn validate_credential_provider_references(profile: &Profile) -> Result<()> {
 
 pub(super) fn validate_credential_provider_resolved(profile: &Profile) -> Result<()> {
     validate_credential_provider_entries(profile)?;
-    validate_credential_provider_references(profile)
+    validate_credential_provider_references(profile)?;
+    for (provider, config) in &profile.credential_providers {
+        if let Some(reference) = &config.store {
+            let name = oauth_store_name(reference)?;
+            let entry = profile.credential_capture.get(name).ok_or_else(|| {
+                NonoError::ProfileParse(format!(
+                    "credential_providers.{provider}.store references unknown credential_capture entry '{name}'"
+                ))
+            })?;
+            validate_token_store_entry(name, entry)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn oauth_store_name(reference: &str) -> Result<&str> {
+    nono::keystore::validate_cmd_uri(reference).map_err(|_| {
+        NonoError::ProfileParse(
+            "OAuth store must be a valid cmd:// credential_capture reference".into(),
+        )
+    })?;
+    reference
+        .strip_prefix("cmd://")
+        .ok_or_else(|| NonoError::ProfileParse("OAuth store must use cmd://".into()))
+}
+
+pub(crate) fn validate_token_store_entry<'a>(
+    name: &str,
+    entry: &'a super::CredentialCaptureEntry,
+) -> Result<&'a super::CredentialCaptureProvider> {
+    if let Some(provider) = &entry.provider
+        && !provider.command.is_empty()
+        && entry.command.is_empty()
+        && entry.interaction.is_none()
+        && entry.stdin == super::CredentialCaptureStdinMode::Null
+        && entry.output == super::CredentialCaptureOutput::default()
+        && entry.cache_path_regex.is_none()
+    {
+        return Ok(provider);
+    }
+    Err(NonoError::ProfileParse(format!(
+        "OAuth store credential_capture.{name} requires provider.command and supports timeout and cache TTL settings"
+    )))
 }
 
 fn validate_credential_provider_store(
@@ -516,10 +589,12 @@ mod tests {
                     request_body: CredentialProviderRequestBodyFormat::Auto,
                     // Capture-only endpoint: intentionally no request_nonce_fields.
                     request_nonce_fields: vec![],
+                    passthrough_paths: Vec::new(),
                 }],
                 api_hosts: vec!["https://vault.example.com".to_string()],
                 inject_header: inject_header.map(str::to_string),
                 credential_format: credential_format.map(str::to_string),
+                store: None,
                 credential_store: None,
                 helpers: None,
             },
@@ -579,6 +654,32 @@ mod tests {
         // Raw-token header + empty request_nonce_fields (capture-only) is valid.
         let profile = provider_with(Some("X-Vault-Token"), Some("{}"));
         validate_credential_provider_entries(&profile).expect("valid provider");
+    }
+
+    #[test]
+    fn passthrough_paths_are_validated() {
+        let with_paths = |paths: &[&str]| {
+            let mut profile = provider_with(None, None);
+            if let Some(provider) = profile.credential_providers.get_mut("vault_oidc") {
+                provider.token_endpoints[0].passthrough_paths =
+                    paths.iter().map(|path| path.to_string()).collect();
+            }
+            profile
+        };
+
+        validate_credential_provider_entries(&with_paths(&["/v1/sys/health"]))
+            .expect("plain path is allowed");
+        let err =
+            validate_credential_provider_entries(&with_paths(&["/v1/auth/oidc/oidc/callback"]))
+                .expect_err("token endpoint path must be rejected");
+        assert!(
+            err.to_string()
+                .contains("must not name a token endpoint path")
+        );
+        for invalid in ["", "v1/sys/health", "/v1/sys/health?x=1"] {
+            validate_credential_provider_entries(&with_paths(&[invalid]))
+                .expect_err("invalid passthrough path must be rejected");
+        }
     }
 
     #[test]

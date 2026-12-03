@@ -95,6 +95,11 @@ impl Collector {
         }
         let mut references = Vec::new();
         for name in raw.extends.unwrap_or_default() {
+            if name == super::PLATFORM_ASSIGNED_BASE {
+                return Err(NonoError::ProfileInheritance(
+                    "'@platform' depends on a device assignment and cannot be exported in a policy bundle".into(),
+                ));
+            }
             let (base, base_path, identity) =
                 match load_base_profile_raw(&name, source.and_then(Path::parent), source)? {
                     ResolvedBase::Sibling(_, path) => {
@@ -234,7 +239,7 @@ fn resolve(bundle: &PolicySources) -> Result<Profile> {
 /// Delivered hook declarations and files are retained as authenticated content.
 /// Keep them out of the runtime profile until managed hook execution and wiring
 /// have their own activation contract. This never changes the signed sources.
-fn disable_hooks(profile: &mut Profile) {
+pub(crate) fn disable_hooks(profile: &mut Profile) {
     profile.hooks = Default::default();
     profile.session_hooks = Default::default();
     if let Some(overrides) = &mut profile.platform_overrides {

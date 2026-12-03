@@ -227,6 +227,17 @@ fn migrate_claude_json(legacy: &Path, canonical: &Path, claude_dir: &Path) {
     // Neither existed: nothing to migrate, Claude Code creates canonical fresh.
 }
 
+/// Whether the host environment or the profile's `set_vars` already chose
+/// Claude Code's config directory. nono's `~/.claude` default (and its
+/// migration) must not override either: `set_vars` are appended in order, so a
+/// later default would win over the profile's own value.
+#[cfg(unix)]
+fn claude_config_dir_is_chosen(profile_set_vars: Option<&[(String, String)]>) -> bool {
+    std::env::var_os("CLAUDE_CONFIG_DIR").is_some()
+        || profile_set_vars
+            .is_some_and(|vars| vars.iter().any(|(key, _)| key == "CLAUDE_CONFIG_DIR"))
+}
+
 /// Env vars that point Claude Code at `claude_dir`.
 ///
 /// Claude Code appends a hash of the config dir to its Keychain service name
@@ -552,6 +563,7 @@ pub(crate) struct PreparedSandbox {
     pub(crate) rollback_exclude_globs: Vec<String>,
     /// `session_recording` from the profile (NEP-0010).
     pub(crate) session_recording: Option<profile::SessionRecordingConfig>,
+    pub(crate) show_approval_view: bool,
     pub(crate) network_profile: Option<String>,
     pub(crate) allow_domain: Vec<profile::AllowDomainEntry>,
     pub(crate) deny_domain: Vec<String>,
@@ -1589,6 +1601,7 @@ pub(crate) fn prepare_sandbox(args: &SandboxArgs, silent: bool) -> Result<Prepar
                 rollback_exclude_patterns,
                 rollback_exclude_globs,
                 session_recording: None,
+                show_approval_view: true,
                 network_profile: None,
                 allow_domain,
                 deny_domain: Vec::new(),
@@ -1775,7 +1788,7 @@ pub(crate) fn prepare_sandbox(args: &SandboxArgs, silent: bool) -> Result<Prepar
         let claude_dir = home_path.join(".claude");
         if let Err(error) = std::fs::create_dir_all(&claude_dir) {
             warn!("Failed to create ~/.claude: {error}");
-        } else if std::env::var_os("CLAUDE_CONFIG_DIR").is_none() {
+        } else if !claude_config_dir_is_chosen(profile_set_vars.as_deref()) {
             // Reuse claude_global_config_path for the oauth-suffix filename.
             #[cfg(target_os = "macos")]
             let (legacy_json, redirected_json) = {
@@ -2023,6 +2036,10 @@ pub(crate) fn prepare_sandbox(args: &SandboxArgs, silent: bool) -> Result<Prepar
             rollback_exclude_patterns: profile_rollback_patterns,
             rollback_exclude_globs: profile_rollback_globs,
             session_recording: profile_session_recording,
+            show_approval_view: loaded_profile
+                .as_ref()
+                .and_then(|profile| profile.show_approval_view)
+                .unwrap_or(true),
             network_profile: profile_network_profile,
             allow_domain: profile_allow_domain,
             deny_domain: profile_deny_domain,
@@ -2470,6 +2487,23 @@ mod tests {
             collect_missing_cli_requested_paths(&args).is_empty(),
             "macOS exact-file grants should not be reported as skipped when the file is absent"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn profile_set_claude_config_dir_is_not_overridden() {
+        let _lock = crate::test_env::ENV_LOCK.lock().expect("env lock");
+        let env = crate::test_env::EnvVarGuard::set_all(&[("CLAUDE_CONFIG_DIR", "")]);
+        env.remove("CLAUDE_CONFIG_DIR");
+
+        assert!(!claude_config_dir_is_chosen(None));
+        let other = vec![("HOME".to_string(), "/home/u".to_string())];
+        assert!(!claude_config_dir_is_chosen(Some(&other)));
+        let chosen = vec![(
+            "CLAUDE_CONFIG_DIR".to_string(),
+            "/run/session/auth".to_string(),
+        )];
+        assert!(claude_config_dir_is_chosen(Some(&chosen)));
     }
 
     #[cfg(unix)]
@@ -3086,6 +3120,7 @@ mod tests {
             rollback_exclude_patterns: Vec::new(),
             rollback_exclude_globs: Vec::new(),
             session_recording: None,
+            show_approval_view: true,
             network_profile: None,
             allow_domain: Vec::new(),
             deny_domain: Vec::new(),

@@ -154,6 +154,24 @@ impl Relay {
 }
 
 #[test]
+fn stale_client_readiness_preserves_pending_input() {
+    let _deadline = deadline();
+    let mut relay = Relay::paused();
+    let tail = vec![b'z'; 6000];
+    relay.peer.write_all(&tail).expect("queue more input");
+    relay.sent.extend_from_slice(&tail);
+
+    // An approval wait can leave input pending after the outer loop has
+    // already polled the client. Dispatch that earlier readiness notification.
+    assert!(crate::exec_strategy::handle_pty_poll_events(
+        &mut relay.proxy,
+        [0, libc::POLLIN, 0, 0],
+        "stale client readiness",
+    ));
+    relay.recover();
+}
+
+#[test]
 fn full_child_queue_keeps_servicing_output_and_recovers_through_poll() {
     let _deadline = deadline();
     let mut relay = Relay::paused();

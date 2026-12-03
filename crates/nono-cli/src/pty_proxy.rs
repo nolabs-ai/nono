@@ -1049,8 +1049,12 @@ impl PtyProxy {
     /// Returns false if the PTY master became unavailable.
     #[must_use = "false indicates the PTY master is no longer usable"]
     pub fn proxy_client_to_master(&mut self) -> bool {
-        // Reading another batch here would overwrite input we still owe the child.
-        debug_assert!(self.input.is_empty());
+        // An approval wait can leave input pending after the outer loop has
+        // already polled the client. Retry that input before reading another
+        // batch, which would overwrite bytes we still owe the child.
+        if !self.input.is_empty() {
+            return self.write_input();
+        }
         let client = match self.client.as_ref() {
             Some(c) => (c.read_fd(), c.is_terminal()),
             None => return true,

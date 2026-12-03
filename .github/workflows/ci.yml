@@ -154,7 +154,7 @@ jobs:
           needed="$(objdump -p "$bin" | awk '/NEEDED/ {print $2}')"
           echo "NEEDED libraries:"
           echo "$needed"
-          if echo "$needed" | grep -qi '^libdbus'; then
+          if grep -qi '^libdbus' <<< "$needed"; then
             echo "::error::$bin links libdbus — the Linux keyring backend regressed off the pure-Rust zbus path"
             exit 1
           fi

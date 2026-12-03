@@ -11,8 +11,8 @@
 //! normalised route prefix and are consulted independently by the proxy handlers.
 
 use crate::config::{
-    CompiledEndpointPolicy, CompiledEndpointRules, CompiledUpgradeRules, RouteConfig,
-    SpiffeAuthConfig,
+    CompiledEndpointPolicy, CompiledEndpointRules, CompiledUpgradeRules,
+    DEFAULT_MAX_REQUEST_BODY_BYTES, RouteConfig, SpiffeAuthConfig, validate_max_request_body_bytes,
 };
 use crate::error::{ProxyError, Result};
 use crate::token::PhantomTemplate;
@@ -110,6 +110,8 @@ pub struct LoadedRoute {
     /// route is unlimited. Shared behind an `Arc` because the limiter carries
     /// interior-mutable token-bucket state consulted on every request.
     pub rate_limiter: Option<std::sync::Arc<crate::rate_limit::RouteRateLimiter>>,
+    /// See [`RouteConfig::max_request_body_bytes`].
+    pub max_request_body_bytes: Option<usize>,
     /// See [`crate::config::RouteConfig::redeem_phantoms`].
     pub redeem_phantoms: Vec<String>,
     /// Parsed [`crate::config::RouteConfig::phantom_format`].
@@ -117,6 +119,11 @@ pub struct LoadedRoute {
 }
 
 impl LoadedRoute {
+    pub(crate) fn request_body_limit(&self) -> usize {
+        self.max_request_body_bytes
+            .unwrap_or(DEFAULT_MAX_REQUEST_BODY_BYTES)
+    }
+
     /// `true` if requests on this route must have their AWS operation
     /// resolved before policy evaluation: `aws_auth` routes, and routes whose
     /// policy has `operations` rules (load validation allows those only on
@@ -156,6 +163,7 @@ impl std::fmt::Debug for LoadedRoute {
             .field("managed_auth_mechanism", &self.managed_auth_mechanism)
             .field("managed_injection_mode", &self.managed_injection_mode)
             .field("has_rate_limiter", &self.rate_limiter.is_some())
+            .field("max_request_body_bytes", &self.max_request_body_bytes)
             .field("redeem_phantoms", &self.redeem_phantoms)
             .field("phantom_template", &self.phantom_template);
         let managed_auth_type = self.managed_auth.as_ref().map(|a| match a.as_ref() {
@@ -264,6 +272,10 @@ impl RouteStore {
 
         for route in routes {
             let normalized_prefix = route.prefix.trim_matches('/').to_string();
+            if let Some(limit) = route.max_request_body_bytes {
+                validate_max_request_body_bytes(limit)
+                    .map_err(|e| ProxyError::Config(format!("route '{normalized_prefix}': {e}")))?;
+            }
             let fingerprint = serde_json::to_value(route)
                 .map_err(|e| ProxyError::Config(format!("route '{}': {}", normalized_prefix, e)))?;
             match seen.get(&normalized_prefix) {
@@ -494,6 +506,7 @@ impl RouteStore {
                     managed_injection_mode,
                     managed_auth,
                     rate_limiter,
+                    max_request_body_bytes: route.max_request_body_bytes,
                     redeem_phantoms: route.redeem_phantoms.clone(),
                     phantom_template,
                 },
@@ -1130,6 +1143,21 @@ fn build_tls_connector_with_ca(ca_path: &str) -> Result<tokio_rustls::TlsConnect
 #[allow(clippy::unwrap_used)]
 mod tests {
 
+    #[tokio::test]
+    async fn route_store_rejects_invalid_request_body_limits() {
+        let max = crate::config::MAX_CONFIGURABLE_REQUEST_BODY_BYTES;
+        for invalid in [0, max + 1] {
+            let route = RouteConfig {
+                prefix: "git".to_string(),
+                upstream: "https://git.example.com".to_string(),
+                max_request_body_bytes: Some(invalid),
+                ..Default::default()
+            };
+            let err = RouteStore::load(&[route]).await.err().unwrap();
+            assert!(err.to_string().contains("max_request_body_bytes"));
+        }
+    }
+
     fn phantom_route(phantom_format: Option<&str>, credential_key: Option<&str>) -> RouteConfig {
         RouteConfig {
             prefix: "github".to_string(),
@@ -1231,6 +1259,7 @@ mod tests {
             spiffe: None,
             upgrades: vec![],
             rate_limit: None,
+            max_request_body_bytes: None,
         }];
 
         let store = RouteStore::load(&routes).await.unwrap();
@@ -1277,6 +1306,7 @@ mod tests {
             spiffe: None,
             upgrades: vec![],
             rate_limit: None,
+            max_request_body_bytes: None,
         }];
 
         let store = RouteStore::load(&routes).await.unwrap();
@@ -1310,6 +1340,7 @@ mod tests {
             spiffe: None,
             upgrades: vec![],
             rate_limit: None,
+            max_request_body_bytes: None,
         }];
 
         let store = RouteStore::load(&routes).await.unwrap();
@@ -1351,6 +1382,7 @@ mod tests {
                 spiffe: None,
                 upgrades: vec![],
                 rate_limit: None,
+                max_request_body_bytes: None,
             }
         }
 
@@ -1414,6 +1446,7 @@ mod tests {
                 spiffe: None,
                 upgrades: vec![],
                 rate_limit: None,
+                max_request_body_bytes: None,
             },
             RouteConfig {
                 redeem_phantoms: Vec::new(),
@@ -1439,6 +1472,7 @@ mod tests {
                 spiffe: None,
                 upgrades: vec![],
                 rate_limit: None,
+                max_request_body_bytes: None,
             },
         ];
 
@@ -1527,6 +1561,7 @@ mod tests {
             spiffe: None,
             upgrades: vec![],
             rate_limit: None,
+            max_request_body_bytes: None,
         }];
 
         let store = RouteStore::load(&routes).await?;
@@ -1574,6 +1609,7 @@ mod tests {
                 spiffe: None,
                 upgrades: vec![],
                 rate_limit: None,
+                max_request_body_bytes: None,
             }];
 
             assert!(
@@ -1748,6 +1784,7 @@ mod tests {
             managed_injection_mode: None,
             managed_auth: None,
             rate_limiter: None,
+            max_request_body_bytes: None,
         };
         let debug_output = format!("{:?}", route);
         assert!(debug_output.contains("api.openai.com"));
@@ -1784,6 +1821,7 @@ mod tests {
             spiffe: None,
             upgrades: vec![],
             rate_limit: None,
+            max_request_body_bytes: None,
         }];
         let store = RouteStore::load(&routes).await.unwrap();
         let hit = store.lookup_by_upstream("api.openai.com:443").unwrap();
@@ -1826,6 +1864,7 @@ mod tests {
             spiffe: None,
             upgrades: vec![],
             rate_limit: None,
+            max_request_body_bytes: None,
         }];
         let store = RouteStore::load(&routes).await.unwrap();
 
@@ -1876,6 +1915,7 @@ mod tests {
             spiffe: None,
             upgrades: vec![],
             rate_limit: None,
+            max_request_body_bytes: None,
         }];
         let store = RouteStore::load(&routes).await.unwrap();
         let hit = store
@@ -1913,6 +1953,7 @@ mod tests {
             spiffe: None,
             upgrades: vec![],
             rate_limit: None,
+            max_request_body_bytes: None,
         }];
         let store = RouteStore::load(&routes).await.unwrap();
         assert!(store.is_route_upstream("aliased.example.com:443"));
@@ -1946,6 +1987,7 @@ mod tests {
             aws_auth: None,
             spiffe: None,
             rate_limit: None,
+            max_request_body_bytes: None,
             upgrades: vec![],
         }];
         let store = RouteStore::load(&routes).await.unwrap();
@@ -1984,6 +2026,7 @@ mod tests {
             oauth2: None,
             spiffe: None,
             rate_limit: None,
+            max_request_body_bytes: None,
             upgrades: vec![],
         };
         let err = RouteStore::load(&[route])
@@ -2025,6 +2068,7 @@ mod tests {
             oauth2: None,
             spiffe: None,
             rate_limit: None,
+            max_request_body_bytes: None,
             upgrades: vec![],
             redeem_phantoms: vec![],
         }
@@ -2094,6 +2138,7 @@ mod tests {
             managed_injection_mode: Some(NetworkAuditInjectionMode::Header),
             managed_auth: None,
             rate_limiter: None,
+            max_request_body_bytes: None,
         };
         assert!(managed.missing_managed_credential(false, false, false, false));
         assert!(!managed.missing_managed_credential(true, false, false, false));
@@ -2121,6 +2166,7 @@ mod tests {
             managed_injection_mode: None,
             managed_auth: None,
             rate_limiter: None,
+            max_request_body_bytes: None,
         };
         assert!(!l7_only.missing_managed_credential(false, false, false, false));
     }
@@ -2151,6 +2197,7 @@ mod tests {
             spiffe: None,
             upgrades: vec![],
             rate_limit: None,
+            max_request_body_bytes: None,
         }];
         let store = RouteStore::load(&routes).await.unwrap();
         let hit = store.lookup_by_upstream("api.openai.com:443").unwrap();
@@ -2212,6 +2259,7 @@ mod tests {
                 spiffe: None,
                 upgrades: vec![],
                 rate_limit: None,
+                max_request_body_bytes: None,
             },
             RouteConfig {
                 redeem_phantoms: Vec::new(),
@@ -2240,6 +2288,7 @@ mod tests {
                 spiffe: None,
                 upgrades: vec![],
                 rate_limit: None,
+                max_request_body_bytes: None,
             },
         ];
         let store = RouteStore::load(&routes).await.unwrap();
@@ -2322,6 +2371,7 @@ mod tests {
                 spiffe: None,
                 upgrades: vec![],
                 rate_limit: None,
+                max_request_body_bytes: None,
             }
         }
 
@@ -2737,6 +2787,7 @@ h56ZLEEqHfVWFhJWIKRSabtxYPV/VJyMv+lo3L0QwSKsouHs3dtF1zVQ
             spiffe: None,
             upgrades: vec![],
             rate_limit: None,
+            max_request_body_bytes: None,
         }];
 
         let store = RouteStore::load(&routes)

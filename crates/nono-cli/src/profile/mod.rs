@@ -389,6 +389,10 @@ pub struct CustomCredentialDef {
     /// effect on an opaque CONNECT tunnel.
     #[serde(default)]
     pub rate_limit: Option<nono_proxy::config::RouteRateLimitConfig>,
+
+    /// Maximum buffered HTTP/1.x request body size for this route, in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_request_body_bytes: Option<usize>,
 }
 
 /// Host-side source that materializes a proxy credential for `cmd://<name>`.
@@ -647,6 +651,11 @@ fn validate_phantom_format(name: &str, cred: &CustomCredentialDef) -> Result<()>
 ///   - `query_param`: query_param_name required, valid query param name
 ///   - `basic_auth`: no additional required fields
 fn validate_custom_credential(name: &str, cred: &CustomCredentialDef) -> Result<()> {
+    if let Some(limit) = cred.max_request_body_bytes {
+        nono_proxy::config::validate_max_request_body_bytes(limit)
+            .map_err(|e| NonoError::ProfileParse(format!("custom credential '{name}': {e}")))?;
+    }
+
     // Mutual exclusion: aws_auth is incompatible with credential_key and auth.
     if cred.aws_auth.is_some() && (cred.credential_key.is_some() || cred.auth.is_some()) {
         return Err(NonoError::ProfileParse(format!(
@@ -1395,6 +1404,7 @@ fn custom_credential_from_manifest_entry(cred: &nono::manifest::Credential) -> C
         aws_auth: None,
         spiffe: None,
         rate_limit: None,
+        max_request_body_bytes: None,
     }
 }
 
@@ -6483,6 +6493,7 @@ mod tests {
             aws_auth: None,
             spiffe: None,
             rate_limit: None,
+            max_request_body_bytes: None,
         }
     }
 
@@ -6848,6 +6859,7 @@ mod tests {
                 svid_hint: None,
             }),
             rate_limit: None,
+            max_request_body_bytes: None,
         };
         assert!(validate_custom_credential("testapi", &cred).is_ok());
     }
@@ -7009,6 +7021,7 @@ mod tests {
             aws_auth: None,
             spiffe: None,
             rate_limit: None,
+            max_request_body_bytes: None,
         };
         assert!(validate_custom_credential("telegram", &cred).is_ok());
     }
@@ -7037,6 +7050,7 @@ mod tests {
             aws_auth: None,
             spiffe: None,
             rate_limit: None,
+            max_request_body_bytes: None,
         };
         let result = validate_custom_credential("telegram", &cred);
         let err = result.expect_err("missing path_pattern should be rejected");
@@ -7067,6 +7081,7 @@ mod tests {
             aws_auth: None,
             spiffe: None,
             rate_limit: None,
+            max_request_body_bytes: None,
         };
         let result = validate_custom_credential("telegram", &cred);
         let err = result.expect_err("pattern without {} should be rejected");
@@ -7097,6 +7112,7 @@ mod tests {
             aws_auth: None,
             spiffe: None,
             rate_limit: None,
+            max_request_body_bytes: None,
         };
         assert!(validate_custom_credential("telegram", &cred).is_ok());
     }
@@ -7125,6 +7141,7 @@ mod tests {
             aws_auth: None,
             spiffe: None,
             rate_limit: None,
+            max_request_body_bytes: None,
         };
         let result = validate_custom_credential("telegram", &cred);
         let err = result.expect_err("replacement without {} should be rejected");
@@ -7155,6 +7172,7 @@ mod tests {
             aws_auth: None,
             spiffe: None,
             rate_limit: None,
+            max_request_body_bytes: None,
         };
         assert!(validate_custom_credential("google_maps", &cred).is_ok());
     }
@@ -7183,6 +7201,7 @@ mod tests {
             aws_auth: None,
             spiffe: None,
             rate_limit: None,
+            max_request_body_bytes: None,
         };
         let result = validate_custom_credential("google_maps", &cred);
         let err = result.expect_err("missing query_param_name should be rejected");
@@ -7213,6 +7232,7 @@ mod tests {
             aws_auth: None,
             spiffe: None,
             rate_limit: None,
+            max_request_body_bytes: None,
         };
         let result = validate_custom_credential("google_maps", &cred);
         let err = result.expect_err("empty query_param_name should be rejected");
@@ -7243,6 +7263,7 @@ mod tests {
             aws_auth: None,
             spiffe: None,
             rate_limit: None,
+            max_request_body_bytes: None,
         };
         // BasicAuth mode doesn't require additional fields
         // Credential value is expected to be "username:password" format
@@ -7452,6 +7473,7 @@ mod tests {
             aws_auth: None,
             spiffe: None,
             rate_limit: None,
+            max_request_body_bytes: None,
         }
     }
 
@@ -7709,6 +7731,43 @@ mod tests {
         assert_eq!(rl.requests_per_minute, 120);
         assert_eq!(rl.burst, 10);
         assert_eq!(rl.max_delay_secs, 3);
+    }
+
+    #[test]
+    fn test_parse_profile_with_request_body_limit() {
+        use nono_proxy::config::MAX_CONFIGURABLE_REQUEST_BODY_BYTES;
+
+        let dir = tempdir().expect("tmpdir");
+        let path = dir.path().join("body-limit.json");
+        for (limit, valid) in [
+            (0, false),
+            (1, true),
+            (MAX_CONFIGURABLE_REQUEST_BODY_BYTES, true),
+            (MAX_CONFIGURABLE_REQUEST_BODY_BYTES + 1, false),
+        ] {
+            let json = serde_json::json!({
+                "meta": {"name": "body-limit"},
+                "network": {"custom_credentials": {"git": {
+                    "upstream": "https://git.example.com",
+                    "credential_key": "git_token",
+                    "max_request_body_bytes": limit
+                }}}
+            });
+            std::fs::write(&path, json.to_string()).expect("write profile");
+            match load_profile_from_path(&path) {
+                Ok(profile) => {
+                    assert!(valid, "accepted invalid limit {limit}");
+                    assert_eq!(
+                        profile.network.custom_credentials["git"].max_request_body_bytes,
+                        Some(limit)
+                    );
+                }
+                Err(err) => {
+                    assert!(!valid, "{err}");
+                    assert!(err.to_string().contains("max_request_body_bytes"));
+                }
+            }
+        }
     }
 
     #[test]
@@ -8482,6 +8541,7 @@ mod tests {
                 aws_auth: None,
                 spiffe: None,
                 rate_limit: None,
+                max_request_body_bytes: None,
             },
         );
 
@@ -8510,6 +8570,7 @@ mod tests {
                 aws_auth: None,
                 spiffe: None,
                 rate_limit: None,
+                max_request_body_bytes: None,
             },
         );
 
@@ -8675,6 +8736,7 @@ mod tests {
                 aws_auth: None,
                 spiffe: None,
                 rate_limit: None,
+                max_request_body_bytes: None,
             },
         );
 
@@ -8703,6 +8765,7 @@ mod tests {
                 aws_auth: None,
                 spiffe: None,
                 rate_limit: None,
+                max_request_body_bytes: None,
             },
         );
 
@@ -11237,6 +11300,7 @@ mod tests {
             aws_auth: None,
             spiffe: None,
             rate_limit: None,
+            max_request_body_bytes: None,
         };
         assert!(
             validate_custom_credential("example", &cred).is_ok(),
@@ -11268,6 +11332,7 @@ mod tests {
             aws_auth: None,
             spiffe: None,
             rate_limit: None,
+            max_request_body_bytes: None,
         };
         let result = validate_custom_credential("example", &cred);
         let err = result.expect_err("file:// URI without env_var should be rejected");
@@ -11302,6 +11367,7 @@ mod tests {
             aws_auth: None,
             spiffe: None,
             rate_limit: None,
+            max_request_body_bytes: None,
         };
         let result = validate_custom_credential("example", &cred);
         let err = result.expect_err("file:// URI with relative path should be rejected");
@@ -11336,6 +11402,7 @@ mod tests {
             aws_auth: None,
             spiffe: None,
             rate_limit: None,
+            max_request_body_bytes: None,
         };
         let result = validate_custom_credential("example", &cred);
         assert!(
@@ -11402,6 +11469,7 @@ mod tests {
             aws_auth: None,
             spiffe: None,
             rate_limit: None,
+            max_request_body_bytes: None,
         };
         assert!(validate_custom_credential("example", &cred).is_ok());
     }
@@ -11916,6 +11984,7 @@ mod tests {
             aws_auth: None,
             spiffe: None,
             rate_limit: None,
+            max_request_body_bytes: None,
         };
         let result = validate_custom_credential("example", &cred);
         assert!(result.is_err(), "env://LD_PRELOAD should be rejected");
@@ -12728,6 +12797,7 @@ mod tests {
             tls_client_key: None,
             spiffe: None,
             rate_limit: None,
+            max_request_body_bytes: None,
         }
     }
 

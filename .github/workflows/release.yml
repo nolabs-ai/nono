@@ -97,7 +97,7 @@ jobs:
           needed="$(objdump -p "$bin" | awk '/NEEDED/ {print $2}')"
           echo "NEEDED libraries for $bin:"
           echo "$needed"
-          if echo "$needed" | grep -qi '^libdbus'; then
+          if grep -qi '^libdbus' <<< "$needed"; then
             echo "::error::$bin links libdbus — the release binary is not portable"
             exit 1
           fi
@@ -453,7 +453,7 @@ jobs:
       - name: Publish nono (core library)
         run: |
           VERSION="${RELEASE_TAG#v}"
-          if cargo search nono --limit 1 2>/dev/null | grep -q "\"$VERSION\""; then
+          if cargo search nono --limit 1 2>/dev/null | grep "\"$VERSION\"" >/dev/null; then
             echo "nono $VERSION already published, skipping"
           else
             cargo publish -p nono --allow-dirty --token ${{ secrets.CARGO_REGISTRY_TOKEN }}
@@ -466,14 +466,14 @@ jobs:
           VERSION="${RELEASE_TAG#v}"
           echo "Waiting for nono $VERSION to appear on crates.io..."
           for i in $(seq 1 30); do
-            if cargo search nono --limit 1 2>/dev/null | grep -q "\"$VERSION\""; then
+            if cargo search nono --limit 1 2>/dev/null | grep "\"$VERSION\"" >/dev/null; then
               echo "Found nono $VERSION on crates.io"
               break
             fi
             echo "Attempt $i: not yet indexed, retrying in 10s..."
             sleep 10
           done
-          if cargo search nono-proxy --limit 1 2>/dev/null | grep -q "\"$VERSION\""; then
+          if cargo search nono-proxy --limit 1 2>/dev/null | grep "\"$VERSION\"" >/dev/null; then
             echo "nono-proxy $VERSION already published, skipping"
           else
             cargo publish -p nono-proxy --allow-dirty --token ${{ secrets.CARGO_REGISTRY_TOKEN }}
@@ -486,14 +486,14 @@ jobs:
           VERSION="${RELEASE_TAG#v}"
           echo "Waiting for nono-proxy $VERSION to appear on crates.io..."
           for i in $(seq 1 30); do
-            if cargo search nono-proxy --limit 1 2>/dev/null | grep -q "\"$VERSION\""; then
+            if cargo search nono-proxy --limit 1 2>/dev/null | grep "\"$VERSION\"" >/dev/null; then
               echo "Found nono-proxy $VERSION on crates.io"
               break
             fi
             echo "Attempt $i: not yet indexed, retrying in 10s..."
             sleep 10
           done
-          if cargo search nono-cli --limit 1 2>/dev/null | grep -q "\"$VERSION\""; then
+          if cargo search nono-cli --limit 1 2>/dev/null | grep "\"$VERSION\"" >/dev/null; then
             echo "nono-cli $VERSION already published, skipping"
           else
             cargo publish -p nono-cli --allow-dirty --token ${{ secrets.CARGO_REGISTRY_TOKEN }}

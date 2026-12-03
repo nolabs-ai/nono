@@ -70,7 +70,7 @@ jobs:
           needed="$(objdump -p "$bin" | awk '/NEEDED/ {print $2}')"
           echo "NEEDED libraries for $bin:"
           echo "$needed"
-          if echo "$needed" | grep -qi '^libdbus'; then
+          if grep -qi '^libdbus' <<< "$needed"; then
             echo "::error::$bin links libdbus — the release binary is not portable"
             exit 1
           fi

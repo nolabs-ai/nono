@@ -105,7 +105,7 @@ jobs:
           for _ in $(seq 1 20); do
             spire-agent api fetch jwt \
               -socketPath /tmp/nono-test-spire/agent.sock \
-              -audience warmup 2>/dev/null | grep -q "spiffe://" && break
+              -audience warmup 2>/dev/null | grep "spiffe://" >/dev/null && break
             sleep 0.5
           done
 

@@ -15,7 +15,7 @@ categories = ["os", "api-bindings"]
 default = ["system-keyring"]
 # Enables OS system keyring access (macOS Keychain / Linux Secret Service).
 # Headless/container consumers opt out with default-features = false.
-system-keyring = ["dep:keyring"]
+system-keyring = ["dep:keyring", "dep:keyring-core"]
 
 [dependencies]
 thiserror.workspace = true
@@ -38,6 +38,7 @@ libc = "0.2"
 # native Keychain backend on macOS and the pure-Rust zbus Secret Service
 # backend on Linux, with no libdbus runtime dependency.
 keyring = { version = "4", features = ["v1"], optional = true, default-features = false }
+keyring-core = { version = "1", optional = true }
 
 # Sigstore bundle verification. The release line is coordinated with
 # sigstore-sign at the workspace level.

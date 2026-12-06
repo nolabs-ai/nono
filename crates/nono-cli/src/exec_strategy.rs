@@ -4369,7 +4369,7 @@ fn validate_url(url: &str, config: &SupervisorConfig<'_>) -> std::result::Result
     let host = parsed.host_str().unwrap_or("");
 
     // Check localhost first
-    let is_localhost = host == "localhost" || host == "127.0.0.1" || host == "::1";
+    let is_localhost = host == "localhost" || host == "127.0.0.1" || host == "[::1]";
     if is_localhost {
         if scheme != "http" && scheme != "https" {
             return Err(UrlDenial::LocalhostBadScheme {
@@ -6876,29 +6876,12 @@ mod tests {
             tool_sandbox_runtime: None,
         };
 
-        // The url crate's host_str() returns "::1" without brackets for IPv6.
-        // Verify that the validate_url function recognizes IPv6 loopback.
-        let parsed = url::Url::parse("http://[::1]:8080/callback").expect("parse URL");
-        let host = parsed.host_str().unwrap_or("");
-
-        // If the url crate returns brackets, the is_localhost check won't match.
-        // Adapt the assertion based on actual crate behavior.
-        if host == "::1" {
-            let result = validate_url("http://[::1]:8080/callback", &config);
-            assert!(
-                result.is_ok(),
-                "IPv6 localhost should be allowed when allow_localhost is true: {result:?}"
-            );
-        } else {
-            // url crate returns bracketed form — IPv6 localhost is currently not
-            // recognized. This is a known gap: the code at line ~2865 only checks
-            // for "::1" without brackets.
-            let result = validate_url("http://[::1]:8080/callback", &config);
-            assert!(
-                result.is_err(),
-                "IPv6 localhost not yet supported (brackets in host_str)"
-            );
-        }
+        // url::Url::host_str() returns IPv6 hosts with brackets.
+        let result = validate_url("http://[::1]:8080/callback", &config);
+        assert!(
+            result.is_ok(),
+            "IPv6 localhost should be allowed when allow_localhost is true: {result:?}"
+        );
 
         // 127.0.0.1 always works regardless
         let result = validate_url("http://127.0.0.1:8080/callback", &config);

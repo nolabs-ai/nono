@@ -21,7 +21,7 @@ thiserror = "2"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 toml = "1.0"
 
 # Logging

@@ -118,7 +118,7 @@ x509-parser = "0.18"
 # dev-dependency, so publishing nono-cli does not require this crate on
 # crates.io.
 nono-test-support = { path = "../nono-test-support" }
-jsonschema = "0.63"
+jsonschema = "0.64"
 proptest = "1"
 
 [lints]

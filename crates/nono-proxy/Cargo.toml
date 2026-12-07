@@ -64,7 +64,7 @@ bytes = "1"
 http = "1"
 tower-service = "0.3"
 tokio-rustls = "0.26.6"
-rustls = { version = "0.23.46", features = ["ring"] }
+rustls.workspace = true
 webpki-roots = "1.0.10"
 
 # TLS interception (CONNECT-mode L7 filtering and credential injection):

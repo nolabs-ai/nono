@@ -324,6 +324,7 @@ const BACKEND_NOTICE_PAUSE_WAIT: Duration = Duration::from_secs(1);
 /// Header carrying the client's remaining patience so the server-side hold and
 /// deadline match this backend's `timeout_secs`.
 const HEADER_TIMEOUT_SECS: &str = "X-Nono-Timeout-Secs";
+const HEADER_APPROVAL_RESPONSE: &str = "X-Nono-Approval-Response";
 
 #[derive(Clone)]
 struct WebhookApproval {
@@ -588,9 +589,16 @@ impl WebhookApproval {
         request_id: &str,
         body: &[u8],
         started: Instant,
+        on_pending: impl FnOnce(Duration),
         send: impl FnMut(PlatformStep<'_>, Duration) -> Result<HttpReply>,
     ) -> Result<ApprovalDecision> {
-        self.drive_platform_approval_with_elapsed(request_id, body, || started.elapsed(), send)
+        self.drive_platform_approval_with_elapsed(
+            request_id,
+            body,
+            || started.elapsed(),
+            on_pending,
+            send,
+        )
     }
 
     /// The poll-loop state machine with an injected monotonic elapsed-time
@@ -601,9 +609,11 @@ impl WebhookApproval {
         request_id: &str,
         body: &[u8],
         mut elapsed: impl FnMut() -> Duration,
+        on_pending: impl FnOnce(Duration),
         mut send: impl FnMut(PlatformStep<'_>, Duration) -> Result<HttpReply>,
     ) -> Result<ApprovalDecision> {
         let mut submitted = false;
+        let mut on_pending = Some(on_pending);
         loop {
             if let Some(cancelled) = cancelled_decision() {
                 return Ok(cancelled);
@@ -637,6 +647,10 @@ impl WebhookApproval {
                 })?;
             match status.state.as_str() {
                 "pending" => {
+                    let remaining = self.timeout - elapsed_after_reply;
+                    if let Some(notify) = on_pending.take() {
+                        notify(remaining);
+                    }
                     submitted = true;
                     if !self.poll_backoff.is_zero() {
                         std::thread::sleep(self.poll_backoff.min(remaining));
@@ -661,7 +675,7 @@ impl WebhookApproval {
         }
     }
 
-    /// Stamp the six `nono-request-v1` headers plus the timeout hint for one
+    /// Stamp the six `nono-request-v1` headers and transport hints for one
     /// platform request. `path` is the URL path as the server will see it.
     fn platform_headers(
         state: &crate::platform_client::PlatformState,
@@ -677,7 +691,7 @@ impl WebhookApproval {
             uuid::Uuid::now_v7(),
             body,
         )?;
-        Ok(vec![
+        let mut headers = vec![
             (
                 "X-Nono-Protocol-Version",
                 crate::platform_client::REQUEST_PROTOCOL_V1.to_string(),
@@ -688,7 +702,11 @@ impl WebhookApproval {
             ("X-Nono-Content-SHA256", signed.body_digest),
             ("X-Nono-Signature", signed.signature),
             (HEADER_TIMEOUT_SECS, remaining.as_secs().max(1).to_string()),
-        ])
+        ];
+        if method == "POST" {
+            headers.push((HEADER_APPROVAL_RESPONSE, "immediate".to_string()));
+        }
+        Ok(headers)
     }
 
     fn send_platform(
@@ -793,15 +811,18 @@ impl ApprovalBackend for WebhookApproval {
         })?;
         let started = Instant::now();
         let deadline = started.checked_add(self.timeout).unwrap_or(started);
-        let progress = crate::relay_prompt_gate::relay_active().then(|| {
+        let relay_active = crate::relay_prompt_gate::relay_active();
+        let start_notice = |remaining| {
             crate::approval_status::PendingNotice::start(
                 &self.name,
                 request,
-                self.timeout,
+                remaining,
                 self.platform.is_some(),
             )
-        });
-        let announced = progress.is_none()
+        };
+        let mut progress =
+            (relay_active && self.platform.is_none()).then(|| start_notice(self.timeout));
+        let announced = !relay_active
             && Self::show_notice(deadline, || {
                 crate::terminal_approval::announce_backend_query(&self.name, request, self.timeout)
             });
@@ -811,9 +832,15 @@ impl ApprovalBackend for WebhookApproval {
                 request.request_id(),
                 &body,
                 started,
+                |remaining| {
+                    if relay_active {
+                        progress = Some(start_notice(remaining));
+                    }
+                },
                 |step, remaining| self.send_platform(state, step, remaining),
             ),
         };
+        drop(progress);
         if announced {
             let now = Instant::now();
             let deadline = now.checked_add(BACKEND_NOTICE_PAUSE_WAIT).unwrap_or(now);
@@ -1591,8 +1618,9 @@ mod tests {
     fn platform_poll_loop_submits_then_polls_until_granted() {
         let backend = test_webhook(Duration::from_secs(30));
         let mut steps = Vec::new();
+        let mut pending = 0;
         let decision = backend
-            .drive_platform_approval("req-1", b"{}", Instant::now(), |step, remaining| {
+            .drive_platform_approval("req-1", b"{}", Instant::now(), |_| pending += 1, |step, remaining| {
                 assert!(remaining <= Duration::from_secs(30));
                 match step {
                     PlatformStep::Submit(body) => {
@@ -1617,6 +1645,27 @@ mod tests {
             .unwrap();
         assert!(decision.is_granted());
         assert_eq!(steps, vec!["submit", "poll", "poll"]);
+        assert_eq!(pending, 1);
+    }
+
+    #[test]
+    fn slow_automatic_platform_grant_never_starts_the_pending_notice() {
+        let backend = test_webhook(Duration::from_secs(5));
+        let elapsed = std::cell::Cell::new(Duration::ZERO);
+        let decision = backend
+            .drive_platform_approval_with_elapsed(
+                "req-auto",
+                b"{}",
+                || elapsed.get(),
+                |_| panic!("an automatic grant does not need a pending notice"),
+                |step, _| {
+                    assert!(matches!(step, PlatformStep::Submit(_)));
+                    elapsed.set(Duration::from_secs(1));
+                    Ok(reply(200, r#"{"state":"granted"}"#))
+                },
+            )
+            .unwrap();
+        assert!(decision.is_granted());
     }
 
     #[test]
@@ -1630,6 +1679,7 @@ mod tests {
                 "req-2",
                 b"{}",
                 || clock.get(),
+                |_| {},
                 |_step, _remaining| {
                     polls += 1;
                     elapsed.set(elapsed.get() + Duration::from_millis(10));
@@ -1678,6 +1728,7 @@ mod tests {
                 "req-cancel",
                 b"{}",
                 || Duration::ZERO,
+                |_| {},
                 |_, _| {
                     steps += 1;
                     flag.store(true, Ordering::SeqCst);
@@ -1749,6 +1800,7 @@ mod tests {
                 "req-late",
                 b"{}",
                 || clock.get(),
+                |_| {},
                 |_, remaining| {
                     // The hop is handed only the remaining budget...
                     assert_eq!(remaining, Duration::from_millis(40));
@@ -1779,13 +1831,19 @@ mod tests {
     fn platform_poll_loop_reports_immediate_deny_and_server_timeout() {
         let backend = test_webhook(Duration::from_secs(5));
         let denied = backend
-            .drive_platform_approval("req-3", b"{}", Instant::now(), |step, _| {
-                assert!(matches!(step, PlatformStep::Submit(_)));
-                Ok(reply(
-                    200,
-                    r#"{"state":"denied","decision":"denied","reason":"not today"}"#,
-                ))
-            })
+            .drive_platform_approval(
+                "req-3",
+                b"{}",
+                Instant::now(),
+                |_| {},
+                |step, _| {
+                    assert!(matches!(step, PlatformStep::Submit(_)));
+                    Ok(reply(
+                        200,
+                        r#"{"state":"denied","decision":"denied","reason":"not today"}"#,
+                    ))
+                },
+            )
             .unwrap();
         match denied {
             ApprovalDecision::Denied { reason } => assert_eq!(reason, "not today"),
@@ -1793,9 +1851,13 @@ mod tests {
         }
 
         let timed_out = backend
-            .drive_platform_approval("req-4", b"{}", Instant::now(), |_, _| {
-                Ok(reply(200, r#"{"state":"timeout","decision":"timeout"}"#))
-            })
+            .drive_platform_approval(
+                "req-4",
+                b"{}",
+                Instant::now(),
+                |_| {},
+                |_, _| Ok(reply(200, r#"{"state":"timeout","decision":"timeout"}"#)),
+            )
             .unwrap();
         assert!(matches!(timed_out, ApprovalDecision::Timeout));
     }
@@ -1804,9 +1866,13 @@ mod tests {
     fn platform_poll_loop_reports_elapsed_time_on_http_errors() {
         let backend = test_webhook(Duration::from_secs(5));
         let decision = backend
-            .drive_platform_approval("req-5", b"{}", Instant::now(), |_, _| {
-                Ok(reply(404, r#"{"error":"not_found"}"#))
-            })
+            .drive_platform_approval(
+                "req-5",
+                b"{}",
+                Instant::now(),
+                |_| {},
+                |_, _| Ok(reply(404, r#"{"error":"not_found"}"#)),
+            )
             .unwrap();
         match decision {
             ApprovalDecision::Denied { reason } => {
@@ -1867,6 +1933,7 @@ mod tests {
                 "X-Nono-Content-SHA256",
                 "X-Nono-Signature",
                 "X-Nono-Timeout-Secs",
+                "X-Nono-Approval-Response",
             ]
         );
         let value = |name: &str| {
@@ -1879,6 +1946,7 @@ mod tests {
         assert_eq!(value("X-Nono-Protocol-Version"), "1");
         assert_eq!(value("X-Nono-Subject-Id"), state.subject_id);
         assert_eq!(value("X-Nono-Timeout-Secs"), "90");
+        assert_eq!(value(HEADER_APPROVAL_RESPONSE), "immediate");
         assert!(value("X-Nono-Signature").starts_with("p256-sha256="));
         // Body digest is the platform's `sha256:<hex>` shape over the exact bytes.
         assert_eq!(
@@ -1938,17 +2006,25 @@ mod tests {
         for fixture in &fixtures.signed {
             let body = fixture.body.to_string();
             let mut polls = 0;
+            let mut pending = 0;
             let decision = backend
-                .drive_platform_approval("req-fixture", b"{}", Instant::now(), |_, _| {
-                    polls += 1;
-                    if polls == 1 {
-                        Ok(reply(fixture.http_status, &body))
-                    } else {
-                        // A pending fixture is followed by a grant so the loop ends.
-                        Ok(reply(200, r#"{"state":"granted","decision":"granted"}"#))
-                    }
-                })
+                .drive_platform_approval(
+                    "req-fixture",
+                    b"{}",
+                    Instant::now(),
+                    |_| pending += 1,
+                    |_, _| {
+                        polls += 1;
+                        if polls == 1 {
+                            Ok(reply(fixture.http_status, &body))
+                        } else {
+                            // A pending fixture is followed by a grant so the loop ends.
+                            Ok(reply(200, r#"{"state":"granted","decision":"granted"}"#))
+                        }
+                    },
+                )
                 .expect(&fixture.name);
+            assert_eq!(pending, usize::from(fixture.expected == "pending"));
             if fixture.expected == "pending" {
                 assert_eq!(polls, 2, "{}: pending must be polled again", fixture.name);
                 assert!(decision.is_granted(), "{}", fixture.name);

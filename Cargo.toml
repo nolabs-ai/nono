@@ -59,6 +59,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "macro
 hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "client-legacy", "http1", "http2"] }
 http-body-util = "0.1"
+# Rustls 0.23.48 deprecates the Ring provider. Migrate the CLI's process
+# default and the CLI/proxy TLS configs to AWS-LC before removing this pin.
+rustls = { version = "=0.23.46", features = ["ring"] }
 
 # Testing
 tempfile = "3"

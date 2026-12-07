@@ -7,9 +7,10 @@ use nono::undo::{
     NetworkAuditAuthMechanism, NetworkAuditAuthOutcome, NetworkAuditDecision,
     NetworkAuditDenialCategory, NetworkAuditEvent, NetworkAuditInjectionMode, NetworkAuditMode,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// `tracing` target for proxy audit events.
 ///
@@ -45,10 +46,16 @@ pub struct BufferedAuditEvent {
 /// buffered, and [`AuditLog::detach_sink`] takes the write lock. Once detach
 /// returns, no delivery is in flight, so a finalizer that detaches before
 /// draining sees every delivered event in the buffer.
+///
+/// Once the buffer is full, the first overflowed event of each kind (recorded
+/// live, or dropped) is reported at WARN; later ones are logged at DEBUG so a
+/// long session does not print a warning for every request.
 #[derive(Default)]
 pub struct AuditLog {
     events: Mutex<Vec<BufferedAuditEvent>>,
     sink: RwLock<Option<AuditSink>>,
+    overflow_live_warned: AtomicBool,
+    overflow_dropped_warned: AtomicBool,
 }
 
 impl AuditLog {
@@ -167,7 +174,16 @@ pub fn drain_audit_events(audit_log: &SharedAuditLog) -> Vec<NetworkAuditEvent> 
 #[must_use]
 pub fn drain_buffered_audit_events(audit_log: &SharedAuditLog) -> Vec<BufferedAuditEvent> {
     match audit_log.events.lock() {
-        Ok(mut events) => events.drain(..).collect(),
+        Ok(mut events) => {
+            // The buffer has room again, so the next overflow warns once more.
+            audit_log
+                .overflow_live_warned
+                .store(false, Ordering::Relaxed);
+            audit_log
+                .overflow_dropped_warned
+                .store(false, Ordering::Relaxed);
+            events.drain(..).collect()
+        }
         Err(e) => {
             warn!(
                 "Network audit log mutex poisoned while draining events: {}",
@@ -288,14 +304,31 @@ fn push_event(audit_log: Option<&SharedAuditLog>, event: NetworkAuditEvent) {
                     live_recorded,
                 });
             } else if live_recorded {
-                warn!(
-                    "Network audit buffer full ({} events); event recorded live but omitted \
-                     from the session summary",
+                if audit_log.overflow_live_warned.swap(true, Ordering::Relaxed) {
+                    debug!(
+                        "Network audit buffer full ({} events); event recorded live but omitted \
+                         from the session summary",
+                        MAX_AUDIT_EVENTS
+                    );
+                } else {
+                    warn!(
+                        "Network audit buffer full ({} events); event recorded live but omitted \
+                         from the session summary (further occurrences are logged at debug level)",
+                        MAX_AUDIT_EVENTS
+                    );
+                }
+            } else if audit_log
+                .overflow_dropped_warned
+                .swap(true, Ordering::Relaxed)
+            {
+                debug!(
+                    "Network audit buffer full ({} events); dropping event",
                     MAX_AUDIT_EVENTS
                 );
             } else {
                 warn!(
-                    "Network audit buffer full ({} events); dropping event",
+                    "Network audit buffer full ({} events); dropping event (further occurrences \
+                     are logged at debug level)",
                     MAX_AUDIT_EVENTS
                 );
             }
@@ -987,6 +1020,71 @@ mod tests {
                 .any(|message| message.contains("Network audit buffer full")),
             "overflow must emit the buffer-full warning, got {warns:?}"
         );
+    }
+
+    fn buffer_full_warnings(warns: &[String]) -> usize {
+        warns
+            .iter()
+            .filter(|message| message.contains("Network audit buffer full"))
+            .count()
+    }
+
+    #[test]
+    fn repeated_overflow_warns_once_until_drained() {
+        let log = new_audit_log();
+        let overflow = |log: &SharedAuditLog| {
+            capture_warns(|| {
+                for _ in 0..MAX_AUDIT_EVENTS + 50 {
+                    log_connect(log, "api.example.com");
+                }
+            })
+        };
+
+        let warns = overflow(&log);
+        assert_eq!(
+            buffer_full_warnings(&warns),
+            1,
+            "every overflowed event after the first must log below WARN, got {warns:?}"
+        );
+        assert_eq!(drain_audit_events(&log).len(), MAX_AUDIT_EVENTS);
+
+        // Draining makes room again, so the next overflow is reported afresh.
+        let warns = overflow(&log);
+        assert_eq!(buffer_full_warnings(&warns), 1, "got {warns:?}");
+    }
+
+    #[test]
+    fn overflow_warns_once_per_kind() {
+        let log = new_audit_log();
+        let sink_ok = Arc::new(AtomicBool::new(true));
+        let sink_state = Arc::clone(&sink_ok);
+        log.attach_sink(Arc::new(move |_: &NetworkAuditEvent| {
+            if sink_state.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err(nono::NonoError::ConfigParse("sink unavailable".to_string()))
+            }
+        }));
+
+        let warns = capture_warns(|| {
+            for _ in 0..MAX_AUDIT_EVENTS + 10 {
+                log_connect(&log, "api.example.com");
+            }
+            // A later sink failure drops events outright, which is a
+            // different loss from "recorded live", so it still warns once.
+            sink_ok.store(false, Ordering::SeqCst);
+            for _ in 0..10 {
+                log_connect(&log, "api.example.com");
+            }
+        });
+
+        let buffer_full: Vec<&String> = warns
+            .iter()
+            .filter(|message| message.contains("Network audit buffer full"))
+            .collect();
+        assert_eq!(buffer_full.len(), 2, "got {warns:?}");
+        assert!(buffer_full[0].contains("recorded live"), "got {warns:?}");
+        assert!(buffer_full[1].contains("dropping event"), "got {warns:?}");
     }
 
     #[test]

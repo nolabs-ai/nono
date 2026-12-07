@@ -380,6 +380,18 @@ fn reject_network_approvals_under_wrap(
     Ok(())
 }
 
+/// Session options for `nono wrap`.
+///
+/// Wrap has no supervisor, so it starts no session; it only records the
+/// requested profile, as `nono run` does, so that launch output (such as the
+/// registry profile hint) knows a profile was given.
+fn wrap_session_options(args: &SandboxArgs) -> SessionLaunchOptions {
+    SessionLaunchOptions {
+        profile_name: args.profile.clone(),
+        ..SessionLaunchOptions::default()
+    }
+}
+
 pub(crate) fn run_wrap(wrap_args: WrapArgs, silent: bool) -> Result<()> {
     let mut args: SandboxArgs = wrap_args.sandbox.into();
     crate::platform_policy::prepare_start(&mut args, silent)?;
@@ -492,6 +504,7 @@ pub(crate) fn run_wrap(wrap_args: WrapArgs, silent: bool) -> Result<()> {
         strategy: exec_strategy::ExecStrategy::Direct,
         workdir: resolve_requested_workdir(args.workdir.as_ref()),
         no_diagnostics,
+        session: wrap_session_options(&args),
         ..ExecutionFlags::from_prepared(&prepared, silent)?
     };
     execute_sandboxed(LaunchPlan {
@@ -508,6 +521,7 @@ pub(crate) fn run_wrap(wrap_args: WrapArgs, silent: bool) -> Result<()> {
 mod tests {
     use super::{
         reject_network_approvals_under_wrap, reject_resource_limits_under_wrap, run_shell,
+        wrap_session_options,
     };
     use crate::cli::{SandboxArgs, ShellArgs};
     use nono::{CapabilitySet, ResourceLimits};
@@ -542,6 +556,23 @@ mod tests {
             err.to_string().contains("--block-net") && err.to_string().contains("--upstream-proxy"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn wrap_session_records_requested_profile() {
+        // The registry profile hint is suppressed only when the session
+        // carries a profile name, so wrap must record `--profile` like run.
+        let args = SandboxArgs {
+            profile: Some("nolabs-ai/claude".to_string()),
+            ..SandboxArgs::default()
+        };
+        let session = wrap_session_options(&args);
+        assert_eq!(session.profile_name.as_deref(), Some("nolabs-ai/claude"));
+        assert!(session.session_id.is_none());
+        assert!(session.policy.is_none());
+
+        let session = wrap_session_options(&SandboxArgs::default());
+        assert!(session.profile_name.is_none());
     }
 
     #[test]

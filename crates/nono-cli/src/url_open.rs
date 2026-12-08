@@ -40,7 +40,7 @@ pub(crate) fn validate_url(
     let scheme = parsed.scheme();
     let host = parsed.host_str().unwrap_or("");
 
-    let is_localhost = host == "localhost" || host == "127.0.0.1" || host == "::1";
+    let is_localhost = host == "localhost" || host == "127.0.0.1" || host == "[::1]";
     if is_localhost {
         if scheme != "http" && scheme != "https" {
             return Err(format!(
@@ -324,3 +324,7 @@ mod tests {
         assert!(err.contains("not in the profile's"), "got: {err}");
     }
 }
+
+#[cfg(test)]
+#[path = "url_open_tests.rs"]
+mod ipv6_tests;

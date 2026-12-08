@@ -207,6 +207,10 @@ fn validate_root(root: &PolicyTrustRoot) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn pinned_trust_root(state: &PlatformState) -> Result<Option<PolicyTrustRoot>> {
+    Ok(load(state)?.trust_root)
+}
+
 pub(crate) fn pin_enrollment_key(
     state: &PlatformState,
     root: Option<PolicyTrustRoot>,
@@ -379,6 +383,32 @@ fn request<T: serde::de::DeserializeOwned>(
         .map_err(|error| RefreshFailure::Unavailable(error.to_string()))?;
     tracing::debug!(endpoint = path, request_id = %id, status = response.status().as_u16(), "Received platform policy response");
     if !response.status().is_success() {
+        if path == REFRESH_PATH && response.status().as_u16() == 403 {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct PolicyErrorResponse {
+                #[serde(rename = "error")]
+                _error: String,
+                message: String,
+            }
+
+            let blocked = response
+                .body_mut()
+                .with_config()
+                .limit(4096)
+                .read_to_vec()
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<PolicyErrorResponse>(&bytes).ok())
+                .is_some_and(|error| {
+                    error.message
+                        == "forbidden: New session launches are blocked by a Platform administrator."
+                });
+            if blocked {
+                return Err(RefreshFailure::Invalid(
+                    "New session launches are blocked by a Platform administrator.".into(),
+                ));
+            }
+        }
         let mut message = format!(
             "policy endpoint {method} {url} returned HTTP {}",
             response.status()

@@ -69,6 +69,7 @@ pub(super) struct Command<'a> {
     pub cwd: &'a CStr,
     pub supervisor_fd: Option<RawFd>,
     pub pty_slave: Option<RawFd>,
+    pub isolate_process_group: bool,
     pub resource_procs: Option<RawFd>,
     #[cfg(test)]
     pub fault: Fault,
@@ -782,6 +783,9 @@ fn child_exec(
     if let Some(fd) = command.pty_slave
         && !setup_pty(fd)
     {
+        die(126);
+    }
+    if command.isolate_process_group && unsafe { libc::syscall(libc::SYS_setpgid, 0, 0) } < 0 {
         die(126);
     }
     if gate.is_some() {

@@ -55,6 +55,7 @@ mod platform;
 mod platform_client;
 mod platform_oauth;
 mod platform_policy;
+mod platform_session_control;
 mod policy;
 mod profile;
 mod profile_cmd;

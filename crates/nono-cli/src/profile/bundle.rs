@@ -95,10 +95,14 @@ impl Collector {
         }
         let mut references = Vec::new();
         for name in raw.extends.unwrap_or_default() {
-            if name == super::PLATFORM_ASSIGNED_BASE {
-                return Err(NonoError::ProfileInheritance(
-                    "'@platform' depends on a device assignment and cannot be exported in a policy bundle".into(),
-                ));
+            // Prefix match, not equality: a named alternative such as
+            // `@platform/codex` is just as device-specific as `@platform`, and
+            // an equality check would let it through into an exported bundle
+            // and break the self-contained-sources guarantee.
+            if super::platform_base_selector(&name).is_some() {
+                return Err(NonoError::ProfileInheritance(format!(
+                    "'{name}' depends on a device assignment and cannot be exported in a policy bundle"
+                )));
             }
             let (base, base_path, identity) =
                 match load_base_profile_raw(&name, source.and_then(Path::parent), source)? {

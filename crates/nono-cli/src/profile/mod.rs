@@ -4050,39 +4050,129 @@ enum ResolvedBase {
 }
 
 /// Reserved `extends` name for the verified platform-assigned profile. The `@`
-/// prefix is reserved for future built-in extenders.
+/// prefix is reserved for future built-in extenders. An assignment may also
+/// offer alternatives, each named `@platform/<selector>`.
 pub(crate) const PLATFORM_ASSIGNED_BASE: &str = "@platform";
 
-fn platform_base_loader(
-    mut load_assigned: impl FnMut() -> Result<Profile>,
-) -> impl FnMut(&str, Option<&Path>, Option<&Path>) -> Result<ResolvedBase> {
-    move |name, context, source| {
-        if name == PLATFORM_ASSIGNED_BASE {
-            load_assigned().map(ResolvedBase::Global)
-        } else {
-            load_base_profile_raw(name, context, source)
+/// Spell a reserved platform base for diagnostics.
+pub(crate) fn platform_base_name(selector: Option<&str>) -> String {
+    match selector {
+        Some(selector) => format!("{PLATFORM_ASSIGNED_BASE}/{selector}"),
+        None => PLATFORM_ASSIGNED_BASE.to_string(),
+    }
+}
+
+/// Parse a reserved platform base.
+///
+/// `None` when `name` is not one; `Some(Ok(None))` for the assignment default
+/// `@platform`; `Some(Ok(Some(selector)))` for the alternative the assignment
+/// offers under that selector; `Some(Err(..))` for a malformed selector.
+///
+/// The parse is anchored on the exact `@platform` prefix rather than on
+/// "contains a slash", so package references such as `acme/assets` are
+/// untouched and `@platformish` stays an unknown reserved base.
+pub(crate) fn platform_base_selector(name: &str) -> Option<Result<Option<&str>>> {
+    let (base, selector) = match name.split_once('/') {
+        Some((base, selector)) => (base, Some(selector)),
+        None => (name, None),
+    };
+    if base != PLATFORM_ASSIGNED_BASE {
+        return None;
+    }
+    Some(match selector {
+        None => Ok(None),
+        Some(selector) if crate::platform_policy::protocol::valid_selector(selector) => {
+            Ok(Some(selector))
+        }
+        Some(_) => Err(NonoError::ProfileInheritance(format!(
+            "invalid platform profile selector in '{name}'; a selector is 1-63 characters of \
+             lowercase letters, digits, '.', '_' or '-', starting with a letter or digit"
+        ))),
+    })
+}
+
+/// The reserved platform bases an inheritance graph reaches.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct PlatformBases {
+    /// `@platform`, the assignment's own profile, is reached.
+    pub default: bool,
+    /// Selectors reached as `@platform/<selector>`.
+    pub selectors: std::collections::BTreeSet<String>,
+}
+
+impl PlatformBases {
+    pub(crate) fn is_empty(&self) -> bool {
+        !self.default && self.selectors.is_empty()
+    }
+
+    fn insert(&mut self, selector: Option<&str>) {
+        match selector {
+            Some(selector) => {
+                self.selectors.insert(selector.to_owned());
+            }
+            None => self.default = true,
         }
     }
 }
 
+/// Bind an inheritance graph to exactly one reserved platform base. The
+/// delivered group policy, including groups marked `required`, comes from the
+/// selected bundle, so a graph that mixes the assignment default with an
+/// alternative, or two alternatives, has no single delivered policy; it fails
+/// closed instead of silently keeping whichever base resolved last.
+fn record_platform_base(
+    used: &mut Option<(Option<String>, crate::policy::Policy)>,
+    selector: Option<&str>,
+    policy: &crate::policy::Policy,
+) -> Result<()> {
+    match used {
+        Some((previous, _)) if previous.as_deref() != selector => {
+            Err(NonoError::ProfileInheritance(format!(
+                "a local layer resolves one platform base; '{}' and '{}' cannot be combined",
+                platform_base_name(previous.as_deref()),
+                platform_base_name(selector)
+            )))
+        }
+        Some(_) => Ok(()),
+        None => {
+            *used = Some((selector.map(str::to_owned), policy.clone()));
+            Ok(())
+        }
+    }
+}
+
+fn platform_base_loader(
+    mut load_assigned: impl FnMut(Option<&str>) -> Result<Profile>,
+) -> impl FnMut(&str, Option<&Path>, Option<&Path>) -> Result<ResolvedBase> {
+    move |name, context, source| match platform_base_selector(name) {
+        Some(selector) => load_assigned(selector?).map(ResolvedBase::Global),
+        None => load_base_profile_raw(name, context, source),
+    }
+}
+
 /// Inspect the normal inheritance graph without installing packages. Errors are
-/// left to the launch loader; this preview only selects platform-layered loading.
-pub(crate) fn extends_platform_assigned(name_or_path: &str, cli_extends: &[String]) -> bool {
-    if cli_extends
-        .iter()
-        .any(|base| base == PLATFORM_ASSIGNED_BASE)
-    {
-        return true;
+/// left to the launch loader; this preview only selects platform-layered
+/// loading and names the alternatives a refresh has to request. Running it
+/// before the refresh costs one stub-loader walk and no network.
+pub(crate) fn extends_platform_assigned(
+    name_or_path: &str,
+    cli_extends: &[String],
+) -> PlatformBases {
+    let mut found = PlatformBases::default();
+    // A CLI base counts even when the selected profile cannot be read at all.
+    for base in cli_extends {
+        if let Some(Ok(selector)) = platform_base_selector(base) {
+            found.insert(selector);
+        }
     }
     let _suppress = crate::deprecation_warnings::WarningSuppressionGuard::begin();
-    let mut found = false;
     let _ = with_missing_package_prompt(false, || -> Result<()> {
         if let Some(source) = load_profile_source(name_or_path)? {
             resolve_profile_source(
                 source,
                 cli_extends,
-                &mut platform_base_loader(|| {
-                    found = true;
+                &mut platform_base_loader(|selector| {
+                    found.insert(selector);
                     Ok(Profile::default())
                 }),
             )?;
@@ -4092,33 +4182,36 @@ pub(crate) fn extends_platform_assigned(name_or_path: &str, cli_extends: &[Strin
     found
 }
 
-/// Load a local profile whose `extends` may name the platform-assigned profile,
-/// resolved to `assigned` for the duration of this call only.
+/// Load a local profile whose `extends` may name a reserved platform base,
+/// resolved through `assigned` for the duration of this call only. Returns the
+/// layered profile with the delivered policy that governs it, and the selector
+/// it resolved, where `None` is the assignment's own profile.
 pub(crate) fn load_profile_over_assigned(
     name_or_path: &str,
     cli_extends: &[String],
-    assigned: &Profile,
-    policy: &crate::policy::Policy,
-) -> Result<Profile> {
+    mut assigned: impl FnMut(Option<&str>) -> Result<bundle::ManagedProfile>,
+) -> Result<(bundle::ManagedProfile, Option<String>)> {
     // A managed session never installs packages, so no auto-pull prompt.
     with_missing_package_prompt(false, || {
         let source = load_profile_source(name_or_path)?
             .ok_or_else(|| NonoError::ProfileNotFound(name_or_path.to_string()))?;
-        let mut used_platform = false;
+        let mut used = None;
         let profile = resolve_profile_source(
             source,
             cli_extends,
-            &mut platform_base_loader(|| {
-                used_platform = true;
-                Ok(assigned.clone())
+            &mut platform_base_loader(|selector| {
+                let bundle::ManagedProfile { profile, policy } = assigned(selector)?;
+                record_platform_base(&mut used, selector, &policy)?;
+                Ok(profile)
             }),
         )?;
-        if !used_platform {
+        let Some((selector, policy)) = used else {
             return Err(NonoError::ProfileInheritance(format!(
                 "profile no longer extends '{PLATFORM_ASSIGNED_BASE}'; retry startup"
             )));
-        }
-        finalize_platform_layer(profile, policy)
+        };
+        let profile = finalize_platform_layer(profile, &policy)?;
+        Ok((bundle::ManagedProfile { profile, policy }, selector))
     })
 }
 
@@ -4146,15 +4239,20 @@ fn load_base_profile_raw(
 ) -> Result<ResolvedBase> {
     if name.starts_with('@') {
         // `@` names are a reserved namespace for built-in extenders, never files,
-        // siblings or packs. Only `@platform` exists today; anything else fails closed.
-        if name != PLATFORM_ASSIGNED_BASE {
-            return Err(NonoError::ProfileInheritance(format!(
-                "unknown reserved base '{name}'; '{PLATFORM_ASSIGNED_BASE}' is the only reserved base"
-            )));
-        }
-        return Err(NonoError::ProfileInheritance(format!(
-            "'{PLATFORM_ASSIGNED_BASE}' requires advisory mode and a fresh verified platform assignment"
-        )));
+        // siblings or packs. Only `@platform` and `@platform/<selector>` exist
+        // today; anything else fails closed. This guard runs before the
+        // registry-reference branch, so the parse is anchored on the exact
+        // `@platform` prefix and never on a name merely containing a slash.
+        return Err(match platform_base_selector(name) {
+            Some(Ok(_)) => NonoError::ProfileInheritance(format!(
+                "'{name}' requires advisory mode and a fresh verified platform assignment"
+            )),
+            Some(Err(error)) => error,
+            None => NonoError::ProfileInheritance(format!(
+                "unknown reserved base '{name}'; only '{PLATFORM_ASSIGNED_BASE}' and \
+                 '{PLATFORM_ASSIGNED_BASE}/<selector>' are reserved bases"
+            )),
+        });
     }
     if !is_valid_profile_name(name) && !is_registry_ref(name) {
         return Err(NonoError::ProfileInheritance(format!(
@@ -5790,9 +5888,58 @@ mod tests {
             profiles_dir.join("thin.json"),
             r#"{ "extends": "@platform", "meta": { "name": "thin" }, "filesystem": { "read": ["/tmp/local"] } }"#,
         )?;
-        assert!(extends_platform_assigned("thin", &[]));
-        assert!(!extends_platform_assigned("default", &[]));
-        assert!(load_base_profile_raw("@other", None, None).is_err());
+        assert_eq!(
+            extends_platform_assigned("thin", &[]),
+            PlatformBases {
+                default: true,
+                selectors: Default::default()
+            }
+        );
+        assert!(extends_platform_assigned("default", &[]).is_empty());
+
+        // A named alternative is a reserved base; a bogus `@` name is not, and
+        // the two must not share an error. Nothing else asserts these strings.
+        std::fs::write(
+            profiles_dir.join("named.json"),
+            r#"{ "extends": ["@platform/codex-cli", "@platform/codex-cli"], "meta": { "name": "named" } }"#,
+        )?;
+        assert_eq!(
+            extends_platform_assigned("named", &[]),
+            PlatformBases {
+                default: false,
+                selectors: ["codex-cli".to_string()].into()
+            }
+        );
+        assert_eq!(
+            extends_platform_assigned("thin", &["@platform/pi".to_string()]),
+            PlatformBases {
+                default: true,
+                selectors: ["pi".to_string()].into()
+            }
+        );
+        // `ResolvedBase` is not `Debug`, so match rather than `expect_err`.
+        let message = |name: &str| match load_base_profile_raw(name, None, None) {
+            Ok(_) => panic!("'{name}' must not resolve to a profile"),
+            Err(error) => error.to_string(),
+        };
+        assert!(message("@other").contains("unknown reserved base"));
+        assert!(message("@platformish").contains("unknown reserved base"));
+        assert!(message("@platform").contains("requires advisory mode"));
+        assert!(message("@platform/codex-cli").contains("requires advisory mode"));
+        assert!(message("@platform/codex-cli").contains("@platform/codex-cli"));
+        for invalid in [
+            "@platform/",
+            "@platform/Codex",
+            "@platform/a/b",
+            "@platform/-x",
+        ] {
+            assert!(
+                message(invalid).contains("invalid platform profile selector"),
+                "{invalid}"
+            );
+        }
+        assert!(platform_base_selector("acme/assets").is_none());
+        assert!(platform_base_selector("@platformish").is_none());
 
         // No assigned profile installed: fail closed, never fall back.
         assert!(load_profile_with_extends("thin", &[]).is_err());
@@ -5804,7 +5951,22 @@ mod tests {
             "tenant-required".into(),
             serde_json::json!({"description":"required protection", "required":true}),
         )]))?;
-        let merged = load_profile_over_assigned("thin", &[], &assigned, &policy)?;
+        let base = |selector: Option<&str>| {
+            let mut profile = assigned.clone();
+            if let Some(selector) = selector {
+                profile
+                    .filesystem
+                    .read
+                    .push(format!("/tmp/selected/{selector}"));
+            }
+            Ok(bundle::ManagedProfile {
+                profile,
+                policy: policy.clone(),
+            })
+        };
+        let (merged, selector) = load_profile_over_assigned("thin", &[], base)?;
+        let merged = merged.profile;
+        assert_eq!(selector, None);
         assert!(
             merged
                 .filesystem
@@ -5818,7 +5980,28 @@ mod tests {
                 .include
                 .contains(&"tenant-required".to_string())
         );
-        assert!(load_profile_over_assigned("default", &[], &assigned, &policy).is_err());
+        assert!(load_profile_over_assigned("default", &[], base).is_err());
+
+        // A named alternative layers the same way and reports its selector.
+        let (named, selector) = load_profile_over_assigned("named", &[], base)?;
+        assert_eq!(selector.as_deref(), Some("codex-cli"));
+        assert!(
+            named
+                .profile
+                .filesystem
+                .read
+                .contains(&"/tmp/selected/codex-cli".to_string())
+        );
+
+        // One graph, one delivered policy: mixing bases fails closed.
+        std::fs::write(
+            profiles_dir.join("mixed.json"),
+            r#"{ "extends": ["@platform", "@platform/codex-cli"], "meta": { "name": "mixed" } }"#,
+        )?;
+        let mixed = load_profile_over_assigned("mixed", &[], base)
+            .expect_err("mixed bases")
+            .to_string();
+        assert!(mixed.contains("one platform base"), "{mixed}");
 
         std::fs::write(
             profiles_dir.join("first.json"),
@@ -5832,8 +6015,8 @@ mod tests {
             profiles_dir.join("project.json"),
             r#"{"extends":["first","thin","last"],"meta":{"name":"project"}}"#,
         )?;
-        assert!(extends_platform_assigned("project", &[]));
-        let merged = load_profile_over_assigned("project", &[], &assigned, &policy)?;
+        assert!(extends_platform_assigned("project", &[]).default);
+        let merged = load_profile_over_assigned("project", &[], base)?.0.profile;
         assert_eq!(merged.binary.as_deref(), Some("/bin/last"));
         assert!(
             merged
@@ -5842,13 +6025,11 @@ mod tests {
                 .contains(&"/tmp/assigned".to_string())
         );
         assert!(merged.filesystem.read.contains(&"/tmp/local".to_string()));
-        assert!(extends_platform_assigned("last", &["thin".into()]));
-        let merged = load_profile_over_assigned(
-            "last",
-            &["@platform".into(), "first".into()],
-            &assigned,
-            &policy,
-        )?;
+        assert!(extends_platform_assigned("last", &["thin".into()]).default);
+        let merged =
+            load_profile_over_assigned("last", &["@platform".into(), "first".into()], base)?
+                .0
+                .profile;
         assert_eq!(merged.binary.as_deref(), Some("/bin/last"));
         assert!(
             merged
@@ -5863,7 +6044,7 @@ mod tests {
             profiles_dir.join("first.json"),
             r#"{"groups":{"exclude":["tenant-required"]}}"#,
         )?;
-        let error = load_profile_over_assigned("project", &[], &assigned, &policy)
+        let error = load_profile_over_assigned("project", &[], base)
             .expect_err("cannot exclude a platform-required group");
         assert!(error.to_string().contains("Cannot exclude required groups"));
         assert!(error.to_string().contains("tenant-required"));

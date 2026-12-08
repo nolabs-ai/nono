@@ -125,14 +125,21 @@ fn cmd_init(args: ProfileInitArgs) -> Result<()> {
         }
     }
 
-    // A generated layer can be authored before a device is enrolled.
-    if let Some(ref base) = args.extends
-        && base != profile::PLATFORM_ASSIGNED_BASE
-        && !profile_exists(base)
-    {
-        return Err(NonoError::ProfileParse(extends_target_not_found_message(
-            base,
-        )));
+    // A generated layer can be authored before a device is enrolled, so a
+    // reserved platform base skips the local existence check. A malformed
+    // selector still fails here rather than at the next launch.
+    if let Some(ref base) = args.extends {
+        match profile::platform_base_selector(base) {
+            Some(selector) => {
+                selector?;
+            }
+            None if !profile_exists(base) => {
+                return Err(NonoError::ProfileParse(extends_target_not_found_message(
+                    base,
+                )));
+            }
+            None => {}
+        }
     }
 
     // Validate --groups against embedded policy
@@ -903,7 +910,7 @@ pub(crate) fn cmd_show(args: ProfileShowArgs) -> Result<()> {
         let workdir = std::env::current_dir().map_err(|e| {
             NonoError::ConfigParse(format!("cannot determine working directory: {e}"))
         })?;
-        let manifest = resolve_to_manifest(&profile, &workdir, assigned_policy)?;
+        let manifest = resolve_to_manifest(&profile, &workdir, assigned_policy.as_ref())?;
         let json = manifest.to_json()?;
         println!("{json}");
         return Ok(());
@@ -2562,7 +2569,7 @@ pub(crate) fn cmd_validate(args: ProfileValidateArgs) -> Result<()> {
         }
     };
     let deprecation_count = guard.finish();
-    let pol = policy_for_inspection(assigned_policy)?;
+    let pol = policy_for_inspection(assigned_policy.as_ref())?;
 
     if let Some(ref profile) = profile {
         // Step 2: Check group references
@@ -2742,7 +2749,7 @@ pub(crate) fn cmd_promote(args: ProfilePromoteArgs) -> Result<()> {
     let (resolved_profile, assigned_policy) = inspection.draft(raw_profile)?;
     validate_promote_profile(
         &resolved_profile,
-        policy_for_inspection(assigned_policy)?.as_ref(),
+        policy_for_inspection(assigned_policy.as_ref())?.as_ref(),
     )?;
 
     let target_exists = regular_file_exists(&target_path, "target profile")?;

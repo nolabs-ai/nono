@@ -130,7 +130,7 @@ pub(crate) fn run_why(args: WhyArgs) -> Result<()> {
 
     let inspection = profile::inspection::Inspection::default();
     let load_profile = |name: &str| {
-        if profile::extends_platform_assigned(name, &args.extends) {
+        if !profile::extends_platform_assigned(name, &args.extends).is_empty() {
             inspection.named(name, &args.extends)
         } else {
             profile::load_profile_with_extends(name, &args.extends).map(|profile| (profile, None))
@@ -171,7 +171,8 @@ pub(crate) fn run_why(args: WhyArgs) -> Result<()> {
             Some(WhyOp::Write) => AccessMode::Write,
             Some(WhyOp::ReadWrite) => AccessMode::ReadWrite,
         };
-        let result = query_profile_path_lexically(path, requested, &profile, assigned_policy);
+        let result =
+            query_profile_path_lexically(path, requested, &profile, assigned_policy.as_ref());
         if args.json {
             let json = serde_json::to_string_pretty(&result)
                 .map_err(|e| NonoError::ConfigParse(format!("JSON serialization failed: {e}")))?;

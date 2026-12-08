@@ -866,7 +866,7 @@ fn verify_attach_origin(
 }
 
 fn is_loopback(url: &Url) -> bool {
-    matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "::1"))
+    matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
 }
 
 fn fetch_sessions(console: &Url, token: &ApiCredential) -> Result<Vec<RemoteSession>> {

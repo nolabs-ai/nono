@@ -277,6 +277,84 @@ mod tests {
     }
 
     #[test]
+    fn advisory_layer_uses_selected_pack_groups_and_hooks() {
+        crate::test_env::with_isolated_config_home(|config_dir| {
+            let install = crate::test_env::write_fake_pack(
+                config_dir,
+                "example",
+                "local",
+                "local",
+                r#"{
+                    "groups": {"include": ["pack-read"]},
+                    "session_hooks": {"before":{"script":"$PACK_DIR/hooks/setup.sh"}}
+                }"#,
+                &[],
+                None,
+            );
+            let groups = serde_json::json!({
+                "pack-read":{"description":"Local group","allow":{"read":["/tmp/local-pack"]}}
+            });
+            std::fs::write(install.join("groups.json"), groups.to_string()).expect("pack groups");
+            let source = config_dir.join("layer.json");
+            let write_layer = |extends: &[&str]| {
+                std::fs::write(&source, serde_json::json!({"extends":extends}).to_string())
+                    .expect("layer profile");
+            };
+            let selected = source.to_str().expect("profile path");
+            let mut delivered = serde_json::json!({
+                "root": {
+                    "groups":{"include":["platform-required"]},
+                    "session_hooks":{"after":{"script":"platform-hook.sh"}}
+                },
+                "profiles": {},
+                "groups":{"platform-required":{"description":"Required Platform group","required":true}}
+            });
+            let parse = |value| parse_sources(&sources(value)).expect("delivered policy");
+            let (assigned, policy) = parse(delivered.clone());
+            write_layer(&["@platform", "example/local"]);
+            let merged =
+                super::super::load_profile_over_assigned(selected, &[], &assigned, &policy)
+                    .expect("local layer");
+            assert_eq!(merged.profile.packs, ["example/local"]);
+            assert!(merged.policy.groups.contains_key("pack-read"));
+            assert!(merged.policy.groups["platform-required"].required);
+            assert_eq!(
+                merged
+                    .profile
+                    .session_hooks
+                    .before
+                    .expect("local hook")
+                    .script,
+                install.join("hooks/setup.sh")
+            );
+            assert!(merged.profile.session_hooks.after.is_none());
+
+            delivered["groups"]["pack-read"] = groups["pack-read"].clone();
+            let (_, shared) = parse(delivered.clone());
+            assert!(
+                super::super::load_profile_over_assigned(selected, &[], &assigned, &shared).is_ok()
+            );
+            delivered["groups"]["pack-read"]["required"] = serde_json::json!(true);
+            let (_, conflicting) = parse(delivered);
+            assert!(
+                super::super::load_profile_over_assigned(selected, &[], &assigned, &conflicting)
+                    .expect_err("local pack must not replace a Platform group")
+                    .to_string()
+                    .contains("conflicts with another group")
+            );
+
+            write_layer(&["example/missing", "@platform"]);
+            assert!(super::super::extends_platform_assigned(selected, &[]));
+            assert!(
+                super::super::load_profile_over_assigned(selected, &[], &assigned, &policy)
+                    .expect_err("missing pack")
+                    .to_string()
+                    .contains("nono pull example/missing")
+            );
+        });
+    }
+
+    #[test]
     fn delivered_hooks_are_retained_in_sources_but_disabled_for_managed_launches() {
         let _lock = crate::test_env::ENV_LOCK.lock().expect("environment lock");
         let hooks = json!({"claude":{"event":"PreToolUse","matcher":"Bash","script":"hook.sh"}});

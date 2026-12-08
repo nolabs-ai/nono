@@ -63,11 +63,24 @@ self-contained sources and reject this device-specific reference.
   offline fallback, so an unreachable platform stops the session instead of
   silently dropping the base. Without `@platform`, an explicit local
   profile still replaces the assignment and keeps its offline fallback.
-* The layer cannot depend on packs, and its hooks stay inert, as for delivered
-  hooks. Advisory mode lets the layer widen as well as narrow the base, subject
-  to normal inheritance rules. In particular, delivered groups marked
-  `required: true` cannot be excluded, including through inherited local bases;
-  an attempted exclusion fails startup and names the required groups.
+* The layer can extend an installed registry pack, for example
+  `"extends": ["@platform", "nolabs-ai/pi"]`. Startup verifies local packs using
+  the usual pack verification rules. If a pack is missing, install it with
+  `nono pull` before retrying. Startup never installs a pack.
+* Only a selected local pack's session hooks use their normal local trust
+  rules. Its skills and plugins use the existing installation wiring. Hooks
+  and wiring included in the delivered bundle stay inactive, even when the
+  same pack is available locally.
+* The client loads group definitions from the selected local packs. Definitions
+  that conflict with an existing group fail startup. A matching definition
+  leaves the delivered group in place. Advisory layers can widen or narrow the
+  base under the usual inheritance rules. An exclusion of a delivered group
+  marked `required: true` fails startup and names the group.
+* The `platform_policy` audit event includes `local_profile` and, when there
+  are local packs, a `local_packs` array with each pack's name, installed
+  version and digest. The digest is SHA-256 over the ordered artifact inventory
+  in the local lockfile. These optional fields accompany the assigned profile
+  and revision.
 
 Mode is the strictest applicable subject, group or ancestor-unit assignment,
 resolved independently of profile precedence. Assignment mode and content come

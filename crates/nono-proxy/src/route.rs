@@ -366,7 +366,7 @@ impl RouteStore {
             }
 
             if let Some(oauth2) = &route.oauth2 {
-                crate::config::validate_oauth2_extra_params(&oauth2.extra_params).map_err(|e| {
+                crate::config::validate_oauth2_config(oauth2, &route.upstream).map_err(|e| {
                     ProxyError::Config(format!("route '{}': {}", normalized_prefix, e))
                 })?;
             }

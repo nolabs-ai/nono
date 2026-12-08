@@ -373,6 +373,14 @@ pub(crate) fn execute_supervised_runtime(ctx: SupervisedRuntimeContext<'_>) -> R
     let approval_backend: &dyn nono::ApprovalBackend =
         configured_approval_backend.as_deref().unwrap_or(fallback);
     let supervisor_session_id = build_supervisor_session_id(audit_state.as_ref());
+    let remote_control = session.policy.as_ref().and_then(|policy| {
+        crate::platform_session_control::SessionControl::prepare(
+            policy,
+            &short_session_id,
+            &supervisor_session_id,
+            command.first().map_or("agent", String::as_str),
+        )
+    });
     let supervisor_deny_paths = exec_strategy::supervisor_deny_paths(deny_paths);
     let supervisor_cfg = exec_strategy::SupervisorConfig {
         session_socket_auth,
@@ -384,6 +392,7 @@ pub(crate) fn execute_supervised_runtime(ctx: SupervisedRuntimeContext<'_>) -> R
             .filter(|_| concurrent_approvals)
             .map(Arc::clone),
         session_id: &supervisor_session_id,
+        remote_control: remote_control.as_ref(),
         attach_initial_client: !session.detached_start,
         detach_sequence: session.detach_sequence.as_deref(),
         caps,

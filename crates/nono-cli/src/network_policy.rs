@@ -430,6 +430,12 @@ fn is_loopback_domain(domain: &str) -> bool {
     let bracketed = domain
         .strip_prefix('[')
         .and_then(|rest| rest.split_once(']'))
+        .filter(|(_, after)| {
+            after.is_empty()
+                || after
+                    .strip_prefix(':')
+                    .is_some_and(|p| p.parse::<u16>().is_ok())
+        })
         .map(|(host, _after)| host);
     let host = match bracketed {
         Some(host) => host,
@@ -1542,6 +1548,16 @@ mod tests {
     #[test]
     fn test_is_loopback_domain_rejects_non_loopback_domain_with_port() {
         assert!(!is_loopback_domain("example.com:443"));
+    }
+
+    #[test]
+    fn test_is_loopback_domain_rejects_bracketed_host_with_trailing_garbage() {
+        assert!(!is_loopback_domain("[::1]evil"));
+    }
+
+    #[test]
+    fn test_is_loopback_domain_rejects_bracketed_host_with_invalid_port() {
+        assert!(!is_loopback_domain("[::1]:notaport"));
     }
 
     #[test]

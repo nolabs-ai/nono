@@ -403,7 +403,7 @@ fn loopback_http_proxy_port(value: &str) -> Option<u16> {
         return None;
     }
     let host = parsed.host_str()?;
-    if !matches!(host, "127.0.0.1" | "localhost" | "::1") {
+    if !matches!(host, "127.0.0.1" | "localhost" | "[::1]") {
         return None;
     }
     parsed.port()

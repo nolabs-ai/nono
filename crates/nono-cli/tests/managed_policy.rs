@@ -2103,6 +2103,7 @@ fn advisory_local_layer_extends_the_assigned_profile_and_fails_closed_offline() 
     assert_eq!(records.len(), 1);
     assert_eq!(records[0]["policy"]["policy_source"], "platform+local");
     assert_eq!(records[0]["policy"]["management_mode"], "advisory");
+    assert_eq!(records[0]["policy"]["local_profile"], "thin.json");
 
     // The layer never runs from a cache or without the platform assignment.
     client.platform.stop();
@@ -2377,7 +2378,7 @@ fn platform_base_requires_enrollment_and_advisory_assignment() {
 }
 
 #[test]
-fn advisory_local_layer_disables_local_hooks_and_rejects_packs() {
+fn advisory_local_layer_disables_plain_profile_hooks_and_refuses_missing_packs() {
     let client = Client::new(Some(static_profile()));
     let hook = client.test.root().join("hook.sh");
     let marker = client.test.root().join("HOOK_EXECUTED");
@@ -2401,17 +2402,19 @@ fn advisory_local_layer_disables_local_hooks_and_rejects_packs() {
     );
     assert!(!marker.exists());
 
-    client.test.write_profile(
-        "thin",
+    for profile in [
         r#"{"extends":"@platform","packs":["acme/missing"]}"#,
-    );
-    let output = local_layer_command(&client.test, "thin")
-        .args(["--", "/bin/echo", "MUST_NOT_RUN"])
-        .output()
-        .expect("run");
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot depend on packs"));
-    assert!(!String::from_utf8_lossy(&output.stdout).contains("MUST_NOT_RUN"));
+        r#"{"extends":["acme/missing","@platform"]}"#,
+    ] {
+        client.test.write_profile("thin", profile);
+        let output = local_layer_command(&client.test, "thin")
+            .args(["--", "/bin/echo", "MUST_NOT_RUN"])
+            .output()
+            .expect("run");
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("nono pull acme/missing"));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("MUST_NOT_RUN"));
+    }
 }
 
 #[test]

@@ -963,7 +963,7 @@ fn validate_capture_url(
     let parsed = url::Url::parse(url).map_err(|err| format!("Invalid URL: {err}"))?;
     let scheme = parsed.scheme();
     let host = parsed.host_str().unwrap_or("");
-    let is_localhost = matches!(host, "localhost" | "127.0.0.1" | "::1");
+    let is_localhost = matches!(host, "localhost" | "127.0.0.1" | "[::1]");
     if is_localhost {
         if scheme != "http" && scheme != "https" {
             return Err(format!(

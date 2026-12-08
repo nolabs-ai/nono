@@ -76,6 +76,15 @@ pub(crate) fn enforce_for_active_profile(
     Ok(())
 }
 
+pub(crate) fn enforce_for_resolved_packs(packs: &[String], silent: bool) -> Result<()> {
+    for target in OFFICIAL_PACK_STATUS_TARGETS {
+        if packs.contains(&target.key()) {
+            enforce_official_pack_status(*target, silent)?;
+        }
+    }
+    Ok(())
+}
+
 fn enforce_official_pack_status(target: OfficialPackStatusTarget, silent: bool) -> Result<()> {
     let lockfile = package::read_lockfile()?;
     let key = target.key();

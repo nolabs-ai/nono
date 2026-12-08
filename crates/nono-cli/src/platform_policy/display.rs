@@ -60,6 +60,24 @@ pub(crate) fn session_summary(session: &PolicySession) -> String {
         "Local profiles"
     };
     text.push_str(&summary_row("Source", source));
+    if let Some(selector) = &session.selected_selector {
+        text.push_str(&summary_row(
+            "Selected",
+            &safe_text(&format!("@platform/{selector}")),
+        ));
+    }
+    if let Some(profile) = &session.local_profile {
+        text.push_str(&summary_row("Local profile", &safe_text(profile)));
+    }
+    if !session.local_packs.is_empty() {
+        let packs = session
+            .local_packs
+            .iter()
+            .map(|pack| format!("{} · {}", safe_text(&pack.name), safe_text(&pack.version)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        text.push_str(&summary_row("Local packs", &packs));
+    }
     if !session.overrides.is_empty() {
         let overrides = session
             .overrides
@@ -163,6 +181,19 @@ fn assignment_rows(policy: &AssignmentClaims) -> String {
         None => "Local profiles".into(),
     };
     text.push_str(&summary_row("Policy", &profile));
+    // Selection is advisory-only; an enforced device is offered nothing.
+    if policy.management_mode == "advisory" && !policy.offered.is_empty() {
+        let offers = policy
+            .offered
+            .iter()
+            .map(|offer| safe_text(&offer.selector))
+            .collect::<Vec<_>>()
+            .join(", ");
+        text.push_str(&summary_row(
+            "Alternatives",
+            &format!("{offers} · extend \"@platform/<selector>\""),
+        ));
+    }
     if policy.policy.is_none()
         && let Some(name) = assigned_name(policy)
     {
@@ -290,7 +321,10 @@ mod tests {
             assigned_revision: Some(2),
             assigned_digest: None,
             policy_source: "platform".into(),
+            selected_selector: None,
             effective_profile_digest: None,
+            local_profile: None,
+            local_packs: Vec::new(),
             overrides: vec!["block-net".into()],
             override_sources: Default::default(),
         };

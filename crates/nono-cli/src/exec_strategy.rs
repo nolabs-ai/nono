@@ -381,6 +381,7 @@ pub struct SupervisorConfig<'a> {
     pub concurrent_approval_backend: Option<Arc<dyn ApprovalBackend>>,
     /// Session identifier used for audit correlation.
     pub session_id: &'a str,
+    pub(crate) remote_control: Option<&'a crate::platform_session_control::SessionControl>,
     /// Whether the launching terminal should be attached immediately.
     pub attach_initial_client: bool,
     /// Configured in-band PTY detach sequence.
@@ -957,6 +958,11 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
     // PTY pair is prepared by the caller so sessions can be detached and
     // reattached independently of capability elevation.
     let pty_slave_fd = pty_pair.as_ref().map(|p| p.slave.as_raw_fd());
+    let isolate_headless_process_group = pty_slave_fd.is_none()
+        && supervisor.is_some_and(|config| config.remote_control.is_some())
+        && !std::io::IsTerminal::is_terminal(&std::io::stdin())
+        && !std::io::IsTerminal::is_terminal(&std::io::stdout())
+        && !std::io::IsTerminal::is_terminal(&std::io::stderr());
 
     // Compute child's FD keep list: PTY slave (if elevation) + supervisor socket fd
     let mut child_keep_fds: Vec<i32> = Vec::new();
@@ -1009,6 +1015,7 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                 cwd: &current_dir_c,
                 supervisor_fd: child_sock_fd,
                 pty_slave: pty_slave_fd,
+                isolate_process_group: isolate_headless_process_group,
                 resource_procs: resource_procs_fd,
                 #[cfg(test)]
                 fault: clone_files::Fault::None,
@@ -1102,6 +1109,9 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
             // SAFETY: We are in the child after fork, slave_fd is valid.
             if let Some(slave_fd) = pty_slave_fd {
                 unsafe { crate::pty_proxy::setup_child_pty(slave_fd) };
+            } else if isolate_headless_process_group && unsafe { libc::setpgid(0, 0) } < 0 {
+                // In the child before sandboxing, with no resources to unwind.
+                unsafe { libc::_exit(126) };
             }
 
             // Resource cgroup self-attach: before sandboxing or exec'ing, the child
@@ -1592,6 +1602,9 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
             // Set up signal forwarding.
             setup_signal_forwarding(child, pty_proxy.as_ref().map(|p| p.poll_fds().0));
             let _signal_forwarding_guard = SignalForwardingGuard;
+            let session_check_in = supervisor
+                .and_then(|config| config.remote_control)
+                .and_then(crate::platform_session_control::SessionControl::start);
 
             // NOTE: peer_pid() is NOT called here. For socketpair() created
             // before fork, LOCAL_PEERPID/SO_PEERCRED return the parent's own PID
@@ -1693,6 +1706,7 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                     (status, Vec::new(), Vec::new(), Vec::new())
                 };
 
+            drop(session_check_in);
             drop(relay_registration);
 
             // Close the attach listener immediately so no new attach
@@ -2680,6 +2694,26 @@ fn handle_pty_capture(pty: Option<&mut crate::pty_proxy::PtyProxy>, child: Pid) 
     let _ = signal::kill(child, Signal::SIGKILL);
 }
 
+fn apply_platform_stop(
+    config: &SupervisorConfig<'_>,
+    child: Pid,
+    pty: Option<&crate::pty_proxy::PtyProxy>,
+) {
+    if config
+        .remote_control
+        .is_some_and(|control| control.take_stop())
+    {
+        print_terminal_safe_stderr("[nono] Platform administrator ended this session.");
+        // Only use process identities owned by this supervisor. The stop
+        // reply does not contain a PID or signal.
+        if let Some(group) = pty.and_then(|proxy| nix::unistd::tcgetpgrp(proxy.master_fd()).ok()) {
+            let _ = signal::killpg(group, Signal::SIGKILL);
+        }
+        let _ = signal::killpg(child, Signal::SIGKILL);
+        let _ = signal::kill(child, Signal::SIGKILL);
+    }
+}
+
 fn handle_pty_suspension(pty: Option<&mut crate::pty_proxy::PtyProxy>, child: Pid) {
     let pty = match pty {
         Some(p) => p,
@@ -2884,6 +2918,7 @@ fn run_supervisor_loop(
     let mut stopped_pty: Option<&mut crate::pty_proxy::PtyProxy> = None;
 
     loop {
+        apply_platform_stop(config, child, pty.as_deref().or(stopped_pty.as_deref()));
         let (pty_master, pty_client, pty_attach, pty_resize) =
             pty.as_ref().map_or((-1, -1, -1, -1), |p| p.poll_fds());
         let mut pfds = [
@@ -3257,6 +3292,7 @@ fn run_supervisor_loop_inner(
     let mut stopped_pty: Option<&mut crate::pty_proxy::PtyProxy> = None;
 
     loop {
+        apply_platform_stop(config, child, pty.as_deref().or(stopped_pty.as_deref()));
         loop_timer.iterations += 1;
         let mut pfds: Vec<libc::pollfd> = vec![libc::pollfd {
             fd: if sock_fd_active { sock_fd } else { -1 },
@@ -4369,7 +4405,7 @@ fn validate_url(url: &str, config: &SupervisorConfig<'_>) -> std::result::Result
     let host = parsed.host_str().unwrap_or("");
 
     // Check localhost first
-    let is_localhost = host == "localhost" || host == "127.0.0.1" || host == "::1";
+    let is_localhost = host == "localhost" || host == "127.0.0.1" || host == "[::1]";
     if is_localhost {
         if scheme != "http" && scheme != "https" {
             return Err(UrlDenial::LocalhostBadScheme {
@@ -5971,6 +6007,7 @@ mod tests {
             approval_backend: &backend,
             concurrent_approval_backend: None,
             session_id: "test-session",
+            remote_control: None,
             attach_initial_client: false,
             detach_sequence: None,
             caps: &nono::CapabilitySet::default(),
@@ -6105,6 +6142,7 @@ mod tests {
             approval_backend: &backend,
             concurrent_approval_backend: None,
             session_id: "test-proxy-v4",
+            remote_control: None,
             attach_initial_client: false,
             detach_sequence: None,
             caps: &nono::CapabilitySet::default(),
@@ -6205,6 +6243,7 @@ mod tests {
             approval_backend: &TestDenyBackend,
             concurrent_approval_backend: None,
             session_id: "test",
+            remote_control: None,
             attach_initial_client: false,
             detach_sequence: None,
             caps,
@@ -6336,6 +6375,7 @@ mod tests {
             approval_backend: &backend,
             concurrent_approval_backend: None,
             session_id: "test",
+            remote_control: None,
             attach_initial_client: false,
             detach_sequence: None,
             caps: &nono::CapabilitySet::default(),
@@ -6396,6 +6436,7 @@ mod tests {
             approval_backend: &backend,
             concurrent_approval_backend: None,
             session_id: "test",
+            remote_control: None,
             attach_initial_client: false,
             detach_sequence: None,
             caps: &nono::CapabilitySet::default(),
@@ -6472,6 +6513,7 @@ mod tests {
             approval_backend: &backend,
             concurrent_approval_backend: None,
             session_id: "test",
+            remote_control: None,
             attach_initial_client: false,
             detach_sequence: None,
             caps: &nono::CapabilitySet::default(),
@@ -6509,6 +6551,7 @@ mod tests {
             approval_backend: &backend,
             concurrent_approval_backend: None,
             session_id: "test",
+            remote_control: None,
             attach_initial_client: false,
             detach_sequence: None,
             caps: &nono::CapabilitySet::default(),
@@ -6565,6 +6608,7 @@ mod tests {
             approval_backend: &backend,
             concurrent_approval_backend: None,
             session_id: "test",
+            remote_control: None,
             attach_initial_client: false,
             detach_sequence: None,
             caps: &nono::CapabilitySet::default(),
@@ -6726,6 +6770,7 @@ mod tests {
             approval_backend: &backend,
             concurrent_approval_backend: None,
             session_id: "test",
+            remote_control: None,
             attach_initial_client: false,
             detach_sequence: None,
             caps: &nono::CapabilitySet::default(),
@@ -6791,6 +6836,7 @@ mod tests {
             approval_backend: &backend,
             concurrent_approval_backend: None,
             session_id: "test",
+            remote_control: None,
             attach_initial_client: false,
             detach_sequence: None,
             caps: &nono::CapabilitySet::default(),
@@ -6845,6 +6891,7 @@ mod tests {
             approval_backend: &backend,
             concurrent_approval_backend: None,
             session_id: "test",
+            remote_control: None,
             attach_initial_client: false,
             detach_sequence: None,
             caps: &nono::CapabilitySet::default(),
@@ -6876,29 +6923,12 @@ mod tests {
             tool_sandbox_runtime: None,
         };
 
-        // The url crate's host_str() returns "::1" without brackets for IPv6.
-        // Verify that the validate_url function recognizes IPv6 loopback.
-        let parsed = url::Url::parse("http://[::1]:8080/callback").expect("parse URL");
-        let host = parsed.host_str().unwrap_or("");
-
-        // If the url crate returns brackets, the is_localhost check won't match.
-        // Adapt the assertion based on actual crate behavior.
-        if host == "::1" {
-            let result = validate_url("http://[::1]:8080/callback", &config);
-            assert!(
-                result.is_ok(),
-                "IPv6 localhost should be allowed when allow_localhost is true: {result:?}"
-            );
-        } else {
-            // url crate returns bracketed form — IPv6 localhost is currently not
-            // recognized. This is a known gap: the code at line ~2865 only checks
-            // for "::1" without brackets.
-            let result = validate_url("http://[::1]:8080/callback", &config);
-            assert!(
-                result.is_err(),
-                "IPv6 localhost not yet supported (brackets in host_str)"
-            );
-        }
+        // url::Url::host_str() returns IPv6 hosts with brackets.
+        let result = validate_url("http://[::1]:8080/callback", &config);
+        assert!(
+            result.is_ok(),
+            "IPv6 localhost should be allowed when allow_localhost is true: {result:?}"
+        );
 
         // 127.0.0.1 always works regardless
         let result = validate_url("http://127.0.0.1:8080/callback", &config);
@@ -6918,6 +6948,7 @@ mod tests {
             approval_backend: &backend,
             concurrent_approval_backend: None,
             session_id: "test",
+            remote_control: None,
             attach_initial_client: false,
             detach_sequence: None,
             caps: &nono::CapabilitySet::default(),

@@ -1,5 +1,13 @@
 # Managed policy delivery v2
 
+The wire protocol is at version 3. Version 3 adds the selectable profiles
+described under [local layer over the assigned profile](#local-layer-over-the-assigned-profile-advisory-only)
+and changes nothing else: every struct denies unknown fields, so a version is
+never half-understood. A protocol 2 client receives protocol 2 claims and a
+protocol 2 server refuses a protocol 3 request, so platform and clients deploy
+together. A client that speaks version 3 discards any cached version 2
+assignment and refreshes.
+
 Every enrolled `nono run`, `nono shell` or `nono wrap` startup discovers its
 effective assignment through the enrollment-authenticated platform connection.
 Assigned content is always a self-contained [nono Bundle v1](nono-bundle-v1.md).
@@ -27,9 +35,16 @@ A changed key requires re-enrollment; rotation remains separate work.
 
 ### Local layer over the assigned profile (advisory only)
 
-A local profile may list the reserved base `@platform` in `extends`
-(or pass `--extends @platform`) and select it with `--profile`. The
-profile is then merged over the verified assigned profile with the normal
+A local profile may list a reserved platform base in `extends` (or pass
+`--extends`) and select it with `--profile`. There are two:
+
+* `@platform`, the assignment's own profile.
+* `@platform/<selector>`, one of the alternatives the assignment offers. A
+  selector is 1-63 characters of lowercase letters, digits, `.`, `_` or `-`,
+  starting with a letter or digit. `/` is excluded because `@platform/<selector>`
+  is parsed by splitting on the first slash.
+
+The profile is then merged over the verified assigned profile with the normal
 `extends` rules, so the platform policy is the base and the local profile is a
 thin layer on top. The session runs as a managed session using the delivered
 group policy; startup reports `Source: Platform + local layer` and records
@@ -51,23 +66,72 @@ bases precede the profile's declared bases. A local base may itself extend
 settings, including `binary` and `command_args`, keep their normal meaning.
 
 Profile inspection and draft promotion use a fresh verified advisory assignment
-when inheritance reaches `@platform`. Policy bundle exports require
-self-contained sources and reject this device-specific reference.
+when inheritance reaches a platform base, refreshing each base at most once per
+command. Policy bundle exports require self-contained sources and reject every
+device-specific reference, `@platform/<selector>` included. `nono profile init
+--extends` accepts a platform base before the device knows what it is offered,
+so a layer can be authored offline.
+
+#### Selectable profiles
+
+Teams that run several agents side by side need a profile per agent under one
+assignment. An assignment may publish alternatives, each under a lowercase
+selector, and a launch picks one with `@platform/<selector>`.
+
+Selection is advisory-only. An enforced device has exactly one policy source and
+is offered nothing. Alternatives come from whichever assignment layer won
+resolution and are never merged across layers; an offered profile that no longer
+resolves is left out rather than failing the launch.
+
+Startup resolves the bases a local profile reaches before the refresh, through a
+stub loader over local files that performs no network request and installs no
+packages, and names them in the request. The response delivers only those, so an
+assignment does not export and sign every alternative on a path that runs at each
+launch. A selector the device is not offered fails startup before the command
+runs and names the alternatives it does offer.
+
+`nono platform status` lists the selectors a device may pick. A session that ran
+an alternative records `selected_selector`; its absence means the session ran the
+assignment's own profile. The session's `assigned_profile`, `assigned_name`,
+`assigned_revision` and `assigned_digest` always describe the profile the session
+actually ran, so a selected session reports that profile and its revision rather
+than the assignment's default.
 
 * `@` is a reserved namespace for built-in bases and cannot be a profile name;
-  `@platform` is the only one defined, and any other `@` name is an error.
+  `@platform` and `@platform/<selector>` are the only ones defined, and any
+  other `@` name is an error. A malformed selector is also an error, and is
+  refused locally without a request to the platform.
+* One inheritance graph resolves one platform base. The delivered group policy
+  that governs the layer, including groups marked `required`, comes from that
+  one bundle, so a graph reaching both `@platform` and an alternative, or two
+  alternatives, fails startup rather than keeping whichever resolved last.
 * Advisory mode only. An unenrolled client, a missing assignment or `audit_only`
   cannot resolve the reserved name. `enforced` rejects local profile selection
   before consulting local files. These cases fail startup with an error.
-* It needs this launch's fresh verified assignment. There is no cache or
+* It needs this launch's fresh verified assignment, and that holds for every
+  selectable profile as well as for the assignment's own. There is no cache or
   offline fallback, so an unreachable platform stops the session instead of
-  silently dropping the base. Without `@platform`, an explicit local
-  profile still replaces the assignment and keeps its offline fallback.
-* The layer cannot depend on packs, and its hooks stay inert, as for delivered
-  hooks. Advisory mode lets the layer widen as well as narrow the base, subject
-  to normal inheritance rules. In particular, delivered groups marked
-  `required: true` cannot be excluded, including through inherited local bases;
-  an attempted exclusion fails startup and names the required groups.
+  silently dropping the base. Selected bundles are never written to the policy
+  cache. Without a platform base, an explicit local profile still replaces the
+  assignment and keeps its offline fallback.
+* The layer can extend an installed registry pack, for example
+  `"extends": ["@platform", "nolabs-ai/pi"]`. Startup verifies local packs using
+  the usual pack verification rules. If a pack is missing, install it with
+  `nono pull` before retrying. Startup never installs a pack.
+* Only a selected local pack's session hooks use their normal local trust
+  rules. Its skills and plugins use the existing installation wiring. Hooks
+  and wiring included in the delivered bundle stay inactive, even when the
+  same pack is available locally.
+* The client loads group definitions from the selected local packs. Definitions
+  that conflict with an existing group fail startup. A matching definition
+  leaves the delivered group in place. Advisory layers can widen or narrow the
+  base under the usual inheritance rules. An exclusion of a delivered group
+  marked `required: true` fails startup and names the group.
+* The `platform_policy` audit event includes `local_profile` and, when there
+  are local packs, a `local_packs` array with each pack's name, installed
+  version and digest. The digest is SHA-256 over the ordered artifact inventory
+  in the local lockfile. These optional fields accompany the assigned profile
+  and revision.
 
 Mode is the strictest applicable subject, group or ancestor-unit assignment,
 resolved independently of profile precedence. Assignment mode and content come
@@ -89,11 +153,23 @@ A locally recorded revocation blocks session startup, including explicit local
 profile overrides. Revoked enrollment is not treated as an unenrolled device;
 an operator must restore enrollment eligibility before login can reactivate it.
 
-`POST /api/v1/policy/refresh` accepts only body `protocol_version: "2"`, with
-client `platform`, `home` and `workdir`. The enrolled request-authentication
-protocol and HTTP path remain v1. The response binds tenant, subject, request ID,
-issuance time, mode, resolution provenance and assignment identity to the bundle
-reference. Freshness is checked within five minutes of the request.
+A client sends `POST /api/v1/policy/refresh` with body `protocol_version: "3"`,
+client `platform`, `home` and `workdir`, and `select`: the selectors this launch
+resolved, at most 16, each a valid selector. A platform may keep answering
+`protocol_version: "2"` requests from older clients with protocol 2 claims; such
+a request cannot carry `select` and is refused if it does. The enrolled request-authentication protocol and HTTP path remain v1.
+The response binds tenant, subject, request ID, issuance time, mode, resolution
+provenance and assignment identity to the bundle reference. Freshness is checked
+within five minutes of the request.
+
+The signed claims carry `offered`, every profile the device may select, as
+selector, profile ID and revision; it is metadata, with no bundle of its own. The
+claims also carry `selected`, one entry per requested selector, each a full
+assignment. The file bytes for those travel beside the claims in `bundles`, keyed
+by selector, and each is bound by its own entry's `content_digest` exactly as the
+default bundle is. A bundle for a selector the claims did not select is refused,
+as is a repeated or invalid selector. An enforced assignment carries neither
+list.
 
 The platform invokes `nono profile show <private-profile-file> --format bundle`
 to collect and validate policy dependencies. Clients resolve only the source

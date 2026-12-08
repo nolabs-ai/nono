@@ -114,6 +114,75 @@ fn install_profile_hooks(_profile_name: Option<&str>, profile: &profile::Profile
 /// 2. Verify artifact SHA-256 digests against the lockfile
 /// 3. Re-verify Sigstore bundles from the stored `.nono-trust.bundle` file
 fn verify_profile_packs(packs: &[String], profile: &profile::Profile) -> crate::Result<()> {
+    let lockfile = if packs.is_empty() {
+        package::Lockfile::default()
+    } else {
+        package::read_lockfile()?
+    };
+    verify_profile_packs_with_lock(packs, profile, &lockfile, false)
+}
+
+pub(crate) fn verify_advisory_packs(
+    profile: &profile::Profile,
+    dry_run: bool,
+    silent: bool,
+) -> crate::Result<Vec<crate::platform_policy::LocalPack>> {
+    if profile.packs.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let lockfile = package::read_lockfile()?;
+    let mut identities = Vec::new();
+    for key in &profile.packs {
+        let package_ref = package::parse_package_ref(key)?;
+        let installed = package::package_install_dir(&package_ref.namespace, &package_ref.name)?;
+        if !installed.is_dir() {
+            return Err(missing_advisory_pack(key));
+        }
+        let locked =
+            lockfile
+                .packages
+                .get(key)
+                .ok_or_else(|| nono::NonoError::PackageVerification {
+                    package: key.clone(),
+                    reason: format!("no lockfile entry; reinstall with: nono pull {key} --force"),
+                })?;
+        if installed.join("groups.json").is_file() && !locked.artifacts.contains_key("groups.json")
+        {
+            return Err(nono::NonoError::PackageVerification {
+                package: key.clone(),
+                reason: format!(
+                    "groups.json is not in the lockfile; reinstall with: nono pull {key} --force"
+                ),
+            });
+        }
+        let artifacts = serde_json::to_vec(&locked.artifacts)
+            .map_err(|error| nono::NonoError::ConfigParse(error.to_string()))?;
+        identities.push(crate::platform_policy::LocalPack {
+            name: key.clone(),
+            version: locked.version.clone(),
+            digest: format!("sha256:{}", crate::platform_client::sha256_hex(&artifacts)),
+        });
+    }
+    if !dry_run {
+        crate::package_status::enforce_for_resolved_packs(&profile.packs, silent)?;
+        verify_profile_packs_with_lock(&profile.packs, profile, &lockfile, true)?;
+    }
+    Ok(identities)
+}
+
+fn missing_advisory_pack(key: &str) -> nono::NonoError {
+    nono::NonoError::ActionRequired(format!(
+        "local pack '{key}' is not installed; install it with: nono pull {key}"
+    ))
+}
+
+fn verify_profile_packs_with_lock(
+    packs: &[String],
+    profile: &profile::Profile,
+    lockfile: &package::Lockfile,
+    require_installed: bool,
+) -> crate::Result<()> {
     if let Some(hook) = [&profile.session_hooks.before, &profile.session_hooks.after]
         .into_iter()
         .flatten()
@@ -135,8 +204,6 @@ fn verify_profile_packs(packs: &[String], profile: &profile::Profile) -> crate::
         return Ok(());
     }
 
-    let lockfile = package::read_lockfile()?;
-
     for pack_ref in packs {
         let parts: Vec<&str> = pack_ref.splitn(2, '/').collect();
         if parts.len() != 2 {
@@ -149,6 +216,9 @@ fn verify_profile_packs(packs: &[String], profile: &profile::Profile) -> crate::
 
         let install_dir = package::package_install_dir(namespace, name)?;
         if !install_dir.exists() {
+            if require_installed {
+                return Err(missing_advisory_pack(pack_ref));
+            }
             tracing::warn!(
                 "Pack '{}' declared by profile but not installed. \
                  Install it with: nono pull {}",

@@ -29,10 +29,28 @@ pub(crate) struct PolicySession {
     pub assigned_revision: Option<i64>,
     pub assigned_digest: Option<String>,
     pub policy_source: String,
+    /// The `@platform/<selector>` this session layered over, when it ran one of
+    /// the alternatives its assignment offers. Absent means the session ran the
+    /// assignment's own profile; the platform renders this on the device detail
+    /// and on the audit event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_selector: Option<String>,
     pub effective_profile_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_packs: Vec<LocalPack>,
     pub overrides: Vec<String>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub override_sources: inputs::PolicyInputs,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct LocalPack {
+    pub name: String,
+    pub version: String,
+    /// SHA-256 of the ordered installed artifact inventory from the lockfile.
+    pub digest: String,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -201,6 +219,10 @@ fn validate_root(root: &PolicyTrustRoot) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn pinned_trust_root(state: &PlatformState) -> Result<Option<PolicyTrustRoot>> {
+    Ok(load(state)?.trust_root)
+}
+
 pub(crate) fn pin_enrollment_key(
     state: &PlatformState,
     root: Option<PolicyTrustRoot>,
@@ -249,7 +271,7 @@ fn verify(
     let invalid = |reason: &str| NonoError::ConfigParse(reason.into());
     if claims.protocol_version != PROTOCOL {
         return Err(invalid(
-            "platform assignment uses an unsupported delivery protocol; expected v2",
+            "platform assignment uses an unsupported delivery protocol; expected v3",
         ));
     }
     if claims.tenant_id != state.tenant_id {
@@ -294,6 +316,47 @@ fn verify(
     if let Some(policy) = &claims.policy {
         policy_sources(policy, root)?;
     }
+    // Selectable alternatives. `offered` is metadata the device displays and
+    // names in diagnostics; `selected` carries one assignment per selector this
+    // request asked for, each bound by its own entry's `content_digest` exactly
+    // as the default bundle is bound above.
+    if claims
+        .offered
+        .iter()
+        .map(|offer| &offer.selector)
+        .chain(claims.selected.iter().map(|entry| &entry.selector))
+        .any(|selector| !valid_selector(selector))
+    {
+        return Err(invalid(
+            "platform assignment names an invalid profile selector",
+        ));
+    }
+    let mut selectors = std::collections::BTreeSet::new();
+    if !claims
+        .selected
+        .iter()
+        .all(|entry| selectors.insert(entry.selector.as_str()))
+    {
+        return Err(invalid("platform assignment repeats a profile selector"));
+    }
+    if response
+        .bundles
+        .keys()
+        .any(|selector| !selectors.contains(selector.as_str()))
+    {
+        return Err(invalid("unexpected file bundle"));
+    }
+    for entry in &mut claims.selected {
+        entry.policy.bundle = response.bundles.get(&entry.selector).cloned();
+    }
+    for entry in &claims.selected {
+        // A cached response keeps no selected file bytes, so an entry may be
+        // unhydrated here. It then fails closed where it would be used: a
+        // selected profile is only ever served from this launch's refresh.
+        if entry.policy.bundle.is_some() {
+            policy_sources(&entry.policy, root)?;
+        }
+    }
     Ok(claims)
 }
 
@@ -332,6 +395,32 @@ fn request<T: serde::de::DeserializeOwned>(
         .map_err(|error| RefreshFailure::Unavailable(error.to_string()))?;
     tracing::debug!(endpoint = path, request_id = %id, status = response.status().as_u16(), "Received platform policy response");
     if !response.status().is_success() {
+        if path == REFRESH_PATH && response.status().as_u16() == 403 {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct PolicyErrorResponse {
+                #[serde(rename = "error")]
+                _error: String,
+                message: String,
+            }
+
+            let blocked = response
+                .body_mut()
+                .with_config()
+                .limit(4096)
+                .read_to_vec()
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<PolicyErrorResponse>(&bytes).ok())
+                .is_some_and(|error| {
+                    error.message
+                        == "forbidden: New session launches are blocked by a Platform administrator."
+                });
+            if blocked {
+                return Err(RefreshFailure::Invalid(
+                    "New session launches are blocked by a Platform administrator.".into(),
+                ));
+            }
+        }
         let mut message = format!(
             "policy endpoint {method} {url} returned HTTP {}",
             response.status()
@@ -367,6 +456,7 @@ fn request<T: serde::de::DeserializeOwned>(
 fn refresh_inner(
     state: &PlatformState,
     repair: bool,
+    select: &std::collections::BTreeSet<String>,
 ) -> std::result::Result<Option<AssignmentClaims>, RefreshFailure> {
     let mut cache = if repair {
         load_record(state)?
@@ -380,6 +470,11 @@ fn refresh_inner(
         cache.trust_root = Some(root);
         platform_client::write_json_secure(&state_path(state)?, &cache)?;
     }
+    if select.len() > MAX_SELECTORS {
+        return Err(RefreshFailure::Invalid(format!(
+            "a launch may extend at most {MAX_SELECTORS} platform profiles"
+        )));
+    }
     let context = PolicyRefreshRequest {
         protocol_version: PROTOCOL.into(),
         platform: std::env::consts::OS.into(),
@@ -388,6 +483,7 @@ fn refresh_inner(
             .map_err(|error| RefreshFailure::Invalid(error.to_string()))?
             .to_string_lossy()
             .into_owned(),
+        select: select.iter().cloned().collect(),
     };
     let body =
         serde_json::to_vec(&context).map_err(|error| RefreshFailure::Invalid(error.to_string()))?;
@@ -430,6 +526,10 @@ fn refresh_inner(
         bundle.signature = stored.signature;
         bundle.files.clear();
     }
+    // Selected bundles are never cached. They serve the launch that asked for
+    // them and nothing else, so there is no offline copy to fall back to and
+    // the cached response keeps its existing shape.
+    response.bundles.clear();
     // Keep the last verified mode outside the disposable bundle cache.
     platform_client::remember_policy_mode(state, &claims.management_mode)?;
     cache.response = Some(response);
@@ -438,27 +538,89 @@ fn refresh_inner(
 }
 
 pub(crate) fn refresh(state: &PlatformState) -> Result<Option<AssignmentClaims>> {
-    refresh_inner(state, true).map_err(RefreshFailure::error)
+    refresh_inner(state, true, &Default::default()).map_err(RefreshFailure::error)
 }
 
-pub(crate) fn load_advisory_base() -> Result<profile::bundle::ManagedProfile> {
+/// Resolve one reserved platform base for profile inspection. `selector` is
+/// `None` for `@platform` itself and `Some(..)` for an offered alternative.
+pub(crate) fn load_advisory_base(
+    selector: Option<&str>,
+) -> Result<profile::bundle::ManagedProfile> {
+    let base = safe_base(selector);
     let Some(state) = platform_client::load_policy_state()? else {
-        return Err(NonoError::ProfileInheritance(
-            "'@platform' requires an enrolled device with a fresh advisory assignment".into(),
-        ));
+        return Err(NonoError::ProfileInheritance(format!(
+            "'{base}' requires an enrolled device with a fresh advisory assignment"
+        )));
     };
-    let claims = refresh_inner(&state, false).map_err(RefreshFailure::error)?;
-    let assignment = claims
-        .as_ref()
+    let select = selector
+        .map(|selector| std::collections::BTreeSet::from([selector.to_owned()]))
+        .unwrap_or_default();
+    let claims = refresh_inner(&state, false, &select)
+        .map_err(RefreshFailure::error)?
         .filter(|claims| claims.management_mode == "advisory")
-        .and_then(|claims| claims.policy.as_ref())
         .ok_or_else(|| {
-            NonoError::ProfileInheritance(
-                "'@platform' requires advisory mode and a fresh verified platform assignment"
-                    .into(),
-            )
+            NonoError::ProfileInheritance(format!(
+                "'{base}' requires advisory mode and a fresh verified platform assignment"
+            ))
         })?;
-    load_assigned_base(&state, assignment)
+    load_platform_base(&state, &claims, selector)
+}
+
+/// Spell a reserved platform base for a terminal. The selector reaches here
+/// from a local profile, which is untrusted input like any agent-written file.
+fn safe_base(selector: Option<&str>) -> String {
+    crate::terminal_approval::sanitize_for_terminal(&profile::platform_base_name(selector))
+}
+
+/// Resolve the reserved platform base `selector` names against this launch's
+/// verified claims. The default is the assignment's own profile; an alternative
+/// must be one the device is offered and this request selected, so a selector
+/// the device cannot have fails before the command runs.
+fn load_platform_base(
+    state: &PlatformState,
+    claims: &AssignmentClaims,
+    selector: Option<&str>,
+) -> Result<profile::bundle::ManagedProfile> {
+    let base = safe_base(selector);
+    let assignment = match selector {
+        None => claims.policy.as_ref().ok_or_else(|| {
+            NonoError::ProfileInheritance(format!(
+                "'{base}' requires advisory mode and a fresh verified platform assignment"
+            ))
+        })?,
+        Some(selector) => claims
+            .selected
+            .iter()
+            .find(|entry| entry.selector == selector)
+            .map(|entry| &entry.policy)
+            .ok_or_else(|| NonoError::ActionRequired(unavailable_base(claims, &base)))?,
+    };
+    if assignment.bundle.is_none() {
+        return Err(NonoError::ProfileInheritance(format!(
+            "'{base}' requires this launch's fresh verified platform assignment"
+        )));
+    }
+    load_assigned_base(state, assignment)
+}
+
+/// Name the alternatives this device is offered when the selected one is not
+/// among them. The names come from the platform, so they are sanitised too.
+fn unavailable_base(claims: &AssignmentClaims, base: &str) -> String {
+    let offered = claims
+        .offered
+        .iter()
+        .map(|offer| format!("'{}'", safe_base(Some(&offer.selector))))
+        .collect::<Vec<_>>();
+    if offered.is_empty() {
+        format!(
+            "this device's platform assignment does not offer '{base}' and offers no alternatives"
+        )
+    } else {
+        format!(
+            "this device's platform assignment does not offer '{base}'; it offers {}",
+            offered.join(", ")
+        )
+    }
 }
 
 fn load_assigned_base(
@@ -523,7 +685,16 @@ fn prepare_start_inner(args: &mut SandboxArgs, silent: bool) -> Result<()> {
     let local_override = args.profile.is_some() || args.config.is_some();
     let previous = cached(&state)?;
     let remembered_mode = platform_client::last_policy_mode(&state)?;
-    let claims = match refresh_inner(&state, false) {
+    // Which reserved platform bases this launch's local profile reaches. The
+    // walk is a stub loader over local files with no network and no package
+    // installs, so it runs before the refresh and lets the request name only
+    // the profiles this launch needs.
+    let requested = args
+        .profile
+        .as_deref()
+        .map(|name| profile::extends_platform_assigned(name, &args.extends))
+        .unwrap_or_default();
+    let claims = match refresh_inner(&state, false, &requested.selectors) {
         Ok(claims) => claims,
         Err(error)
             if error.allows_local_fallback(
@@ -566,7 +737,10 @@ fn prepare_start_inner(args: &mut SandboxArgs, silent: bool) -> Result<()> {
         assigned_revision: assigned.map(|p| p.revision),
         assigned_digest: assigned.map(|p| p.content_digest.clone()),
         policy_source: "local".into(),
+        selected_selector: None,
         effective_profile_digest: None,
+        local_profile: None,
+        local_packs: Vec::new(),
         overrides: args.policy_inputs.keys().cloned().collect(),
         override_sources: args.policy_inputs.clone(),
     };
@@ -585,35 +759,82 @@ fn prepare_start_inner(args: &mut SandboxArgs, silent: bool) -> Result<()> {
         }
         session.policy_source = "platform".into();
         args.managed_profile = Some(loaded);
-    } else if mode == "advisory"
-        && args
-            .profile
-            .as_deref()
-            .is_some_and(|name| profile::extends_platform_assigned(name, &args.extends))
-    {
-        // A thin local profile layered over the assigned profile. Requires this
-        // launch's fresh verified assignment: never a cache or local fallback.
-        let policy = claims
-            .as_ref()
-            .and_then(|c| c.policy.as_ref())
-            .ok_or_else(|| {
-                NonoError::ActionRequired(
-                    "profile extends '@platform' but the platform policy could not be refreshed"
-                        .into(),
-                )
+    } else if let Some(local_name) = args.profile.as_deref().filter(|_| !requested.is_empty()) {
+        if mode != "advisory" {
+            return Err(NonoError::ProfileInheritance(
+                "'@platform' requires advisory mode and a fresh verified platform assignment"
+                    .into(),
+            ));
+        }
+        // A thin local profile layered over an assigned profile. Requires this
+        // launch's fresh verified assignment: never a cache or local fallback,
+        // and that holds for every selected profile, not just the default.
+        let claims = claims.as_ref().ok_or_else(|| {
+            NonoError::ActionRequired(
+                "profile extends '@platform' but the platform policy could not be refreshed".into(),
+            )
+        })?;
+        // Resolve every base this launch reaches before the local profile is
+        // layered, so a selector the device is not offered stops startup with
+        // the available ones named, before the command would run.
+        let mut bases = std::collections::BTreeMap::new();
+        for selector in requested
+            .default
+            .then_some(None)
+            .into_iter()
+            .chain(requested.selectors.iter().map(|s| Some(s.as_str())))
+        {
+            bases.insert(
+                selector.map(str::to_owned),
+                load_platform_base(&state, claims, selector)?,
+            );
+        }
+        let (layered, selector) =
+            profile::load_profile_over_assigned(local_name, &args.extends, |selector| {
+                // The pre-flight walk named every base; one appearing only now
+                // means the profile changed under us, so fail rather than
+                // reach for an unverified assignment.
+                bases
+                    .get(&selector.map(str::to_owned))
+                    .cloned()
+                    .ok_or_else(|| {
+                        NonoError::ProfileInheritance(format!(
+                            "'{}' was not resolved at startup; retry startup",
+                            safe_base(selector)
+                        ))
+                    })
             })?;
-        let profile::bundle::ManagedProfile {
-            profile: assigned,
-            policy,
-        } = load_assigned_base(&state, policy)?;
-        let local_name = args.profile.clone().unwrap_or_default();
-        let layered =
-            profile::load_profile_over_assigned(&local_name, &args.extends, &assigned, &policy)?;
-        session.policy_source = "platform+local".into();
-        args.managed_profile = Some(profile::bundle::ManagedProfile {
-            profile: layered,
-            policy,
+        session.local_packs =
+            crate::profile_runtime::verify_advisory_packs(&layered.profile, args.dry_run, silent)?;
+        session.local_profile = Some(if profile::is_file_path_ref(local_name) {
+            std::path::Path::new(local_name)
+                .file_name()
+                .unwrap_or_else(|| std::ffi::OsStr::new(local_name))
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            local_name.to_string()
         });
+        session.policy_source = "platform+local".into();
+        // A session that ran an alternative is reported as that profile, not as
+        // the assignment's default. The platform renders the profile name and
+        // revision straight from these fields, so leaving the default here
+        // would label the session with a profile it never ran.
+        if let Some(selected) = selector
+            .as_deref()
+            .and_then(|selector| claims.selected.iter().find(|e| e.selector == selector))
+        {
+            session.assigned_profile = Some(selected.policy.profile_id.clone());
+            // The claims carry a display name only for the assignment's own
+            // profile, and a bundle's internal name is a generic placeholder
+            // when the profile has none. The selector is the name the
+            // administrator chose and the user typed, so it labels the session.
+            session.assigned_name = Some(selected.selector.clone());
+            session.assigned_revision = Some(selected.policy.revision);
+            session.assigned_digest = Some(selected.policy.content_digest.clone());
+        }
+        session.selected_selector = selector;
+        args.managed_profile = Some(layered);
     }
     if !silent {
         eprint!("{}", display::session_summary(&session));
@@ -663,6 +884,9 @@ mod tests {
         let mut claims: AssignmentClaims =
             serde_json::from_slice(&URL_SAFE_NO_PAD.decode(response.payload).expect("payload"))
                 .expect("claims");
+        // The fixture is a mirrored protocol 2 artefact; its envelope is
+        // restated under the current protocol the same way its issue time is.
+        claims.protocol_version = PROTOCOL.into();
         claims.issued_at = Utc::now();
         claims.policy.as_mut().expect("policy").bundle = response.bundle;
         claims
@@ -714,6 +938,7 @@ mod tests {
             payload: URL_SAFE_NO_PAD.encode(bytes),
             signature: URL_SAFE_NO_PAD.encode(signature.as_ref()),
             bundle,
+            bundles: Default::default(),
         };
         (root, response)
     }
@@ -721,8 +946,15 @@ mod tests {
     #[test]
     fn canonical_bundle_fixture_preserves_device_paths_and_grants() {
         let (root, response) = fixture();
-        let accepted = verify(&response, &root, &state(), None).expect("verified");
-        let policy = accepted.policy.expect("policy");
+        // The mirrored fixture carries a protocol 2 envelope, which this client
+        // no longer accepts. Its bundle is still the canonical one every
+        // protocol binds to, so that half is verified directly.
+        assert!(verify(&response, &root, &state(), None).is_err());
+        let mut claims: AssignmentClaims =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(&response.payload).expect("payload"))
+                .expect("claims");
+        let mut policy = claims.policy.take().expect("policy");
+        policy.bundle = response.bundle.clone();
         assert_eq!(display::policy_name(&policy), "Engineering");
         let sources = policy_sources(&policy, &root).expect("sources");
         let loaded = profile::bundle::ManagedProfile::from_sources(&sources).expect("profile");
@@ -797,6 +1029,66 @@ mod tests {
         local.policy = None;
         let (root, response) = signed(&local);
         assert!(verify(&response, &root, &state(), Some("request-a")).is_ok());
+    }
+
+    #[test]
+    fn selected_bundles_are_bound_to_their_own_entry() {
+        let mut value = claims();
+        let policy = value.policy.clone().expect("policy");
+        value.offered = vec![SelectableOffer {
+            selector: "codex".into(),
+            profile_id: policy.profile_id.clone(),
+            revision: policy.revision,
+        }];
+        value.selected = vec![SelectedBundle {
+            selector: "codex".into(),
+            policy: policy.clone(),
+        }];
+        let (root, mut response) = signed(&value);
+        let bundle = response.bundle.clone().expect("bundle");
+        response.bundles.insert("codex".into(), bundle.clone());
+        assert!(verify(&response, &root, &state(), Some("request-a")).is_ok());
+
+        // Each selected bundle is bound by its own entry's content_digest, so a
+        // tampered file is refused before anything consumes it.
+        let mut tampered = response.clone();
+        tampered
+            .bundles
+            .get_mut("codex")
+            .expect("selected bundle")
+            .files
+            .insert("policy.json".into(), STANDARD.encode(b"{}"));
+        assert!(verify(&tampered, &root, &state(), Some("request-a")).is_err());
+
+        // File bytes for a selector the signed claims never selected.
+        let mut unexpected = response.clone();
+        unexpected.bundles.insert("pi".into(), bundle);
+        assert!(verify(&unexpected, &root, &state(), Some("request-a")).is_err());
+
+        // Selectors in the claims are validated, so one that no local base
+        // could name never reaches the device's diagnostics or status output.
+        for selector in ["Codex", "", "co/dex", "-codex"] {
+            let mut invalid = value.clone();
+            invalid.selected[0].selector = selector.into();
+            let (root, response) = signed(&invalid);
+            assert!(
+                verify(&response, &root, &state(), Some("request-a")).is_err(),
+                "{selector:?}"
+            );
+            let mut invalid = value.clone();
+            invalid.offered[0].selector = selector.into();
+            let (root, response) = signed(&invalid);
+            assert!(
+                verify(&response, &root, &state(), Some("request-a")).is_err(),
+                "offered {selector:?}"
+            );
+        }
+
+        // The same selector twice has no single binding.
+        let mut repeated = value.clone();
+        repeated.selected.push(repeated.selected[0].clone());
+        let (root, response) = signed(&repeated);
+        assert!(verify(&response, &root, &state(), Some("request-a")).is_err());
     }
 
     #[test]

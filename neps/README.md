@@ -110,4 +110,6 @@ CI fails PRs that leave them stale.
 | 0009 | Account sign-in from the CLI (`nono platform login`) | draft | Breaking |
 | 0010 | Session terminal capture | accepted | Non-breaking |
 | 0011 | macOS Endpoint Security layer for runtime approvals and kernel-enforced policy | draft | Non-breaking |
+| 0012 | Workload federation for nono | draft | Breaking: not yet assessed |
+| 0013 | Post-quantum cryptography transition | draft | Breaking |
 <!-- nep-index:end -->

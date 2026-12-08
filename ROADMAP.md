@@ -40,10 +40,14 @@ _Under active authoring; not yet ready for a decision._
 
 - **[NEP-0009: Account sign-in from the CLI (`nono platform login`)](neps/0009-cli-login.md)** — _Breaking_
   Add `nono platform login`, which signs a person in to a nono platform from the terminal.
+- **[NEP-0013: Post-quantum cryptography transition](neps/0013-post-quantum-cryptography-transition.md)** — _Breaking_
+  Prefer hybrid TLS key exchange and migrate nono's signing keys to ML-DSA.
 - **[NEP-0007: Supervisor decisions, audit and credentials outside a microVM guest](neps/0007-remote-supervisor-decisions-over-vsock.md)** — _Breaking: not yet assessed_
   Let nono split its supervisor across a virtual-machine boundary.
 - **[NEP-0008: Session flight recorder](neps/0008-session-flight-recorder.md)** — _Breaking: not yet assessed_
   Make the audit log a complete, self-describing record of an agent session: every access nono denied, from every enforcement layer, with the reason and the process responsible; every grant the agent held; every allowed access to paths an operator marked as sensitive; and a statement of which sources were live, so an operator can tell "nothing happened" apart from "nono could not see it".
+- **[NEP-0012: Workload federation for nono](neps/0012-workload-federation.md)** — _Breaking: not yet assessed_
+  Add federated enrolment to `nono-cli` so a short-lived CI job can exchange an external identity assertion, such as an OIDC assertion, for a key-bound workload credential.
 - **[NEP-0002: Tool Sandbox invocation-scoped filesystem approvals](neps/0002-invocation-scoped-commands.md)** — _Non-breaking_
   Extend the Tool Sandbox policy model so that a sandboxed command can request a narrowly scoped filesystem capability for one invocation without escaping the filesystem policy selected for that invocation.
 - **[NEP-0005: Windows enforcement backend](neps/0005-windows-enforcement-backend.md)** — _Non-breaking_

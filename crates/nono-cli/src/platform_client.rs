@@ -1136,8 +1136,8 @@ pub(crate) fn validate_wire_identifier(name: &str, value: &str) -> Result<()> {
 pub(crate) fn validate_platform_url(value: &str) -> Result<String> {
     let mut url = url::Url::parse(value)
         .map_err(|error| NonoError::ConfigParse(format!("invalid platform URL: {error}")))?;
-    let loopback_http =
-        url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "::1"));
+    let loopback_http = url.scheme() == "http"
+        && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
     if url.scheme() != "https" && !loopback_http {
         return Err(NonoError::ConfigParse(
             "platform URL must use HTTPS; HTTP is allowed only for loopback dogfooding".to_string(),
@@ -1488,6 +1488,7 @@ mod tests {
 
     #[test]
     fn http_is_limited_to_loopback() {
+        assert!(validate_platform_url("http://[::1]:8090").is_ok());
         assert!(validate_platform_url("http://127.0.0.1:8090").is_ok());
         assert!(validate_platform_url("http://localhost:8090").is_ok());
         assert!(validate_platform_url("http://example.com").is_err());

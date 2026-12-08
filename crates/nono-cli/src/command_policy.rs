@@ -2723,7 +2723,7 @@ pub(crate) fn is_platform_grade_url(value: &str) -> bool {
         Ok(url) => {
             url.scheme() == "https"
                 || (url.scheme() == "http"
-                    && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "::1")))
+                    && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")))
         }
         Err(_) => false,
     }

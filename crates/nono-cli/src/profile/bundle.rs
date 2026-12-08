@@ -272,12 +272,124 @@ mod tests {
     use crate::capability_ext::CapabilitySetExt;
     use serde_json::json;
 
+    /// Layer `selected` over one assigned profile, whichever platform base it names.
+    fn over_assigned(
+        selected: &str,
+        assigned: &Profile,
+        policy: &crate::policy::Policy,
+    ) -> Result<ManagedProfile> {
+        super::super::load_profile_over_assigned(selected, &[], |_| {
+            Ok(ManagedProfile {
+                profile: assigned.clone(),
+                policy: policy.clone(),
+            })
+        })
+        .map(|(layered, _)| layered)
+    }
+
     fn sources(value: serde_json::Value) -> PolicySources {
         PolicySources {
             root: value["root"].clone(),
             profiles: serde_json::from_value(value["profiles"].clone()).expect("profiles"),
             groups: serde_json::from_value(value["groups"].clone()).expect("groups"),
         }
+    }
+
+    #[test]
+    fn advisory_layer_uses_selected_pack_groups_and_hooks() {
+        crate::test_env::with_isolated_config_home(|config_dir| {
+            let install = crate::test_env::write_fake_pack(
+                config_dir,
+                "example",
+                "local",
+                "local",
+                r#"{
+                    "groups": {"include": ["pack-read"]},
+                    "session_hooks": {"before":{"script":"$PACK_DIR/hooks/setup.sh"}}
+                }"#,
+                &[],
+                None,
+            );
+            let groups = serde_json::json!({
+                "pack-read":{"description":"Local group","allow":{"read":["/tmp/local-pack"]}}
+            });
+            std::fs::write(install.join("groups.json"), groups.to_string()).expect("pack groups");
+            let source = config_dir.join("layer.json");
+            let write_layer = |extends: &[&str]| {
+                std::fs::write(&source, serde_json::json!({"extends":extends}).to_string())
+                    .expect("layer profile");
+            };
+            let selected = source.to_str().expect("profile path");
+            let mut delivered = serde_json::json!({
+                "root": {
+                    "groups":{"include":["platform-required"]},
+                    "session_hooks":{"after":{"script":"platform-hook.sh"}}
+                },
+                "profiles": {},
+                "groups":{"platform-required":{"description":"Required Platform group","required":true}}
+            });
+            let parse = |value| parse_sources(&sources(value)).expect("delivered policy");
+            let (assigned, policy) = parse(delivered.clone());
+            write_layer(&["@platform", "example/local"]);
+            let merged = over_assigned(selected, &assigned, &policy).expect("local layer");
+            assert_eq!(merged.profile.packs, ["example/local"]);
+            assert!(merged.policy.groups.contains_key("pack-read"));
+            assert!(merged.policy.groups["platform-required"].required);
+            assert_eq!(
+                merged
+                    .profile
+                    .session_hooks
+                    .before
+                    .expect("local hook")
+                    .script,
+                install.join("hooks/setup.sh")
+            );
+            assert!(merged.profile.session_hooks.after.is_none());
+
+            delivered["groups"]["pack-read"] = groups["pack-read"].clone();
+            let (_, shared) = parse(delivered.clone());
+            assert!(over_assigned(selected, &assigned, &shared).is_ok());
+            delivered["groups"]["pack-read"]["required"] = serde_json::json!(true);
+            let (_, conflicting) = parse(delivered);
+            assert!(
+                over_assigned(selected, &assigned, &conflicting)
+                    .expect_err("local pack must not replace a Platform group")
+                    .to_string()
+                    .contains("conflicts with another group")
+            );
+
+            write_layer(&["example/missing", "@platform"]);
+            assert!(super::super::extends_platform_assigned(selected, &[]).default);
+            assert!(
+                over_assigned(selected, &assigned, &policy)
+                    .expect_err("missing pack")
+                    .to_string()
+                    .contains("nono pull example/missing")
+            );
+
+            // A named alternative composes with a local pack exactly as the
+            // assignment's own profile does, and a missing pack in one branch
+            // does not hide the alternative from the pre-flight walk.
+            write_layer(&["@platform/codex", "example/local"]);
+            let (merged, selector) =
+                super::super::load_profile_over_assigned(selected, &[], |selector| {
+                    assert_eq!(selector, Some("codex"));
+                    Ok(ManagedProfile {
+                        profile: assigned.clone(),
+                        policy: policy.clone(),
+                    })
+                })
+                .expect("named base with a local pack");
+            assert_eq!(selector.as_deref(), Some("codex"));
+            assert_eq!(merged.profile.packs, ["example/local"]);
+            assert!(merged.policy.groups.contains_key("pack-read"));
+            write_layer(&["example/missing", "@platform/codex"]);
+            assert!(
+                super::super::extends_platform_assigned(selected, &[])
+                    .selectors
+                    .contains("codex")
+            );
+        });
     }
 
     #[test]

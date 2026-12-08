@@ -3598,7 +3598,15 @@ pub(crate) fn is_file_path_ref(s: &str) -> bool {
 fn resolve_store_pack_session_hooks(profile: &mut Profile, pack_key: &str) -> Result<()> {
     let pack_ref = crate::package::parse_package_ref(pack_key)?;
     let install_dir = crate::package::package_install_dir(&pack_ref.namespace, &pack_ref.name)?;
+    stamp_store_pack_session_hooks(profile, &pack_ref, &install_dir);
+    Ok(())
+}
 
+fn stamp_store_pack_session_hooks(
+    profile: &mut Profile,
+    pack_ref: &PackageRef,
+    install_dir: &Path,
+) {
     for hook in [
         &mut profile.session_hooks.before,
         &mut profile.session_hooks.after,
@@ -3613,7 +3621,18 @@ fn resolve_store_pack_session_hooks(profile: &mut Profile, pack_key: &str) -> Re
             }
         }
     }
-    Ok(())
+    if let Some(overrides) = &mut profile.platform_overrides {
+        for item in [
+            &mut overrides.macos,
+            &mut overrides.linux,
+            &mut overrides.windows,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            stamp_store_pack_session_hooks(&mut item.0, pack_ref, install_dir);
+        }
+    }
 }
 
 fn ensure_pack_profile_available(name: &str) -> Result<PathBuf> {
@@ -4158,34 +4177,50 @@ pub(crate) fn extends_platform_assigned(
     name_or_path: &str,
     cli_extends: &[String],
 ) -> PlatformBases {
-    let mut found = PlatformBases::default();
+    let found = std::cell::RefCell::new(PlatformBases::default());
+    let note = |name: &str| {
+        if let Some(Ok(selector)) = platform_base_selector(name) {
+            found.borrow_mut().insert(selector);
+        }
+    };
     // A CLI base counts even when the selected profile cannot be read at all.
     for base in cli_extends {
-        if let Some(Ok(selector)) = platform_base_selector(base) {
-            found.insert(selector);
-        }
+        note(base);
     }
     let _suppress = crate::deprecation_warnings::WarningSuppressionGuard::begin();
+    let inspect_base = |base: &ResolvedBase| {
+        let profile = match base {
+            ResolvedBase::Sibling(profile, _) | ResolvedBase::Global(profile) => profile,
+        };
+        for base in profile.extends.iter().flatten() {
+            note(base);
+        }
+    };
     let _ = with_missing_package_prompt(false, || -> Result<()> {
         if let Some(source) = load_profile_source(name_or_path)? {
-            resolve_profile_source(
-                source,
-                cli_extends,
-                &mut platform_base_loader(|selector| {
-                    found.insert(selector);
-                    Ok(Profile::default())
-                }),
-            )?;
+            inspect_base(&source);
+            let mut load = platform_base_loader(|selector| {
+                found.borrow_mut().insert(selector);
+                Ok(Profile::default())
+            });
+            resolve_profile_source(source, cli_extends, &mut |name, context, path| {
+                // A missing base must not hide another branch that uses a platform base.
+                // The actual managed load reports the error without offering a pull.
+                let base = load(name, context, path)
+                    .unwrap_or_else(|_| ResolvedBase::Global(Profile::default()));
+                inspect_base(&base);
+                Ok(base)
+            })?;
         }
         Ok(())
     });
-    found
+    found.into_inner()
 }
 
 /// Load a local profile whose `extends` may name a reserved platform base,
 /// resolved through `assigned` for the duration of this call only. Returns the
-/// layered profile with the delivered policy that governs it, and the selector
-/// it resolved, where `None` is the assignment's own profile.
+/// layered profile with the policy that governs it, and the selector it
+/// resolved, where `None` is the assignment's own profile.
 pub(crate) fn load_profile_over_assigned(
     name_or_path: &str,
     cli_extends: &[String],
@@ -4210,20 +4245,35 @@ pub(crate) fn load_profile_over_assigned(
                 "profile no longer extends '{PLATFORM_ASSIGNED_BASE}'; retry startup"
             )));
         };
-        let profile = finalize_platform_layer(profile, &policy)?;
-        Ok((bundle::ManagedProfile { profile, policy }, selector))
+        Ok((finalize_platform_layer(profile, &policy)?, selector))
+    })
+    .map_err(|error| match error {
+        NonoError::ProfileNotFound(key) if is_registry_ref(&key) => NonoError::ActionRequired(
+            format!("local pack '{key}' is not installed with a profile; install it with: nono pull {key}"),
+        ),
+        error => error,
     })
 }
 
-fn finalize_platform_layer(profile: Profile, policy: &crate::policy::Policy) -> Result<Profile> {
-    let mut profile = finalize_profile_with_policy(profile, policy)?;
-    if !profile.packs.is_empty() {
-        return Err(NonoError::ProfileParse(
-            "a local layer over the platform policy cannot depend on packs".into(),
-        ));
+fn finalize_platform_layer(
+    profile: Profile,
+    policy: &crate::policy::Policy,
+) -> Result<bundle::ManagedProfile> {
+    let profile = apply_platform_overrides(profile)?;
+    let policy = crate::policy::advisory_policy(policy, &profile.packs)?;
+    let mut profile = finalize_profile_with_policy(profile, &policy)?;
+    // The verified bundle was stripped before merging. Only session hooks
+    // attributed to an installed local pack are enabled for Advisory layers.
+    profile.hooks = HooksConfig::default();
+    for hook in [
+        &mut profile.session_hooks.before,
+        &mut profile.session_hooks.after,
+    ] {
+        if hook.as_ref().is_some_and(|hook| hook.source_pack.is_none()) {
+            *hook = None;
+        }
     }
-    bundle::disable_hooks(&mut profile);
-    Ok(profile)
+    Ok(bundle::ManagedProfile { profile, policy })
 }
 
 /// Load a base profile by name WITHOUT applying implicit default-group merging.

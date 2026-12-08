@@ -66,6 +66,18 @@ pub(crate) fn session_summary(session: &PolicySession) -> String {
             &safe_text(&format!("@platform/{selector}")),
         ));
     }
+    if let Some(profile) = &session.local_profile {
+        text.push_str(&summary_row("Local profile", &safe_text(profile)));
+    }
+    if !session.local_packs.is_empty() {
+        let packs = session
+            .local_packs
+            .iter()
+            .map(|pack| format!("{} · {}", safe_text(&pack.name), safe_text(&pack.version)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        text.push_str(&summary_row("Local packs", &packs));
+    }
     if !session.overrides.is_empty() {
         let overrides = session
             .overrides
@@ -311,6 +323,8 @@ mod tests {
             policy_source: "platform".into(),
             selected_selector: None,
             effective_profile_digest: None,
+            local_profile: None,
+            local_packs: Vec::new(),
             overrides: vec!["block-net".into()],
             override_sources: Default::default(),
         };

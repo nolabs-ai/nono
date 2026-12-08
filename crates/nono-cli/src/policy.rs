@@ -38,7 +38,7 @@ pub struct PolicyMeta {
 }
 
 /// A named group of rules
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct Group {
     #[allow(dead_code)]
     pub description: String,
@@ -60,7 +60,7 @@ pub struct Group {
 }
 
 /// Allow operations nested under `allow`
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct AllowOps {
     /// Paths granted read access
     #[serde(
@@ -83,7 +83,7 @@ pub struct AllowOps {
 }
 
 /// Deny operations nested under `deny`
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct DenyOps {
     /// Paths denied all content access (read+write; metadata still allowed)
     #[serde(
@@ -2457,22 +2457,7 @@ pub(crate) fn package_group_documents()
     };
     let mut documents = std::collections::BTreeMap::new();
     for package_key in lockfile.packages.keys() {
-        let (namespace, name) = package_key.split_once('/').ok_or_else(|| {
-            NonoError::PackageInstall(format!("invalid lockfile package key '{package_key}'"))
-        })?;
-        let path = package::package_groups_path(namespace, name)?;
-        if !path.exists() {
-            continue;
-        }
-        let content = std::fs::read_to_string(&path).map_err(|source| NonoError::ConfigRead {
-            path: path.clone(),
-            source,
-        })?;
-        let groups: std::collections::BTreeMap<String, serde_json::Value> =
-            serde_json::from_str(&content).map_err(|error| {
-                NonoError::ConfigParse(format!("failed to parse {}: {error}", path.display()))
-            })?;
-        for (name, group) in groups {
+        for (name, group) in read_package_groups(package_key)? {
             if documents.insert(name.clone(), group).is_some() {
                 return Err(NonoError::PackageInstall(format!(
                     "package group '{name}' collides with an existing policy group"
@@ -2481,6 +2466,46 @@ pub(crate) fn package_group_documents()
         }
     }
     Ok(documents)
+}
+
+fn read_package_groups(key: &str) -> Result<std::collections::BTreeMap<String, serde_json::Value>> {
+    let (namespace, name) = key
+        .split_once('/')
+        .ok_or_else(|| NonoError::PackageInstall(format!("invalid package key '{key}'")))?;
+    let path = package::package_groups_path(namespace, name)?;
+    let content = match std::fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(std::collections::BTreeMap::new());
+        }
+        Err(source) => return Err(NonoError::ConfigRead { path, source }),
+    };
+    serde_json::from_str(&content).map_err(|error| {
+        NonoError::ConfigParse(format!("failed to parse {}: {error}", path.display()))
+    })
+}
+
+/// Extend the verified policy with groups from the packs selected for this launch.
+/// An identical group can be shared by both layers without replacing the delivered one.
+pub(crate) fn advisory_policy(delivered: &Policy, packs: &[String]) -> Result<Policy> {
+    let mut policy = delivered.clone();
+    for key in packs {
+        for (name, value) in read_package_groups(key)? {
+            let group = serde_json::from_value::<Group>(value).map_err(|error| {
+                NonoError::ConfigParse(format!("invalid group '{name}' in pack '{key}': {error}"))
+            })?;
+            if let Some(existing) = policy.groups.get(&name) {
+                if existing != &group {
+                    return Err(NonoError::ProfileInheritance(format!(
+                        "group '{name}' in local pack '{key}' conflicts with another group"
+                    )));
+                }
+            } else {
+                policy.groups.insert(name, group);
+            }
+        }
+    }
+    Ok(policy)
 }
 
 pub fn load_package_groups(policy: &mut Policy) -> Result<()> {

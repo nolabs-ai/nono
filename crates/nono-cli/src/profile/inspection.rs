@@ -75,12 +75,13 @@ impl Inspection {
             });
             resolve(&mut load)
         })?;
-        let policy = used.map(|(_, policy)| policy);
-        let profile = match &policy {
-            Some(policy) => finalize_platform_layer(profile, policy)?,
-            None => finalize_profile(profile)?,
-        };
-        Ok((profile, policy))
+        match used {
+            Some((_, policy)) => {
+                let layered = finalize_platform_layer(profile, &policy)?;
+                Ok((layered.profile, Some(layered.policy)))
+            }
+            None => Ok((finalize_profile(profile)?, None)),
+        }
     }
 }
 

@@ -241,7 +241,7 @@ pub(crate) fn run_why(args: WhyArgs) -> Result<()> {
         sandbox_args.managed_profile =
             assigned_policy.map(|policy| profile::bundle::ManagedProfile {
                 profile: profile.clone(),
-                policy: policy.clone(),
+                policy,
             });
 
         let allowed_domains =

@@ -171,7 +171,8 @@ pub(crate) fn run_why(args: WhyArgs) -> Result<()> {
             Some(WhyOp::Write) => AccessMode::Write,
             Some(WhyOp::ReadWrite) => AccessMode::ReadWrite,
         };
-        let result = query_profile_path_lexically(path, requested, &profile, assigned_policy);
+        let result =
+            query_profile_path_lexically(path, requested, &profile, assigned_policy.as_ref());
         if args.json {
             let json = serde_json::to_string_pretty(&result)
                 .map_err(|e| NonoError::ConfigParse(format!("JSON serialization failed: {e}")))?;
@@ -240,7 +241,7 @@ pub(crate) fn run_why(args: WhyArgs) -> Result<()> {
         sandbox_args.managed_profile =
             assigned_policy.map(|policy| profile::bundle::ManagedProfile {
                 profile: profile.clone(),
-                policy: policy.clone(),
+                policy,
             });
 
         let allowed_domains =

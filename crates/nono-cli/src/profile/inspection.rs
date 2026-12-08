@@ -20,30 +20,30 @@ impl Inspection {
         &self,
         name: &str,
         extends: &[String],
-    ) -> Result<(Profile, Option<&Policy>)> {
+    ) -> Result<(Profile, Option<Policy>)> {
         self.resolve(|loader| {
             resolve_named_profile(name, extends, loader)?
                 .ok_or_else(|| NonoError::ProfileNotFound(name.to_string()))
         })
     }
 
-    pub(crate) fn path(&self, path: &Path) -> Result<(Profile, Option<&Policy>)> {
+    pub(crate) fn path(&self, path: &Path) -> Result<(Profile, Option<Policy>)> {
         let (profile, path) = parse_file_backed_profile(path)?;
         self.source(ResolvedBase::Sibling(profile, path))
     }
 
-    pub(crate) fn draft(&self, profile: Profile) -> Result<(Profile, Option<&Policy>)> {
+    pub(crate) fn draft(&self, profile: Profile) -> Result<(Profile, Option<Policy>)> {
         self.source(ResolvedBase::Global(profile))
     }
 
-    fn source(&self, source: ResolvedBase) -> Result<(Profile, Option<&Policy>)> {
+    fn source(&self, source: ResolvedBase) -> Result<(Profile, Option<Policy>)> {
         self.resolve(|loader| resolve_profile_source(source, &[], loader))
     }
 
     fn resolve(
         &self,
         resolve: impl FnOnce(&mut BaseLoader<'_>) -> Result<Profile>,
-    ) -> Result<(Profile, Option<&Policy>)> {
+    ) -> Result<(Profile, Option<Policy>)> {
         let mut policy = None;
         let profile = with_missing_package_prompt(false, || {
             let mut load = platform_base_loader(|| {
@@ -63,11 +63,13 @@ impl Inspection {
             });
             resolve(&mut load)
         })?;
-        let profile = match policy {
-            Some(policy) => finalize_platform_layer(profile, policy)?,
-            None => finalize_profile(profile)?,
-        };
-        Ok((profile, policy))
+        match policy {
+            Some(policy) => {
+                let layered = finalize_platform_layer(profile, policy)?;
+                Ok((layered.profile, Some(layered.policy)))
+            }
+            None => Ok((finalize_profile(profile)?, None)),
+        }
     }
 }
 

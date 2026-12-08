@@ -30,9 +30,21 @@ pub(crate) struct PolicySession {
     pub assigned_digest: Option<String>,
     pub policy_source: String,
     pub effective_profile_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_packs: Vec<LocalPack>,
     pub overrides: Vec<String>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub override_sources: inputs::PolicyInputs,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct LocalPack {
+    pub name: String,
+    pub version: String,
+    /// SHA-256 of the ordered installed artifact inventory from the lockfile.
+    pub digest: String,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -597,6 +609,8 @@ fn prepare_start_inner(args: &mut SandboxArgs, silent: bool) -> Result<()> {
         assigned_digest: assigned.map(|p| p.content_digest.clone()),
         policy_source: "local".into(),
         effective_profile_digest: None,
+        local_profile: None,
+        local_packs: Vec::new(),
         overrides: args.policy_inputs.keys().cloned().collect(),
         override_sources: args.policy_inputs.clone(),
     };
@@ -615,12 +629,15 @@ fn prepare_start_inner(args: &mut SandboxArgs, silent: bool) -> Result<()> {
         }
         session.policy_source = "platform".into();
         args.managed_profile = Some(loaded);
-    } else if mode == "advisory"
-        && args
-            .profile
-            .as_deref()
-            .is_some_and(|name| profile::extends_platform_assigned(name, &args.extends))
+    } else if let Some(local_name) = args.profile.as_deref()
+        && profile::extends_platform_assigned(local_name, &args.extends)
     {
+        if mode != "advisory" {
+            return Err(NonoError::ProfileInheritance(
+                "'@platform' requires advisory mode and a fresh verified platform assignment"
+                    .into(),
+            ));
+        }
         // A thin local profile layered over the assigned profile. Requires this
         // launch's fresh verified assignment: never a cache or local fallback.
         let policy = claims
@@ -636,14 +653,21 @@ fn prepare_start_inner(args: &mut SandboxArgs, silent: bool) -> Result<()> {
             profile: assigned,
             policy,
         } = load_assigned_base(&state, policy)?;
-        let local_name = args.profile.clone().unwrap_or_default();
         let layered =
-            profile::load_profile_over_assigned(&local_name, &args.extends, &assigned, &policy)?;
-        session.policy_source = "platform+local".into();
-        args.managed_profile = Some(profile::bundle::ManagedProfile {
-            profile: layered,
-            policy,
+            profile::load_profile_over_assigned(local_name, &args.extends, &assigned, &policy)?;
+        session.local_packs =
+            crate::profile_runtime::verify_advisory_packs(&layered.profile, args.dry_run, silent)?;
+        session.local_profile = Some(if profile::is_file_path_ref(local_name) {
+            std::path::Path::new(local_name)
+                .file_name()
+                .unwrap_or_else(|| std::ffi::OsStr::new(local_name))
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            local_name.to_string()
         });
+        session.policy_source = "platform+local".into();
+        args.managed_profile = Some(layered);
     }
     if !silent {
         eprint!("{}", display::session_summary(&session));

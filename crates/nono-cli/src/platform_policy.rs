@@ -765,7 +765,11 @@ fn prepare_start_inner(args: &mut SandboxArgs, silent: bool) -> Result<()> {
             .and_then(|selector| claims.selected.iter().find(|e| e.selector == selector))
         {
             session.assigned_profile = Some(selected.policy.profile_id.clone());
-            session.assigned_name = Some(display::policy_name(&selected.policy));
+            // The claims carry a display name only for the assignment's own
+            // profile, and a bundle's internal name is a generic placeholder
+            // when the profile has none. The selector is the name the
+            // administrator chose and the user typed, so it labels the session.
+            session.assigned_name = Some(selected.selector.clone());
             session.assigned_revision = Some(selected.policy.revision);
             session.assigned_digest = Some(selected.policy.content_digest.clone());
         }

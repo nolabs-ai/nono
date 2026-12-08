@@ -2513,6 +2513,8 @@ fn advisory_local_layer_selects_an_offered_agent_profile() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("Platform + local layer"), "{stderr}");
     assert!(stderr.contains("@platform/codex"), "{stderr}");
+    // Labelled by its selector and its own revision, not the default's.
+    assert!(stderr.contains("codex · revision 3"), "{stderr}");
     let records = sessions(&client);
     assert_eq!(records.len(), 1);
     let policy = &records[0]["policy"];

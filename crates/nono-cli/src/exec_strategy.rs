@@ -1706,9 +1706,7 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                     (status, Vec::new(), Vec::new(), Vec::new())
                 };
 
-            if let Some(check_in) = session_check_in {
-                check_in.finish();
-            }
+            drop(session_check_in);
             drop(relay_registration);
 
             // Close the attach listener immediately so no new attach

@@ -159,7 +159,7 @@ impl SessionControl {
         let trust = self.trust.clone();
         let check_in = self.check_in.clone();
         let stop = Arc::clone(&self.stop);
-        let (finished, receiver) = mpsc::channel();
+        let (shutdown, receiver) = mpsc::channel();
         let join = thread::Builder::new()
             .name("platform-session-check".into())
             .spawn(move || {
@@ -173,9 +173,7 @@ impl SessionControl {
                         stop.received = Some(action);
                     }
                     match receiver.recv_timeout(INTERVAL) {
-                        Ok(true) => break,
-                        Ok(false) => return,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                     }
                 }
@@ -197,7 +195,7 @@ impl SessionControl {
                     });
                 }
                 Some(CheckInWorker {
-                    finished,
+                    shutdown,
                     join: Some(join),
                 })
             }
@@ -221,19 +219,13 @@ impl SessionControl {
 }
 
 pub(crate) struct CheckInWorker {
-    finished: mpsc::Sender<bool>,
+    shutdown: mpsc::Sender<()>,
     join: Option<thread::JoinHandle<()>>,
-}
-
-impl CheckInWorker {
-    pub(crate) fn finish(self) {
-        let _ = self.finished.send(true);
-    }
 }
 
 impl Drop for CheckInWorker {
     fn drop(&mut self) {
-        let _ = self.finished.send(false);
+        let _ = self.shutdown.send(());
         if let Ok(mut receiver) = APPROVAL_RECEIVER.lock() {
             *receiver = None;
         }
@@ -332,9 +324,112 @@ fn request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+    use std::net::TcpListener;
+    use std::time::Instant;
+
     use aws_lc_rs::rand::SystemRandom;
     use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+    use base64::engine::general_purpose::STANDARD;
     use serde_json::json;
+
+    fn read_check_in(listener: &TcpListener) -> serde_json::Value {
+        let deadline = Instant::now() + TIMEOUT;
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error)
+                    if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("missing check-in: {error}"),
+            }
+        };
+        stream.set_nonblocking(false).expect("blocking connection");
+        stream
+            .set_read_timeout(Some(TIMEOUT))
+            .expect("read timeout");
+        let mut reader = BufReader::new(&mut stream);
+        let mut line = String::new();
+        assert_ne!(reader.read_line(&mut line).expect("request line"), 0);
+        assert_eq!(line.trim_end(), format!("POST {PATH} HTTP/1.1"));
+        let mut content_length = None;
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).expect("request header"), 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                content_length = Some(value.trim().parse::<usize>().expect("content length"));
+            }
+        }
+        let mut body = vec![0; content_length.expect("check-in body length")];
+        reader.read_exact(&mut body).expect("read body");
+        stream
+            .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+            .expect("acknowledge check-in");
+        serde_json::from_slice(&body).expect("check-in JSON")
+    }
+
+    #[test]
+    fn dropping_the_worker_reports_session_end() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind fixture");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let temp = tempfile::tempdir().expect("device identity directory");
+        let key_file = temp.path().join("device-key");
+        let key =
+            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &SystemRandom::new())
+                .expect("generate fixture key");
+        nono::store_secret_file(&key_file, &STANDARD.encode(key.as_ref()))
+            .expect("store fixture key");
+        let control = SessionControl {
+            state: PlatformState {
+                protocol_version: "1".into(),
+                platform_url: format!("http://{}", listener.local_addr().expect("fixture address")),
+                tenant_id: "tenant".into(),
+                subject_id: "subject".into(),
+                subject_kind: "device".into(),
+                management_mode: "enforced".into(),
+                key_algorithm: platform_client::KEY_ALGORITHM.into(),
+                key_ref: format!("file://{}", key_file.display()),
+                enrolled_at: "2026-12-07T01:00:00Z".into(),
+            },
+            trust: PolicyTrustRoot {
+                algorithm: platform_client::KEY_ALGORITHM.into(),
+                key_id: "unused".into(),
+                public_key: "unused".into(),
+            },
+            check_in: CheckIn {
+                session_id: "session".into(),
+                approval_session_id: "approval".into(),
+                program: "agent".into(),
+                policy: LaunchPolicy {
+                    management_mode: "enforced".into(),
+                    policy_source: "platform".into(),
+                    assigned_profile: None,
+                    assigned_revision: None,
+                },
+                ended: false,
+                stopped_by: None,
+            },
+            stop: Arc::default(),
+        };
+        let worker = control.start().expect("start check-in worker");
+        assert_eq!(read_check_in(&listener)["ended"], false);
+        thread::scope(|scope| {
+            scope.spawn(move || drop(worker));
+            let ended = read_check_in(&listener);
+            assert_eq!(ended["session_id"], "session");
+            assert_eq!(ended["ended"], true);
+            assert!(ended["stopped_by"].is_null());
+        });
+    }
 
     #[test]
     fn only_a_fresh_stop_for_this_platform_request_is_accepted() {

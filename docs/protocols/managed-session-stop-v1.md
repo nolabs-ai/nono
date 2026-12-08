@@ -8,9 +8,10 @@ a session without changing its enrollment or policy assignment.
 
 The supervisor sends a signed `POST /api/v1/policy/session-control` using
 `nono-request-v1`. The JSON includes `session_id`, `approval_session_id`,
-`program` (the executable basename), and the launch policy metadata. After
-the supervised process exits, nono sends `ended: true` and includes
-`stopped_by` if it acted on a stop. The supervisor checks in every five
+`program` (the executable basename), and the launch policy metadata. The
+check-in worker attempts a final report with `ended: true` when it shuts down,
+including on early supervisor exit. It includes `stopped_by` if the supervisor
+acted on a stop. The supervisor checks in every five
 seconds during normal operation. Network failure leaves the existing
 sandbox intact and check-ins retry while the session is running.
 

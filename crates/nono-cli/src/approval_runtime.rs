@@ -774,6 +774,13 @@ impl WebhookApproval {
         };
         let status = response.status().as_u16();
         let body = self.read_body(&mut response)?;
+        if status == 403
+            && let Some((_, request_id)) = headers
+                .iter()
+                .find(|(name, _)| *name == "X-Nono-Request-Id")
+        {
+            crate::platform_session_control::receive_approval_stop(state, request_id, &body);
+        }
         Ok(HttpReply { status, body })
     }
 }

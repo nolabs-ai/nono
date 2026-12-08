@@ -219,7 +219,7 @@ pub(crate) fn guard_command(command: &Commands, silent: bool) -> Result<()> {
         // and device ownership before the platform reactivates anything.
         return Ok(());
     }
-    let enforced = match super::refresh_inner(&state, false) {
+    let enforced = match super::refresh_inner(&state, false, &Default::default()) {
         Ok(Some(claims)) => claims.management_mode == "enforced",
         Ok(None) => {
             return Err(denied(

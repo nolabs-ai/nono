@@ -42,6 +42,9 @@ struct Platform {
     requests: Arc<AtomicUsize>,
     refresh_status: Arc<AtomicUsize>,
     corrupt_response: Arc<AtomicBool>,
+    /// Rewrite a selected profile's file bytes in transit, leaving the claims
+    /// and the default bundle intact.
+    tamper_selected: Arc<AtomicBool>,
     mode: Arc<AtomicUsize>,
     thread: Option<JoinHandle<()>>,
 }
@@ -85,6 +88,17 @@ impl Client {
         profile: Option<serde_json::Value>,
         include_pack: bool,
         groups: serde_json::Value,
+    ) -> Self {
+        Self::with_alternatives(profile, include_pack, groups, Vec::new())
+    }
+
+    /// An advisory assignment that also offers `alternatives`, each published
+    /// under its own `@platform/<selector>`.
+    fn with_alternatives(
+        profile: Option<serde_json::Value>,
+        include_pack: bool,
+        groups: serde_json::Value,
+        alternatives: Vec<(&'static str, serde_json::Value)>,
     ) -> Self {
         let test = nono_test!("managed-policy");
         let allowed = test.root().join("allowed.txt");
@@ -145,47 +159,30 @@ impl Client {
                 });
             }
             profile["filesystem"]["read"] = json!([allowed]);
-            let source = test.root().join("source.json");
-            fs::write(&source, profile.to_string()).expect("source");
-            let output = test.command()
-                .args(["profile", "show"]).arg(&source).args(["--format", "bundle"])
-                .output().expect("export");
-            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-            let mut export: UnsignedBundle = serde_json::from_slice(&output.stdout).expect("exported files");
-            if groups != json!({}) {
-                let bytes = serde_json::to_vec(&groups).expect("groups");
-                export.files.insert("groups.json".into(), STANDARD.encode(&bytes));
-                let inventory = export.statement["subject"].as_array_mut().expect("inventory");
-                let entry = inventory.iter_mut().find(|entry| entry["name"] == "groups.json").expect("groups entry");
-                entry["digest"]["sha256"] = json!(digest(&bytes).trim_start_matches("sha256:"));
-                entry["annotations"]["size"] = json!(bytes.len().to_string());
-            }
-            export.statement["predicate"]["revision"] = json!(1);
-            let payload = serde_json::to_vec(&export.statement).expect("manifest");
-            let typ = nono::trust::IN_TOTO_PAYLOAD_TYPE;
-            let key = EcdsaKeyPair::from_pkcs8(
-                &aws_lc_rs::signature::ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(),
-            ).expect("bundle key");
-            let signature = key.sign(&rng, &nono::trust::pae(typ, &payload)).expect("bundle signature");
-            AssignedBundle {
-                profile_id: "assigned".into(),
-                revision: 1,
-                delta_version: 0,
-                content_digest: digest(&payload),
-                bundle: Some(SignedBundle {
-                    signature: json!({
-                        "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
-                        "verificationMaterial": {"publicKey": {"hint": trust.key_id}, "tlogEntries": []},
-                        "dsseEnvelope": {
-                            "payloadType": typ,
-                            "payload": STANDARD.encode(payload),
-                            "signatures": [{"sig": STANDARD.encode(signature.as_ref())}]
-                        }
-                    }),
-                    files: export.files,
-                }),
-            }
+            export_and_sign(&test, &rng, pkcs8.as_ref(), &trust, &groups, "assigned", 1, "source.json", &profile)
         });
+        // Each alternative is exported and signed exactly like the assignment's
+        // own profile, so the device verifies them by the same rules.
+        let offers: Vec<(String, AssignedBundle)> = alternatives
+            .into_iter()
+            .enumerate()
+            .map(|(index, (selector, document))| {
+                let bundle = export_and_sign(
+                    &test,
+                    &rng,
+                    pkcs8.as_ref(),
+                    &trust,
+                    &json!({}),
+                    &format!("assigned-{selector}"),
+                    // Never 1: the default's revision must not be able to stand
+                    // in for an alternative's in a session report.
+                    index as i64 + 3,
+                    &format!("source-{selector}.json"),
+                    &document,
+                );
+                (selector.to_string(), bundle)
+            })
+            .collect();
         let config = test.home().join(".config/nono");
         fs::create_dir_all(&config).expect("config");
         fs::write(config.join("platform.json"), json!({
@@ -212,13 +209,15 @@ impl Client {
         let status = refresh_status.clone();
         let corrupt_response = Arc::new(AtomicBool::new(false));
         let corrupt = corrupt_response.clone();
+        let tamper_selected = Arc::new(AtomicBool::new(false));
+        let tamper = tamper_selected.clone();
         let mode_setting = Arc::new(AtomicUsize::new(if profile.is_some() { 1 } else { 0 }));
         let response_mode = mode_setting.clone();
         let thread = thread::spawn(move || {
             while !stop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let (path, request_id) = read_request(&mut stream);
+                        let (path, request_id, select) = read_request(&mut stream);
                         if matches!(path.as_str(), REFRESH_PATH | "/api/v1/enrollment/unenroll")
                             && status.load(Ordering::SeqCst) != 200
                         {
@@ -247,6 +246,51 @@ impl Client {
                         } else {
                             assert_eq!(path, REFRESH_PATH);
                             count.fetch_add(1, Ordering::SeqCst);
+                            // Selection is advisory-only: an enforced or
+                            // audit-only device is offered nothing.
+                            let advisory = response_mode.load(Ordering::SeqCst) == 1;
+                            let offered: Vec<SelectableOffer> = if advisory {
+                                offers
+                                    .iter()
+                                    .map(|(selector, policy)| SelectableOffer {
+                                        selector: selector.clone(),
+                                        profile_id: policy.profile_id.clone(),
+                                        revision: policy.revision,
+                                    })
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+                            let mut selected = Vec::new();
+                            let mut bundles = std::collections::BTreeMap::new();
+                            for (selector, policy) in offers.iter().filter(|(selector, _)| {
+                                advisory && select.iter().any(|wanted| wanted == selector)
+                            }) {
+                                let mut policy = policy.clone();
+                                if let Some(bundle) = policy.bundle.take() {
+                                    bundles.insert(selector.clone(), bundle);
+                                }
+                                selected.push(SelectedBundle {
+                                    selector: selector.clone(),
+                                    policy,
+                                });
+                            }
+                            if tamper.load(Ordering::SeqCst) {
+                                for bundle in bundles.values_mut() {
+                                    let content = bundle
+                                        .files
+                                        .get_mut("policy.json")
+                                        .expect("a selected bundle carries its profile document");
+                                    // Flip one byte of the profile document and
+                                    // keep its length, so the inventory's size
+                                    // check cannot catch this and only the
+                                    // digest can.
+                                    let mut bytes =
+                                        STANDARD.decode(content.as_bytes()).expect("policy bytes");
+                                    *bytes.last_mut().expect("non-empty document") ^= 0x01;
+                                    *content = STANDARD.encode(&bytes);
+                                }
+                            }
                             let claims = AssignmentClaims {
                                 protocol_version: PROTOCOL.into(),
                                 tenant_id: "tenant".into(),
@@ -262,6 +306,8 @@ impl Client {
                                 assignment_version: "assignment-1".into(),
                                 resolved_via: json!({"layer":"subject"}),
                                 policy: profile.clone(),
+                                offered: offered.clone(),
+                                selected,
                             };
                             let payload = serde_json::to_vec(&claims).expect("claims");
                             serde_json::to_vec(&PolicyRefreshResponse {
@@ -276,6 +322,7 @@ impl Client {
                                     )
                                 },
                                 bundle: profile.as_ref().and_then(|policy| policy.bundle.clone()),
+                                bundles,
                             })
                             .expect("response")
                         };
@@ -296,6 +343,7 @@ impl Client {
                 requests,
                 refresh_status,
                 corrupt_response,
+                tamper_selected,
                 mode: mode_setting,
                 thread: Some(thread),
             },
@@ -306,7 +354,7 @@ impl Client {
     }
 }
 
-fn read_request(stream: &mut TcpStream) -> (String, String) {
+fn read_request(stream: &mut TcpStream) -> (String, String, Vec<String>) {
     stream.set_nonblocking(false).expect("blocking stream");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -340,10 +388,99 @@ fn read_request(stream: &mut TcpStream) -> (String, String) {
     }
     let mut body = vec![0; length];
     reader.read_exact(&mut body).expect("request body");
+    let mut select = Vec::new();
     if path == REFRESH_PATH {
-        let _: PolicyRefreshRequest = serde_json::from_slice(&body).expect("refresh context");
+        let context: PolicyRefreshRequest = serde_json::from_slice(&body).expect("refresh context");
+        assert_eq!(
+            context.protocol_version, PROTOCOL,
+            "client protocol version"
+        );
+        assert!(context.select.len() <= MAX_SELECTORS, "selector budget");
+        assert!(
+            context
+                .select
+                .iter()
+                .all(|selector| valid_selector(selector)),
+            "{:?}",
+            context.select
+        );
+        select = context.select;
     }
-    (path, request_id)
+    (path, request_id, select)
+}
+
+/// Export a profile document through the real CLI and sign it as the platform
+/// would, producing one `AssignedBundle` with its file bytes attached.
+#[allow(clippy::too_many_arguments)]
+fn export_and_sign(
+    test: &NonoTest,
+    rng: &SystemRandom,
+    pkcs8: &[u8],
+    trust: &PolicyTrustRoot,
+    groups: &serde_json::Value,
+    profile_id: &str,
+    revision: i64,
+    source_name: &str,
+    profile: &serde_json::Value,
+) -> AssignedBundle {
+    let source = test.root().join(source_name);
+    fs::write(&source, profile.to_string()).expect("source");
+    let output = test
+        .command()
+        .args(["profile", "show"])
+        .arg(&source)
+        .args(["--format", "bundle"])
+        .output()
+        .expect("export");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut export: UnsignedBundle =
+        serde_json::from_slice(&output.stdout).expect("exported files");
+    if groups != &json!({}) {
+        let bytes = serde_json::to_vec(groups).expect("groups");
+        export
+            .files
+            .insert("groups.json".into(), STANDARD.encode(&bytes));
+        let inventory = export.statement["subject"]
+            .as_array_mut()
+            .expect("inventory");
+        let entry = inventory
+            .iter_mut()
+            .find(|entry| entry["name"] == "groups.json")
+            .expect("groups entry");
+        entry["digest"]["sha256"] = json!(digest(&bytes).trim_start_matches("sha256:"));
+        entry["annotations"]["size"] = json!(bytes.len().to_string());
+    }
+    export.statement["predicate"]["revision"] = json!(revision);
+    let payload = serde_json::to_vec(&export.statement).expect("manifest");
+    let typ = nono::trust::IN_TOTO_PAYLOAD_TYPE;
+    let key =
+        EcdsaKeyPair::from_pkcs8(&aws_lc_rs::signature::ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8)
+            .expect("bundle key");
+    let signature = key
+        .sign(rng, &nono::trust::pae(typ, &payload))
+        .expect("bundle signature");
+    AssignedBundle {
+        profile_id: profile_id.into(),
+        revision,
+        delta_version: 0,
+        content_digest: digest(&payload),
+        bundle: Some(SignedBundle {
+            signature: json!({
+                "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
+                "verificationMaterial": {"publicKey": {"hint": trust.key_id}, "tlogEntries": []},
+                "dsseEnvelope": {
+                    "payloadType": typ,
+                    "payload": STANDARD.encode(payload),
+                    "signatures": [{"sig": STANDARD.encode(signature.as_ref())}]
+                }
+            }),
+            files: export.files,
+        }),
+    }
 }
 
 fn static_profile() -> serde_json::Value {
@@ -2335,6 +2472,297 @@ fn advisory_local_layer_accepts_cli_bases_and_keeps_ungranted_paths_denied() {
     assert!(stdout.contains("ASSIGNED_ACCESS"), "{stdout}");
     assert!(stdout.contains("LOCAL_ACCESS"), "{stdout}");
     assert!(!stdout.contains("UNGRANTED_ACCESS"), "{stdout}");
+}
+
+/// An assignment that offers alternatives, each under `@platform/<selector>`.
+fn client_with_agent_profiles() -> Client {
+    Client::with_alternatives(
+        Some(static_profile()),
+        false,
+        json!({}),
+        vec![
+            (
+                "codex",
+                json!({"meta":{"name":"codex"}, "filesystem":{"read":["$HOME/selected.txt"]}}),
+            ),
+            ("pi", json!({"meta":{"name":"pi"}})),
+        ],
+    )
+}
+
+#[test]
+fn advisory_local_layer_selects_an_offered_agent_profile() {
+    let client = client_with_agent_profiles();
+    let selected = client.test.home().join("selected.txt");
+    fs::write(&selected, "SELECTED_ACCESS").expect("selected file");
+    client.test.write_profile(
+        "thin",
+        r#"{"extends":"@platform/codex","meta":{"name":"thin"}}"#,
+    );
+    let output = local_layer_command(&client.test, "thin")
+        .args(["--", "/bin/cat"])
+        .arg(&selected)
+        .output()
+        .expect("run");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("SELECTED_ACCESS"), "{stdout}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Platform + local layer"), "{stderr}");
+    assert!(stderr.contains("@platform/codex"), "{stderr}");
+    // Labelled by its selector and its own revision, not the default's.
+    assert!(stderr.contains("codex · revision 3"), "{stderr}");
+    let records = sessions(&client);
+    assert_eq!(records.len(), 1);
+    let policy = &records[0]["policy"];
+    assert_eq!(policy["policy_source"], "platform+local");
+    assert_eq!(policy["selected_selector"], "codex");
+    // The report names the profile that ran, not the assignment's default, so
+    // the platform cannot label the session with a profile it never used.
+    assert_eq!(policy["assigned_profile"], "assigned-codex");
+    assert_eq!(policy["assigned_revision"], 3);
+
+    // The alternative replaces the assignment's own profile rather than adding
+    // to it, so the default bundle's grants do not come along.
+    let denied = local_layer_command(&client.test, "thin")
+        .args(["--", "/bin/cat"])
+        .arg(&client.allowed)
+        .output()
+        .expect("run");
+    assert!(!denied.status.success());
+    assert!(!String::from_utf8_lossy(&denied.stdout).contains("ASSIGNED_ACCESS"));
+
+    // The assignment's own profile is still reachable, and records no selector.
+    client
+        .test
+        .write_profile("default-layer", r#"{"extends":"@platform"}"#);
+    let default = local_layer_command(&client.test, "default-layer")
+        .args(["--", "/bin/cat"])
+        .arg(&client.allowed)
+        .output()
+        .expect("run");
+    assert!(
+        default.status.success(),
+        "{}",
+        String::from_utf8_lossy(&default.stderr)
+    );
+    let record = sessions(&client)
+        .into_iter()
+        .find(|record| record["policy"]["selected_selector"].is_null())
+        .expect("a session on the assignment's own profile");
+    assert_eq!(record["policy"]["policy_source"], "platform+local");
+    assert_eq!(record["policy"]["assigned_profile"], "assigned");
+    assert_eq!(record["policy"]["assigned_revision"], 1);
+}
+
+#[test]
+fn advisory_selection_fails_closed_without_a_fresh_offer() {
+    let mut client = client_with_agent_profiles();
+    client.test.write_profile(
+        "unoffered",
+        r#"{"extends":"@platform/claude-code","meta":{"name":"unoffered"}}"#,
+    );
+    let output = local_layer_command(&client.test, "unoffered")
+        .args(["--", "/bin/echo", "MUST_NOT_RUN"])
+        .output()
+        .expect("run");
+    assert!(!output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("MUST_NOT_RUN"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("@platform/claude-code"), "{stderr}");
+    assert!(stderr.contains("@platform/codex"), "{stderr}");
+    assert!(stderr.contains("@platform/pi"), "{stderr}");
+
+    // A malformed selector is refused locally and never becomes a file, a
+    // sibling profile or a package reference.
+    client
+        .test
+        .write_profile("malformed", r#"{"extends":"@platform/Codex"}"#);
+    let malformed = local_layer_command(&client.test, "malformed")
+        .args(["--", "/bin/echo", "MUST_NOT_RUN"])
+        .output()
+        .expect("run");
+    assert!(!malformed.status.success());
+    assert!(!String::from_utf8_lossy(&malformed.stdout).contains("MUST_NOT_RUN"));
+    assert!(
+        String::from_utf8_lossy(&malformed.stderr).contains("invalid platform profile selector")
+    );
+
+    // One local layer resolves one platform base: the delivered group policy
+    // that governs it has to be unambiguous.
+    client
+        .test
+        .write_profile("mixed", r#"{"extends":["@platform","@platform/codex"]}"#);
+    let mixed = local_layer_command(&client.test, "mixed")
+        .args(["--", "/bin/echo", "MUST_NOT_RUN"])
+        .output()
+        .expect("run");
+    assert!(!mixed.status.success());
+    assert!(String::from_utf8_lossy(&mixed.stderr).contains("one platform base"));
+
+    // Selected profiles are never cached: an unreachable platform stops the
+    // session exactly as it does for the assignment's own profile.
+    client
+        .test
+        .write_profile("thin", r#"{"extends":"@platform/codex"}"#);
+    assert!(
+        local_layer_command(&client.test, "thin")
+            .args(["--", "/bin/echo", "LAYERED"])
+            .output()
+            .expect("run")
+            .status
+            .success()
+    );
+    client.platform.stop();
+    let offline = local_layer_command(&client.test, "thin")
+        .args(["--", "/bin/echo", "MUST_NOT_RUN"])
+        .output()
+        .expect("run");
+    assert!(!offline.status.success());
+    assert!(!String::from_utf8_lossy(&offline.stdout).contains("MUST_NOT_RUN"));
+    assert!(String::from_utf8_lossy(&offline.stderr).contains("could not be refreshed"));
+}
+
+#[test]
+fn a_tampered_alternative_fails_verification_before_the_command_runs() {
+    let client = client_with_agent_profiles();
+    client
+        .test
+        .write_profile("thin", r#"{"extends":"@platform/codex"}"#);
+    client
+        .test
+        .write_profile("default-layer", r#"{"extends":"@platform"}"#);
+    let run = |name: &str, argument: &str| {
+        local_layer_command(&client.test, name)
+            .args(["--", "/bin/echo", argument])
+            .output()
+            .expect("run")
+    };
+    // The alternative runs while its bundle is intact, so the refusal below is
+    // the tampering and not some unrelated failure.
+    assert!(run("thin", "LAYERED").status.success());
+
+    client
+        .platform
+        .tamper_selected
+        .store(true, Ordering::SeqCst);
+    let output = run("thin", "MUST_NOT_RUN");
+    assert!(!output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("MUST_NOT_RUN"));
+    // Named explicitly: passing here has to mean the digest was checked, not
+    // that the tampering happened to leave the bytes unchanged.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("bundle verification failed"), "{stderr}");
+    assert!(stderr.contains("policy.json"), "{stderr}");
+
+    // A selected bundle is bound by its own entry's content_digest, so only the
+    // tampered alternative is refused: the assignment's own profile still runs.
+    assert!(run("default-layer", "DEFAULT").status.success());
+    assert!(!run("thin", "MUST_NOT_RUN").status.success());
+}
+
+#[test]
+fn platform_status_lists_the_profiles_a_device_may_select() {
+    let client = client_with_agent_profiles();
+    let status = |client: &Client| {
+        let output = client
+            .test
+            .command()
+            .args(["platform", "status", "--refresh"])
+            .output()
+            .expect("status");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    };
+    let text = status(&client);
+    assert!(text.contains("Alternatives"), "{text}");
+    assert!(text.contains("codex, pi"), "{text}");
+    assert!(text.contains("@platform/<selector>"), "{text}");
+
+    // Selection is advisory-only; an enforced device is offered nothing.
+    client.platform.mode.store(2, Ordering::SeqCst);
+    let enforced = status(&client);
+    assert!(!enforced.contains("Alternatives"), "{enforced}");
+}
+
+#[test]
+fn a_named_platform_base_is_device_specific_but_authored_and_inspected_locally() {
+    let client = client_with_agent_profiles();
+    let source = client.test.root().join("named-layer.json");
+    fs::write(
+        &source,
+        r#"{"extends":"@platform/codex","meta":{"name":"named"}}"#,
+    )
+    .expect("layer");
+    // A bundle export must stay self-contained: a named alternative is as
+    // device-specific as the assignment's own profile.
+    let before = client.platform.requests.load(Ordering::SeqCst);
+    let bundle = client
+        .test
+        .command()
+        .args(["profile", "show"])
+        .arg(&source)
+        .args(["--format", "bundle"])
+        .output()
+        .expect("export");
+    assert!(!bundle.status.success());
+    let stderr = String::from_utf8_lossy(&bundle.stderr);
+    assert!(stderr.contains("cannot be exported"), "{stderr}");
+    assert!(stderr.contains("@platform/codex"), "{stderr}");
+    assert_eq!(client.platform.requests.load(Ordering::SeqCst), before);
+
+    // A layer can be authored before the device knows the offer, and a
+    // malformed selector is refused at authoring time.
+    let init = |name: &str, base: &str| {
+        client
+            .test
+            .command()
+            .args(["profile", "init", name, "--extends", base])
+            .output()
+            .expect("init")
+    };
+    let generated = init("codex-layer", "@platform/codex");
+    assert!(
+        generated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+    let malformed = init("bad-layer", "@platform/Codex");
+    assert!(!malformed.status.success());
+    assert!(
+        String::from_utf8_lossy(&malformed.stderr).contains("invalid platform profile selector")
+    );
+
+    // Inspection resolves the alternative through one fresh verified refresh.
+    let before = client.platform.requests.load(Ordering::SeqCst);
+    let validated = client
+        .test
+        .command()
+        .args(["profile", "validate", "codex-layer", "--json"])
+        .output()
+        .expect("validate");
+    assert!(
+        validated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&validated.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&validated.stdout).expect("validation JSON")["valid"],
+        true
+    );
+    assert_eq!(client.platform.requests.load(Ordering::SeqCst), before + 1);
 }
 
 #[test]

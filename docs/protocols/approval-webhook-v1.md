@@ -122,9 +122,10 @@ remain denied, so forwarded destinations need static allowlist grants.
 
 ### Remote approval display
 
-With a PTY session, a remote approval pending for at least 300 ms opens a
-supervisor-owned approval view using the usual platform summary format. Agent
-output continues updating the captured screen while the view is visible.
+With a PTY session, nono opens the approval view after a 300 ms delay. For
+signed platform approvals, the delay starts when the platform confirms the
+request is pending. Agent output continues updating the captured screen while
+the view is visible.
 Approval, denial, timeout or backend failure restores the current agent screen.
 Esc returns to the agent without cancelling or deciding the request. Concurrent
 requests remain tracked independently; a new request can reopen the view.
@@ -349,13 +350,18 @@ POST /api/v1/approvals
 ```
 
 The server verifies the signature, derives the tenant from the enrolled
-subject, records the request, and holds the connection for up to
-`min(X-Nono-Timeout-Secs - margin, its own cap)` waiting for a decision. It
-answers:
+subject, evaluates the assigned policy, and records the request. A client
+can send `X-Nono-Approval-Response: immediate` to receive the recorded
+status without holding the submit connection open. Requests without the
+hint can wait for up to `min(X-Nono-Timeout-Secs - margin, its own cap)`.
 
 - `200` with a final status when a decision exists, including an immediate
-  decision from a standing grant;
-- `202` with `state: "pending"` when the hold expires without a decision.
+  decision from a standing grant.
+- `202` with `state: "pending"` when a reviewer decision is still needed.
+
+nono starts its terminal approval view only after receiving a pending
+status. Older servers may ignore the hint, delaying the view until the
+submit hold expires.
 
 ### Poll
 

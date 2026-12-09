@@ -125,14 +125,21 @@ fn cmd_init(args: ProfileInitArgs) -> Result<()> {
         }
     }
 
-    // A generated layer can be authored before a device is enrolled.
-    if let Some(ref base) = args.extends
-        && base != profile::PLATFORM_ASSIGNED_BASE
-        && !profile_exists(base)
-    {
-        return Err(NonoError::ProfileParse(extends_target_not_found_message(
-            base,
-        )));
+    // A generated layer can be authored before a device is enrolled, so a
+    // reserved platform base skips the local existence check. A malformed
+    // selector still fails here rather than at the next launch.
+    if let Some(ref base) = args.extends {
+        match profile::platform_base_selector(base) {
+            Some(selector) => {
+                selector?;
+            }
+            None if !profile_exists(base) => {
+                return Err(NonoError::ProfileParse(extends_target_not_found_message(
+                    base,
+                )));
+            }
+            None => {}
+        }
     }
 
     // Validate --groups against embedded policy

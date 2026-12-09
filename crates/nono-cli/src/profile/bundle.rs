@@ -95,10 +95,14 @@ impl Collector {
         }
         let mut references = Vec::new();
         for name in raw.extends.unwrap_or_default() {
-            if name == super::PLATFORM_ASSIGNED_BASE {
-                return Err(NonoError::ProfileInheritance(
-                    "'@platform' depends on a device assignment and cannot be exported in a policy bundle".into(),
-                ));
+            // Prefix match, not equality: a named alternative such as
+            // `@platform/codex` is just as device-specific as `@platform`, and
+            // an equality check would let it through into an exported bundle
+            // and break the self-contained-sources guarantee.
+            if super::platform_base_selector(&name).is_some() {
+                return Err(NonoError::ProfileInheritance(format!(
+                    "'{name}' depends on a device assignment and cannot be exported in a policy bundle"
+                )));
             }
             let (base, base_path, identity) =
                 match load_base_profile_raw(&name, source.and_then(Path::parent), source)? {
@@ -268,6 +272,21 @@ mod tests {
     use crate::capability_ext::CapabilitySetExt;
     use serde_json::json;
 
+    /// Layer `selected` over one assigned profile, whichever platform base it names.
+    fn over_assigned(
+        selected: &str,
+        assigned: &Profile,
+        policy: &crate::policy::Policy,
+    ) -> Result<ManagedProfile> {
+        super::super::load_profile_over_assigned(selected, &[], |_| {
+            Ok(ManagedProfile {
+                profile: assigned.clone(),
+                policy: policy.clone(),
+            })
+        })
+        .map(|(layered, _)| layered)
+    }
+
     fn sources(value: serde_json::Value) -> PolicySources {
         PolicySources {
             root: value["root"].clone(),
@@ -312,9 +331,7 @@ mod tests {
             let parse = |value| parse_sources(&sources(value)).expect("delivered policy");
             let (assigned, policy) = parse(delivered.clone());
             write_layer(&["@platform", "example/local"]);
-            let merged =
-                super::super::load_profile_over_assigned(selected, &[], &assigned, &policy)
-                    .expect("local layer");
+            let merged = over_assigned(selected, &assigned, &policy).expect("local layer");
             assert_eq!(merged.profile.packs, ["example/local"]);
             assert!(merged.policy.groups.contains_key("pack-read"));
             assert!(merged.policy.groups["platform-required"].required);
@@ -331,25 +348,46 @@ mod tests {
 
             delivered["groups"]["pack-read"] = groups["pack-read"].clone();
             let (_, shared) = parse(delivered.clone());
-            assert!(
-                super::super::load_profile_over_assigned(selected, &[], &assigned, &shared).is_ok()
-            );
+            assert!(over_assigned(selected, &assigned, &shared).is_ok());
             delivered["groups"]["pack-read"]["required"] = serde_json::json!(true);
             let (_, conflicting) = parse(delivered);
             assert!(
-                super::super::load_profile_over_assigned(selected, &[], &assigned, &conflicting)
+                over_assigned(selected, &assigned, &conflicting)
                     .expect_err("local pack must not replace a Platform group")
                     .to_string()
                     .contains("conflicts with another group")
             );
 
             write_layer(&["example/missing", "@platform"]);
-            assert!(super::super::extends_platform_assigned(selected, &[]));
+            assert!(super::super::extends_platform_assigned(selected, &[]).default);
             assert!(
-                super::super::load_profile_over_assigned(selected, &[], &assigned, &policy)
+                over_assigned(selected, &assigned, &policy)
                     .expect_err("missing pack")
                     .to_string()
                     .contains("nono pull example/missing")
+            );
+
+            // A named alternative composes with a local pack exactly as the
+            // assignment's own profile does, and a missing pack in one branch
+            // does not hide the alternative from the pre-flight walk.
+            write_layer(&["@platform/codex", "example/local"]);
+            let (merged, selector) =
+                super::super::load_profile_over_assigned(selected, &[], |selector| {
+                    assert_eq!(selector, Some("codex"));
+                    Ok(ManagedProfile {
+                        profile: assigned.clone(),
+                        policy: policy.clone(),
+                    })
+                })
+                .expect("named base with a local pack");
+            assert_eq!(selector.as_deref(), Some("codex"));
+            assert_eq!(merged.profile.packs, ["example/local"]);
+            assert!(merged.policy.groups.contains_key("pack-read"));
+            write_layer(&["example/missing", "@platform/codex"]);
+            assert!(
+                super::super::extends_platform_assigned(selected, &[])
+                    .selectors
+                    .contains("codex")
             );
         });
     }

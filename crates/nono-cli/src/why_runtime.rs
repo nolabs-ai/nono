@@ -130,7 +130,7 @@ pub(crate) fn run_why(args: WhyArgs) -> Result<()> {
 
     let inspection = profile::inspection::Inspection::default();
     let load_profile = |name: &str| {
-        if profile::extends_platform_assigned(name, &args.extends) {
+        if !profile::extends_platform_assigned(name, &args.extends).is_empty() {
             inspection.named(name, &args.extends)
         } else {
             profile::load_profile_with_extends(name, &args.extends).map(|profile| (profile, None))

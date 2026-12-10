@@ -71,6 +71,7 @@ fn config(caps: &CapabilitySet, filesystem: bool, proxy: bool) -> ExecConfig<'_>
             proc_comm_notify: filesystem,
         },
         sandbox_policy: LinuxSandboxPolicy::Auto,
+        deny_vsock: false,
         namespaces: None,
         mount_mask: None,
         scoped_proxy_handles: &[],
@@ -979,6 +980,7 @@ fn tool_gate_with_combined_notifications() -> Result<()> {
                 scoped_proxy_env_vars: &Default::default(),
                 proxy_trust_bundle_paths: &[],
                 shared_broker: None,
+                deny_vsock: false,
             },
         )?;
         let outcome = (|| -> Result<()> {

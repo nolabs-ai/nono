@@ -143,6 +143,8 @@ struct ToolSandboxState {
     token_broker: crate::tool_sandbox::token_broker::SharedBroker,
     /// Approval backend registry for invocation-policy and intercept approvals.
     approval_backends: nono_proxy::approval::ApprovalBackendRegistry,
+    /// Deny `AF_VSOCK` to every mediated command (`nono run --host`).
+    deny_vsock: bool,
 }
 
 /// Pre-computed runtime-baseline files (ELF dependency closures + system files)
@@ -283,6 +285,7 @@ impl PreparedToolSandboxRuntime {
             scoped_proxy_env_vars,
             proxy_trust_bundle_paths,
             shared_broker,
+            deny_vsock,
         } = input;
 
         let start_total = std::time::Instant::now();
@@ -428,6 +431,7 @@ impl PreparedToolSandboxRuntime {
                 token_broker: shared_broker
                     .unwrap_or_else(crate::tool_sandbox::token_broker::new_shared_broker),
                 approval_backends,
+                deny_vsock,
             }),
             listener: Arc::new(listener),
             url_listener,
@@ -892,6 +896,11 @@ fn prepare_launcher_command(
     let abi = Sandbox::detect_abi()?;
     let sandbox =
         Sandbox::prepare_seccomp_with_abi(&caps, &abi, nono::SeccompOpts::network_baseline())?;
+    let sandbox = if state.deny_vsock {
+        sandbox.with_vsock_denied()
+    } else {
+        sandbox
+    };
     let exec_paths: Vec<PathBuf> = spec
         .allowed_exec_paths
         .iter()
@@ -6572,6 +6581,7 @@ mod tests {
             approval_backends: nono_proxy::approval::ApprovalBackendRegistry::singleton(Arc::new(
                 crate::terminal_approval::TerminalApproval,
             )),
+            deny_vsock: false,
         }
     }
 

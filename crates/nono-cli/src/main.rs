@@ -31,6 +31,7 @@ mod exec_strategy;
 mod execution_runtime;
 #[cfg(unix)]
 mod hook_runtime;
+mod host_approval;
 mod host_client;
 mod instruction_deny;
 #[cfg(target_os = "linux")]

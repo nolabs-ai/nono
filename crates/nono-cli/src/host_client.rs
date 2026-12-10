@@ -36,6 +36,16 @@ pub(crate) struct HostAddress {
     pub port: u32,
 }
 
+/// The host connection of a session that fetched its policy from a host.
+#[derive(Debug, Clone)]
+pub(crate) struct HostSession {
+    pub address: HostAddress,
+    /// The session identifier the host assigned, if any.
+    pub session: Option<String>,
+    /// The content digest of the bundle the host served.
+    pub policy_version: String,
+}
+
 /// Parse `vsock://<cid>:<port>`.
 pub(crate) fn parse_host_url(url: &str) -> Result<HostAddress> {
     let invalid = || {
@@ -79,7 +89,7 @@ fn prepare_from_host(
     let address = parse_host_url(url)?;
     let mut stream = connect(address)?;
     set_timeouts(&stream, POLICY_FETCH_TIMEOUT)?;
-    let served = fetch_policy(&mut stream, session, &args.policy_inputs)?;
+    let served = fetch_policy(&mut stream, session.clone(), &args.policy_inputs)?;
     let (managed, policy_session) = load_served(&served, &args.policy_inputs)?;
     tracing::info!(
         profile = %served.assignment.profile_id,
@@ -94,6 +104,11 @@ fn prepare_from_host(
             crate::platform_policy::display::session_summary(&policy_session)
         );
     }
+    args.host = Some(HostSession {
+        address,
+        session,
+        policy_version: served.assignment.content_digest.clone(),
+    });
     args.managed_profile = Some(managed);
     args.policy_session = Some(policy_session);
     Ok(())
@@ -203,6 +218,28 @@ pub(crate) fn load_served(
     Ok((managed, session))
 }
 
+/// Refuse approvals a `--host` session cannot send to the host yet.
+///
+/// File and capability approvals go to the host. Network, endpoint and command
+/// approvals would still run in the guest, so a served policy that configures
+/// them refuses the session rather than deciding anything locally.
+pub(crate) fn validate_host_approvals(
+    prepared: &crate::sandbox_prepare::PreparedSandbox,
+) -> Result<()> {
+    let command_approvals = prepared
+        .command_policies
+        .as_ref()
+        .is_some_and(|policies| !policies.approval_backends.is_empty());
+    if command_approvals || !prepared.network_approval_backends.is_empty() {
+        return Err(NonoError::ConfigParse(
+            "the host's policy configures network or command approval backends, \
+             which --host does not support yet; only file approvals can be sent to the host"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn unexpected(wanted: &str) -> NonoError {
     NonoError::SandboxInit(format!(
         "host supervisor sent an unexpected message; expected {wanted}"
@@ -210,7 +247,7 @@ fn unexpected(wanted: &str) -> NonoError {
 }
 
 #[cfg(target_os = "linux")]
-fn connect(address: HostAddress) -> Result<std::fs::File> {
+pub(crate) fn connect(address: HostAddress) -> Result<std::fs::File> {
     use nix::sys::socket::{AddressFamily, SockFlag, SockType, VsockAddr, connect, socket};
     use std::os::fd::AsRawFd;
 
@@ -231,14 +268,14 @@ fn connect(address: HostAddress) -> Result<std::fs::File> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn connect(_address: HostAddress) -> Result<std::fs::File> {
+pub(crate) fn connect(_address: HostAddress) -> Result<std::fs::File> {
     Err(NonoError::UnsupportedPlatform(
         "--host is only supported on Linux".to_string(),
     ))
 }
 
 #[cfg(target_os = "linux")]
-fn set_timeouts(stream: &std::fs::File, timeout: Duration) -> Result<()> {
+pub(crate) fn set_timeouts(stream: &std::fs::File, timeout: Duration) -> Result<()> {
     use nix::sys::socket::{setsockopt, sockopt};
     use nix::sys::time::TimeVal;
 
@@ -254,7 +291,7 @@ fn set_timeouts(stream: &std::fs::File, timeout: Duration) -> Result<()> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn set_timeouts(_stream: &std::fs::File, _timeout: Duration) -> Result<()> {
+pub(crate) fn set_timeouts(_stream: &std::fs::File, _timeout: Duration) -> Result<()> {
     Ok(())
 }
 

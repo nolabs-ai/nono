@@ -1071,6 +1071,9 @@ pub struct SandboxArgs {
     pub(crate) managed_profile: Option<crate::profile::bundle::ManagedProfile>,
     #[arg(skip)]
     pub(crate) policy_session: Option<crate::platform_policy::PolicySession>,
+    /// Set when the session's policy came from a host (`nono run --host`).
+    #[arg(skip)]
+    pub(crate) host: Option<crate::host_client::HostSession>,
     // ── Filesystem ───────────────────────────────────────────────────────
     /// Allow read+write access to a directory (recursive)
     #[arg(
@@ -1932,6 +1935,7 @@ impl From<WrapSandboxArgs> for SandboxArgs {
             policy_inputs: args.policy_inputs,
             managed_profile: None,
             policy_session: None,
+            host: None,
             allow: args.allow,
             read: args.read,
             write: args.write,

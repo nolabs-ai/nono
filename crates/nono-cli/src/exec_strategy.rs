@@ -313,6 +313,11 @@ pub struct ExecConfig<'a> {
     /// Linux network enforcement backend for this session.
     #[cfg(target_os = "linux")]
     pub sandbox_policy: crate::profile::LinuxSandboxPolicy,
+    /// Deny `AF_VSOCK` and `io_uring_setup()` to the sandboxed child in every
+    /// network mode, so it cannot reach the host supervisor itself
+    /// (`nono run --host`).
+    #[cfg(target_os = "linux")]
+    pub deny_vsock: bool,
     /// Opt-in namespace isolation (NEP-0004). When set, the child is launched
     /// through the raw-clone bootstrap, which enters these namespaces before
     /// Landlock and seccomp apply. Partial application is fatal.
@@ -1208,6 +1213,13 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                     }
                 };
 
+                let sandbox_result = sandbox_result.and_then(|fallback| {
+                    if config.deny_vsock {
+                        nono::sandbox::install_seccomp_deny_vsock().map(|()| fallback)
+                    } else {
+                        Ok(fallback)
+                    }
+                });
                 match sandbox_result {
                     Ok(_fallback) => {}
                     Err(e) => {

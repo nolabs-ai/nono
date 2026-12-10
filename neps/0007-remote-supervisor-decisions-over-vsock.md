@@ -432,11 +432,12 @@ has a chain for resume from an earlier snapshot, detected by a
 starts a new chain whose first record names the previous head, and never
 rewrites the old one.
 
-Only a host-side decider writes these events. A verifier that does not know
-a variant fails on any log that contains it, so every verifier that will
-read host-side ledgers must be released with support for the variants before
-any decider in that deployment writes one. That includes verifiers in
-platforms that ingest nono audit logs.
+Only a host-side decider writes these events. Verifiers from nono v0.82.0
+read an event type they do not know as unrecognised and still verify the
+chain over it. Older verifiers fail on any log that contains one, so a
+deployment must not run a host-side decider while it still verifies
+host-side ledgers with a nono older than v0.82.0. That includes verifiers
+in platforms that ingest nono audit logs.
 
 ### 4. Credential placement
 
@@ -618,9 +619,8 @@ All opt-in. Without `--host`, nothing new runs:
 - Profile credential sections keep working.
 - No `AF_VSOCK` or `io_uring_setup()` denial is added unless `--host` is set.
 
-Older nono versions reading a log that contains the new events will not
-recognise the variants; the verifier test covering all payload variants is
-updated.
+nono versions from v0.82.0 verify a log that contains the new events,
+reading them as unrecognised. Older versions fail on it.
 
 ### Delivery
 

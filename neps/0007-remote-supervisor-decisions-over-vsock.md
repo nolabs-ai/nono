@@ -3,7 +3,7 @@ nep: 0007
 title: Supervisor decisions, audit and credentials outside a microVM guest
 authors:
   - Luke Hinds
-status: draft
+status: proposed
 created: 2026-10-16
 breaking:
 superseded-by:

@@ -182,17 +182,19 @@ fn assignment_rows(policy: &AssignmentClaims) -> String {
     };
     text.push_str(&summary_row("Policy", &profile));
     // Selection is advisory-only; an enforced device is offered nothing.
-    if policy.management_mode == "advisory" && !policy.offered.is_empty() {
-        let offers = policy
-            .offered
-            .iter()
-            .map(|offer| safe_text(&offer.selector))
-            .collect::<Vec<_>>()
-            .join(", ");
-        text.push_str(&summary_row(
-            "Alternatives",
-            &format!("{offers} · extend \"@platform/<selector>\""),
-        ));
+    if policy.management_mode == "advisory" {
+        let alternatives = if policy.offered.is_empty() {
+            "none offered by this assignment".to_string()
+        } else {
+            let offers = policy
+                .offered
+                .iter()
+                .map(|offer| safe_text(&offer.selector))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{offers} · extend \"@platform/<selector>\"")
+        };
+        text.push_str(&summary_row("Alternatives", &alternatives));
     }
     if policy.policy.is_none()
         && let Some(name) = assigned_name(policy)

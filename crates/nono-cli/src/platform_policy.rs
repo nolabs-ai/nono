@@ -613,7 +613,10 @@ fn unavailable_base(claims: &AssignmentClaims, base: &str) -> String {
         .collect::<Vec<_>>();
     if offered.is_empty() {
         format!(
-            "this device's platform assignment does not offer '{base}' and offers no alternatives"
+            "this device's platform assignment does not offer '{base}' and offers no \
+             alternatives. Publishing a profile does not offer it: an administrator adds it to \
+             this device's assignment. Run 'nono platform status --refresh' to see what this \
+             device is offered"
         )
     } else {
         format!(
@@ -694,6 +697,7 @@ fn prepare_start_inner(args: &mut SandboxArgs, silent: bool) -> Result<()> {
         .as_deref()
         .map(|name| profile::extends_platform_assigned(name, &args.extends))
         .unwrap_or_default();
+    requested.validate()?;
     let claims = match refresh_inner(&state, false, &requested.selectors) {
         Ok(claims) => claims,
         Err(error)

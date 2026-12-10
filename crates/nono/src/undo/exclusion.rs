@@ -110,12 +110,12 @@ impl ExclusionFilter {
     #[must_use]
     pub fn is_excluded(&self, path: &Path) -> bool {
         // Force-include overrides all exclusions
-        if self.matches_force_include(path) {
+        if self.is_force_included(path) {
             return false;
         }
 
         // Check client-supplied patterns
-        if self.matches_exclude_patterns(path) {
+        if matches_patterns(&self.exclude_patterns, path) {
             return true;
         }
 
@@ -135,31 +135,10 @@ impl ExclusionFilter {
         false
     }
 
-    /// Check if the path matches a client-supplied exclusion pattern.
-    fn matches_exclude_patterns(&self, path: &Path) -> bool {
-        for pattern in &self.exclude_patterns {
-            if Path::new(pattern).is_absolute() {
-                if path.starts_with(Path::new(pattern)) {
-                    return true;
-                }
-            } else if pattern.contains('/') {
-                // Multi-component pattern: substring match on full path
-                let path_str = path.to_string_lossy();
-                if path_str.contains(pattern.as_str()) {
-                    return true;
-                }
-            } else {
-                // Single component: exact match against each path component
-                for component in path.components() {
-                    if let std::path::Component::Normal(name) = component
-                        && name.to_string_lossy() == *pattern
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
+    /// Check whether a force-include pattern overrides exclusions for this path.
+    #[must_use]
+    pub fn is_force_included(&self, path: &Path) -> bool {
+        matches_patterns(&self.force_include, path)
     }
 
     /// Check if the filename matches any client-supplied glob pattern.
@@ -171,33 +150,21 @@ impl ExclusionFilter {
         }
         false
     }
+}
 
-    /// Check if path matches any force-include pattern.
-    ///
-    /// Uses the same matching rules as `matches_exclude_patterns`.
-    fn matches_force_include(&self, path: &Path) -> bool {
-        for pattern in &self.force_include {
-            if Path::new(pattern).is_absolute() {
-                if path.starts_with(Path::new(pattern)) {
-                    return true;
-                }
-            } else if pattern.contains('/') {
-                let path_str = path.to_string_lossy();
-                if path_str.contains(pattern.as_str()) {
-                    return true;
-                }
-            } else {
-                for component in path.components() {
-                    if let std::path::Component::Normal(name) = component
-                        && name.to_string_lossy() == *pattern
-                    {
-                        return true;
-                    }
-                }
-            }
+fn matches_patterns(patterns: &[String], path: &Path) -> bool {
+    patterns.iter().any(|pattern| {
+        let pattern_path = Path::new(pattern);
+        if pattern_path.is_absolute() {
+            path.starts_with(pattern_path)
+        } else if pattern.contains('/') {
+            path.to_string_lossy().contains(pattern.as_str())
+        } else {
+            path.components().any(|component| {
+                matches!(component, std::path::Component::Normal(name) if name.to_string_lossy() == *pattern)
+            })
         }
-        false
-    }
+    })
 }
 
 #[cfg(test)]

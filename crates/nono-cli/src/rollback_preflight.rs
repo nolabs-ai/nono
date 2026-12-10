@@ -48,7 +48,7 @@ const PROBE_TIME_CAP: Duration = Duration::from_secs(2);
 
 /// Result of the preflight scan.
 pub(crate) struct PreflightResult {
-    /// Heavy directories found that are NOT covered by the exclusion filter.
+    /// Heavy directories to auto-exclude.
     pub heavy_dirs: Vec<HeavyDir>,
     /// Lower-bound file count from bounded walk (only populated if heavy dirs found).
     pub probe_file_count: usize,
@@ -77,8 +77,8 @@ impl PreflightResult {
 
 /// Run the preflight scan on tracked paths against the exclusion filter.
 ///
-/// Phase 1 checks immediate children for known heavy directory names that are
-/// not already excluded. If none are found, returns early with an empty result.
+/// Phase 1 checks immediate children for heavy directories eligible for
+/// auto-exclusion. If none are found, returns early with an empty result.
 /// Phase 2 performs a bounded walk to estimate total file count.
 ///
 /// `extra_skip_dirs` are user-supplied names treated like built-in heavy dirs.
@@ -171,8 +171,7 @@ fn detect_heavy_dirs(
                 continue;
             };
 
-            // Skip already-excluded directories
-            if exclusion.is_excluded(&path) {
+            if exclusion.is_force_included(&path) || exclusion.is_excluded(&path) {
                 continue;
             }
 
@@ -266,10 +265,9 @@ fn is_symlink(path: &std::path::Path) -> bool {
 /// This is the default behavior: auto-exclude heavy dirs and transparently
 /// tell the user what happened. No prompt, no blocking.
 ///
-/// `excluded` contains only the dirs that were actually auto-excluded (after
-/// `--rollback-include` filtering). `result` provides the probe metrics.
-pub(crate) fn print_auto_exclude_notice(excluded: &[&HeavyDir], result: &PreflightResult) {
-    let names: Vec<String> = excluded
+pub(crate) fn print_auto_exclude_notice(result: &PreflightResult) {
+    let names: Vec<String> = result
+        .heavy_dirs
         .iter()
         .map(|d| format!("{} ({})", d.path.display(), d.description))
         .collect();
@@ -280,7 +278,7 @@ pub(crate) fn print_auto_exclude_notice(excluded: &[&HeavyDir], result: &Preflig
     };
     eprintln!(
         "  [nono] Rollback: auto-excluded {} [{}] in {:.1}s. \
-         Use --rollback-include <name> or --rollback-all to include.",
+         Use --rollback-include <pattern> or --rollback-all to include.",
         names.join(", "),
         file_info,
         result.probe_duration.as_secs_f64(),
@@ -416,6 +414,32 @@ mod tests {
         };
         assert_eq!(hd.path, PathBuf::from("/project/target"));
         assert_eq!(hd.description, "build artifacts");
+    }
+
+    #[test]
+    fn preflight_respects_absolute_force_includes() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        let kept = first.join("dist");
+        let excluded = second.join("dist");
+        std::fs::create_dir_all(&kept).expect("create force-included directory");
+        std::fs::create_dir_all(&excluded).expect("create other directory");
+        let filter = ExclusionFilter::new(
+            ExclusionConfig {
+                use_gitignore: false,
+                force_include: vec![kept.to_string_lossy().into_owned()],
+                ..ExclusionConfig::default()
+            },
+            dir.path(),
+        )
+        .expect("filter");
+
+        assert!(!run_preflight(std::slice::from_ref(&first), &filter, &[]).needs_warning());
+
+        let result = run_preflight(&[first, second], &filter, &[]);
+        assert_eq!(result.heavy_dirs.len(), 1);
+        assert_eq!(result.heavy_dirs[0].path, excluded);
     }
 
     #[test]

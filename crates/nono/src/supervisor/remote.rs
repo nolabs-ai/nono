@@ -13,10 +13,22 @@
 //! - 2: the requester sends a [`RemoteApprovalAck`] for each response it
 //!   accepts.
 //! - 3: every message is tagged ([`GuestMessage`], [`HostMessage`]), so policy
-//!   fetch and decisions share one connection. The guest fetches its profile
+//!   fetch and decisions share one connection. The guest fetches its policy
 //!   ([`RemotePolicyRequest`]) before starting the sandbox, states its session
 //!   and policy version in each request, and reports the outcome of each
 //!   decision ([`RemoteApprovalOutcome`]) after acknowledging it.
+//!
+//! # Policy
+//!
+//! The host serves a nono bundle (`nono-bundle-v1`): an inventory of files,
+//! the policy and everything it depends on, so nothing is resolved from the
+//! guest's own image. The [`RemotePolicyResponse`] carries the assignment and
+//! the inventory; the files follow as [`RemoteBundleChunk`]s, each small
+//! enough for a decision-sized frame. [`BundleReceiver`] checks the transfer
+//! against the inventory. The bundle may be signed, for example when a host
+//! relays one a platform published; verifying that signature, and loading the
+//! policy, is left to the caller. The connection, not the signature, is what
+//! makes a served bundle authoritative for the guest.
 //!
 //! A host accepts any version from [`REMOTE_PROTOCOL_MIN_VERSION`] to
 //! [`REMOTE_PROTOCOL_VERSION`] and refuses anything else by closing the
@@ -28,7 +40,7 @@
 //! The same encoding as [`SupervisorSocket`](super::SupervisorSocket): a
 //! 4-byte big-endian length followed by a JSON payload. Decision messages are
 //! capped at [`MAX_DECISION_MESSAGE_SIZE`]; a policy response, which carries a
-//! whole profile, at [`MAX_POLICY_MESSAGE_SIZE`]. No file descriptors are
+//! bundle's inventory and signature, at [`MAX_POLICY_MESSAGE_SIZE`]. No file descriptors are
 //! passed.
 //!
 //! # Security
@@ -37,18 +49,18 @@
 //! anything in a message (path, PID, session) as proof of who sent it: it
 //! derives the caller's identity from the transport, and treats the session as
 //! a claim scoped to that identity. A guest accepts a response only for the
-//! request in flight, and a profile only if it matches its digest.
+//! request in flight, and a bundle only if its inventory matches the
+//! assignment's content digest and every file matches the inventory.
 
-use crate::capability::AccessMode;
 use crate::error::{NonoError, Result};
 use crate::supervisor::socket::{LENGTH_PREFIX_SIZE, MAX_MESSAGE_SIZE};
 use crate::supervisor::types::{ApprovalDecision, ApprovalRequest};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{Read, Write};
-use std::path::PathBuf;
 
 /// Newest protocol version this build speaks.
 pub const REMOTE_PROTOCOL_VERSION: u32 = 3;
@@ -65,8 +77,20 @@ pub const MAX_DECISION_MESSAGE_SIZE: u32 = MAX_MESSAGE_SIZE;
 /// Largest policy response.
 pub const MAX_POLICY_MESSAGE_SIZE: u32 = 1024 * 1024;
 
-/// Prefix of a [`RemotePolicyResponse::policy_version`].
-const POLICY_VERSION_PREFIX: &str = "sha256:";
+/// Largest file chunk of a bundle transfer, before base64 encoding.
+pub const MAX_BUNDLE_CHUNK_BYTES: usize = 32 * 1024;
+
+/// Most files a served bundle may list, as in `nono-bundle-v1`.
+pub const MAX_BUNDLE_FILES: usize = 1_000;
+
+/// Largest total size of a served bundle's files, as in `nono-bundle-v1`.
+pub const MAX_BUNDLE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Largest bundle inventory, as in `nono-bundle-v1`.
+pub const MAX_BUNDLE_MANIFEST_BYTES: usize = 256 * 1024;
+
+/// Prefix of a bundle content digest.
+const DIGEST_PREFIX: &str = "sha256:";
 
 /// An approval request from the guest supervisor.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,7 +102,8 @@ pub struct RemoteApprovalRequest {
     /// VM runs a single session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
-    /// The `policy_version` the host served this session (version 3 and later).
+    /// The `content_digest` of the bundle the host served this session
+    /// (version 3 and later).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_version: Option<String>,
     /// The approval request, exactly as the guest supervisor built it.
@@ -127,23 +152,17 @@ pub struct RemoteApprovalOutcome {
     pub outcome: DecisionOutcome,
 }
 
-/// A grant the launcher added on the guest's command line, reported to the
-/// host with the policy fetch.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum LaunchGrant {
-    /// Filesystem access to a path.
-    Path {
-        /// The path, as given to the guest supervisor.
-        path: PathBuf,
-        /// The access granted.
-        access: AccessMode,
-        /// Whether the grant covers a single file rather than a directory.
-        is_file: bool,
-    },
+/// Where a launch option the guest was started with came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchInputSource {
+    /// The command line.
+    CommandLine,
+    /// An environment variable.
+    Environment,
 }
 
-/// The guest's request for the profile it must enforce (version 3 and later).
+/// The guest's request for the policy it must enforce (version 3 and later).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RemotePolicyRequest {
@@ -153,53 +172,120 @@ pub struct RemotePolicyRequest {
     /// session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
-    /// Grants the launcher added on the command line.
+    /// The launch options the guest was started with that affect policy, by
+    /// long name, and where each came from. Values are not sent. The host
+    /// accepts or refuses them, as managed policy does for overrides.
     #[serde(default)]
-    pub launch_grants: Vec<LaunchGrant>,
+    pub policy_inputs: BTreeMap<String, LaunchInputSource>,
+    /// The content digest of a bundle the guest already holds. The host may
+    /// then answer without the bundle if it is still current.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_digest: Option<String>,
 }
 
-/// The profile the host serves to a session (version 3 and later).
+/// What the host assigned to a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteAssignment {
+    /// Identifier of the assigned profile, chosen by whoever publishes it.
+    pub profile_id: String,
+    /// Display name, if the publisher gave one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Revision of the assigned profile.
+    pub revision: i64,
+    /// `sha256:` and the lowercase hex SHA-256 of the bundle inventory: the
+    /// policy version of every decision in the session.
+    pub content_digest: String,
+}
+
+/// A policy signing key, as managed policy pins it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteTrustRoot {
+    /// Signature algorithm.
+    pub algorithm: String,
+    /// Key identifier, matched against the signature's key hint.
+    pub key_id: String,
+    /// Encoded public key.
+    pub public_key: String,
+}
+
+/// A publisher's signature over a served bundle.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteBundleSignature {
+    /// The bundle's `bundle.sig`, unchanged.
+    pub bundle_sig: serde_json::Value,
+    /// The key it was signed with. A signature verified against it shows who
+    /// published the bundle; it does not make the host more or less trusted.
+    pub trust_root: RemoteTrustRoot,
+}
+
+/// The inventory of a served bundle.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteBundleHeader {
+    /// Standard base64 of the exact inventory bytes: an in-toto statement
+    /// whose subjects are the bundle's files.
+    pub manifest: String,
+    /// Present when the bundle is signed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<RemoteBundleSignature>,
+}
+
+/// The host's answer to a [`RemotePolicyRequest`] (version 3 and later).
+///
+/// When `bundle` is present, its files follow as [`RemoteBundleChunk`]s.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RemotePolicyResponse {
-    /// `sha256:` followed by the lowercase hex SHA-256 of `profile`.
-    pub policy_version: String,
-    /// The profile, as JSON text.
-    pub profile: String,
+    /// What the session is assigned.
+    pub assignment: RemoteAssignment,
+    /// The bundle, or absent when the guest already holds it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle: Option<RemoteBundleHeader>,
 }
 
 impl RemotePolicyResponse {
-    /// Build a response for `profile`, computing its `policy_version`.
-    #[must_use]
-    pub fn new(profile: String) -> Self {
-        Self {
-            policy_version: policy_version_of(&profile),
-            profile,
-        }
-    }
-
-    /// Check that `policy_version` is the digest of `profile`.
+    /// Whether the guest should keep the bundle it holds.
     ///
     /// # Errors
     ///
-    /// Returns an error if the digest does not match.
-    pub fn verify(&self) -> Result<()> {
-        if self.policy_version == policy_version_of(&self.profile) {
-            Ok(())
+    /// Returns an error if the host sent no bundle and the guest does not hold
+    /// the assigned one.
+    pub fn is_unchanged(&self, held_digest: Option<&str>) -> Result<bool> {
+        if self.bundle.is_some() {
+            return Ok(false);
+        }
+        if held_digest == Some(self.assignment.content_digest.as_str()) {
+            Ok(true)
         } else {
-            Err(NonoError::SandboxInit(
-                "Served profile does not match its policy version".to_string(),
+            Err(protocol_error(
+                "host sent no bundle, and the assigned one is not held".to_string(),
             ))
         }
     }
 }
 
-/// The `policy_version` of a profile: `sha256:` and its lowercase hex digest.
+/// Part of one file of a served bundle. A file's chunks arrive together and
+/// in order; a file of zero bytes is sent as one empty chunk.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteBundleChunk {
+    /// The file's path in the inventory.
+    pub path: String,
+    /// Standard base64 of at most [`MAX_BUNDLE_CHUNK_BYTES`] bytes.
+    pub data: String,
+}
+
+/// The content digest of a bundle inventory: `sha256:` and its lowercase hex
+/// SHA-256.
 #[must_use]
-pub fn policy_version_of(profile: &str) -> String {
-    let digest = Sha256::digest(profile.as_bytes());
-    let mut version = String::with_capacity(POLICY_VERSION_PREFIX.len() + digest.len() * 2);
-    version.push_str(POLICY_VERSION_PREFIX);
+pub fn content_digest_of(manifest: &[u8]) -> String {
+    let digest = Sha256::digest(manifest);
+    let mut version = String::with_capacity(DIGEST_PREFIX.len() + digest.len() * 2);
+    version.push_str(DIGEST_PREFIX);
     for byte in digest {
         // Writing to a String cannot fail.
         let _ = write!(version, "{byte:02x}");
@@ -207,11 +293,203 @@ pub fn policy_version_of(profile: &str) -> String {
     version
 }
 
+/// Split a bundle's files into the chunks a host sends, in path order.
+#[must_use]
+pub fn bundle_chunks(files: &BTreeMap<String, Vec<u8>>) -> Vec<RemoteBundleChunk> {
+    let mut chunks = Vec::new();
+    for (path, bytes) in files {
+        if bytes.is_empty() {
+            chunks.push(RemoteBundleChunk {
+                path: path.clone(),
+                data: String::new(),
+            });
+        }
+        for part in bytes.chunks(MAX_BUNDLE_CHUNK_BYTES) {
+            chunks.push(RemoteBundleChunk {
+                path: path.clone(),
+                data: crate::trust::base64::base64_encode(part),
+            });
+        }
+    }
+    chunks
+}
+
+/// A served bundle, received in full.
+#[derive(Debug, Clone)]
+pub struct ReceivedBundle {
+    /// The exact inventory bytes.
+    pub manifest: Vec<u8>,
+    /// The publisher's signature, if any.
+    pub signature: Option<RemoteBundleSignature>,
+    /// Each file in the inventory, by path.
+    pub files: BTreeMap<String, Vec<u8>>,
+}
+
+/// Receives a served bundle on the guest.
+///
+/// It checks the transfer: the inventory matches the assignment's content
+/// digest and the bundle limits, every chunk belongs to a listed file, and
+/// every file arrives whole and at its listed size. It does not check file
+/// digests, the signature or the policy itself: the caller verifies the
+/// complete bundle as it verifies any other.
+#[derive(Debug)]
+pub struct BundleReceiver {
+    manifest: Vec<u8>,
+    signature: Option<RemoteBundleSignature>,
+    sizes: BTreeMap<String, u64>,
+    files: BTreeMap<String, Vec<u8>>,
+    current: Option<String>,
+}
+
+impl BundleReceiver {
+    /// Start receiving the bundle a [`RemotePolicyResponse`] announced.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the inventory does not match the content digest,
+    /// cannot be read, or exceeds the bundle limits.
+    pub fn new(assignment: &RemoteAssignment, bundle: &RemoteBundleHeader) -> Result<Self> {
+        let manifest = crate::trust::base64::base64_decode(&bundle.manifest)
+            .map_err(|e| bundle_error(format!("inventory is not base64: {e}")))?;
+        if manifest.len() > MAX_BUNDLE_MANIFEST_BYTES {
+            return Err(bundle_error("inventory is too large".to_string()));
+        }
+        if content_digest_of(&manifest) != assignment.content_digest {
+            return Err(bundle_error(
+                "inventory does not match the assigned content digest".to_string(),
+            ));
+        }
+        let sizes = inventory_sizes(&manifest)?;
+        Ok(Self {
+            manifest,
+            signature: bundle.signature.clone(),
+            sizes,
+            files: BTreeMap::new(),
+            current: None,
+        })
+    }
+
+    /// Accept the next chunk.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the chunk is for a file that is not listed, already
+    /// received, or not the one in progress, or would make it larger than
+    /// listed. The guest should then abandon the transfer.
+    pub fn accept(&mut self, chunk: &RemoteBundleChunk) -> Result<()> {
+        let bytes = crate::trust::base64::base64_decode(&chunk.data)
+            .map_err(|e| bundle_error(format!("chunk for {:?} is not base64: {e}", chunk.path)))?;
+        if bytes.len() > MAX_BUNDLE_CHUNK_BYTES {
+            return Err(bundle_error(format!(
+                "chunk for {:?} is too large",
+                chunk.path
+            )));
+        }
+        let size = *self
+            .sizes
+            .get(&chunk.path)
+            .ok_or_else(|| bundle_error(format!("{:?} is not in the inventory", chunk.path)))?;
+        if self.current.as_deref() != Some(chunk.path.as_str()) {
+            if let Some(current) = &self.current {
+                return Err(bundle_error(format!(
+                    "{:?} started before {current:?} was complete",
+                    chunk.path
+                )));
+            }
+            if self.files.contains_key(&chunk.path) {
+                return Err(bundle_error(format!("{:?} was sent twice", chunk.path)));
+            }
+            self.files.insert(chunk.path.clone(), Vec::new());
+            self.current = Some(chunk.path.clone());
+        } else if bytes.is_empty() {
+            return Err(bundle_error(format!("empty chunk for {:?}", chunk.path)));
+        }
+        let file = self
+            .files
+            .get_mut(&chunk.path)
+            .ok_or_else(|| bundle_error(format!("{:?} is not in progress", chunk.path)))?;
+        if (file.len() + bytes.len()) as u64 > size {
+            return Err(bundle_error(format!(
+                "{:?} is larger than the inventory lists",
+                chunk.path
+            )));
+        }
+        file.extend_from_slice(&bytes);
+        if file.len() as u64 == size {
+            self.current = None;
+        }
+        Ok(())
+    }
+
+    /// Whether every listed file has arrived.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.current.is_none() && self.files.len() == self.sizes.len()
+    }
+
+    /// The received bundle.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a listed file has not arrived in full.
+    pub fn finish(self) -> Result<ReceivedBundle> {
+        if !self.is_complete() {
+            return Err(bundle_error(
+                "transfer ended before every file arrived".to_string(),
+            ));
+        }
+        Ok(ReceivedBundle {
+            manifest: self.manifest,
+            signature: self.signature,
+            files: self.files,
+        })
+    }
+}
+
+/// Each file's listed size, from a `nono-bundle-v1` inventory.
+fn inventory_sizes(manifest: &[u8]) -> Result<BTreeMap<String, u64>> {
+    let statement: serde_json::Value = serde_json::from_slice(manifest)
+        .map_err(|e| bundle_error(format!("inventory is not JSON: {e}")))?;
+    let subjects = statement["subject"]
+        .as_array()
+        .filter(|subjects| !subjects.is_empty())
+        .ok_or_else(|| bundle_error("inventory lists no files".to_string()))?;
+    if subjects.len() > MAX_BUNDLE_FILES {
+        return Err(bundle_error(format!(
+            "inventory lists more than {MAX_BUNDLE_FILES} files"
+        )));
+    }
+    let mut sizes = BTreeMap::new();
+    let mut total = 0u64;
+    for subject in subjects {
+        let name = subject["name"]
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| bundle_error("inventory entry has no path".to_string()))?;
+        let size = subject["annotations"]["size"]
+            .as_str()
+            .and_then(|size| size.parse::<u64>().ok())
+            .ok_or_else(|| bundle_error(format!("{name:?} has no listed size")))?;
+        total = total
+            .checked_add(size)
+            .filter(|total| *total <= MAX_BUNDLE_BYTES)
+            .ok_or_else(|| bundle_error("bundle is too large".to_string()))?;
+        if sizes.insert(name.to_string(), size).is_some() {
+            return Err(bundle_error(format!("{name:?} is listed twice")));
+        }
+    }
+    Ok(sizes)
+}
+
+fn bundle_error(reason: String) -> NonoError {
+    protocol_error(format!("served bundle: {reason}"))
+}
+
 /// A message from the guest (version 3 and later).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum GuestMessage {
-    /// Fetch the profile to enforce.
+    /// Fetch the policy to enforce.
     PolicyRequest(RemotePolicyRequest),
     /// Ask for a decision.
     ApprovalRequest(Box<RemoteApprovalRequest>),
@@ -225,8 +503,10 @@ pub enum GuestMessage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HostMessage {
-    /// The profile to enforce.
+    /// The policy to enforce.
     PolicyResponse(RemotePolicyResponse),
+    /// Part of a bundle file, after a [`RemotePolicyResponse`] with a bundle.
+    BundleChunk(RemoteBundleChunk),
     /// A decision.
     ApprovalResponse(RemoteApprovalResponse),
 }
@@ -374,7 +654,10 @@ pub fn read_message<R: Read, T: DeserializeOwned>(reader: &mut R, max_len: u32) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capability::AccessMode;
+    use crate::trust::base64::base64_encode;
     use std::io::Cursor;
+    use std::path::PathBuf;
 
     fn capability_request(id: &str) -> ApprovalRequest {
         ApprovalRequest::Capability {
@@ -442,7 +725,7 @@ mod tests {
         request.session = Some("s1".to_string());
         assert!(decode_first(encode(&request)).is_err());
         let mut request = legacy_request(2);
-        request.policy_version = Some(policy_version_of("{}"));
+        request.policy_version = Some(content_digest_of(b"{}"));
         assert!(decode_first(encode(&request)).is_err());
     }
 
@@ -452,16 +735,16 @@ mod tests {
             GuestMessage::PolicyRequest(RemotePolicyRequest {
                 version: 3,
                 session: Some("s1".to_string()),
-                launch_grants: vec![LaunchGrant::Path {
-                    path: PathBuf::from("/workspace"),
-                    access: AccessMode::ReadWrite,
-                    is_file: false,
-                }],
+                policy_inputs: BTreeMap::from([(
+                    "allow".to_string(),
+                    LaunchInputSource::CommandLine,
+                )]),
+                held_digest: Some(content_digest_of(b"{}")),
             }),
             GuestMessage::ApprovalRequest(Box::new(RemoteApprovalRequest {
                 version: 3,
                 session: Some("s1".to_string()),
-                policy_version: Some(policy_version_of("{}")),
+                policy_version: Some(content_digest_of(b"{}")),
                 request: capability_request("seccomp-2"),
             })),
             GuestMessage::Ack(RemoteApprovalAck {
@@ -490,7 +773,8 @@ mod tests {
             let request = GuestMessage::PolicyRequest(RemotePolicyRequest {
                 version,
                 session: None,
-                launch_grants: Vec::new(),
+                policy_inputs: BTreeMap::new(),
+                held_digest: None,
             });
             assert!(decode_first(encode(&request)).is_err());
             let request = GuestMessage::ApprovalRequest(Box::new(RemoteApprovalRequest {
@@ -505,7 +789,7 @@ mod tests {
     fn unknown_fields_and_types_are_rejected() {
         let payloads: [&[u8]; 4] = [
             br#"{"type":"ack","request_id":"x","extra":1}"#,
-            br#"{"type":"policy_request","version":3,"launch_grants":[],"extra":1}"#,
+            br#"{"type":"policy_request","version":3,"policy_inputs":{},"extra":1}"#,
             br#"{"type":"relay","version":3}"#,
             br#"{"version":2,"request_id":"x","request":{}}"#,
         ];
@@ -514,54 +798,194 @@ mod tests {
         }
     }
 
+    /// A `nono-bundle-v1`-shaped inventory for `files`, and its assignment.
+    fn bundle(files: &BTreeMap<String, Vec<u8>>) -> (RemoteAssignment, RemoteBundleHeader) {
+        let subjects: Vec<_> = files
+            .iter()
+            .map(|(name, bytes)| {
+                serde_json::json!({
+                    "name": name,
+                    "digest": {"sha256": "00"},
+                    "annotations": {"size": bytes.len().to_string()},
+                })
+            })
+            .collect();
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "_type": "https://in-toto.io/Statement/v1",
+            "subject": subjects,
+            "predicateType": "https://nono.sh/attestation/bundle/v1",
+            "predicate": {},
+        }))
+        .expect("manifest");
+        let assignment = RemoteAssignment {
+            profile_id: "agent".to_string(),
+            name: None,
+            revision: 1,
+            content_digest: content_digest_of(&manifest),
+        };
+        let header = RemoteBundleHeader {
+            manifest: base64_encode(&manifest),
+            signature: None,
+        };
+        (assignment, header)
+    }
+
+    fn sample_files() -> BTreeMap<String, Vec<u8>> {
+        BTreeMap::from([
+            ("empty.json".to_string(), Vec::new()),
+            ("groups.json".to_string(), b"{}".to_vec()),
+            (
+                "packs/big/data".to_string(),
+                vec![7u8; MAX_BUNDLE_CHUNK_BYTES * 2 + 5],
+            ),
+            (
+                "policy.json".to_string(),
+                br#"{"extends":"default"}"#.to_vec(),
+            ),
+        ])
+    }
+
     #[test]
-    fn host_messages_round_trip() {
-        let response = HostMessage::PolicyResponse(RemotePolicyResponse::new(
-            r#"{"extends":"default"}"#.to_string(),
-        ));
+    fn bundle_transfers_through_decision_sized_frames() {
+        let files = sample_files();
+        let (assignment, header) = bundle(&files);
         let mut buf = Vec::new();
+        let response = HostMessage::PolicyResponse(RemotePolicyResponse {
+            assignment: assignment.clone(),
+            bundle: Some(header),
+        });
         write_message(&mut buf, &response, MAX_POLICY_MESSAGE_SIZE).expect("encode");
-        let decoded: HostMessage =
-            read_message(&mut Cursor::new(buf), MAX_POLICY_MESSAGE_SIZE).expect("decode");
-        let HostMessage::PolicyResponse(decoded) = decoded else {
+        for chunk in bundle_chunks(&files) {
+            write_message(
+                &mut buf,
+                &HostMessage::BundleChunk(chunk),
+                MAX_DECISION_MESSAGE_SIZE,
+            )
+            .expect("chunk fits a decision frame");
+        }
+
+        let mut reader = Cursor::new(buf);
+        let HostMessage::PolicyResponse(response) =
+            read_message(&mut reader, MAX_POLICY_MESSAGE_SIZE).expect("response")
+        else {
             panic!("expected a policy response");
         };
-        decoded.verify().expect("digest matches");
+        assert!(!response.is_unchanged(None).expect("bundle sent"));
+        let header = response.bundle.as_ref().expect("bundle");
+        let mut receiver = BundleReceiver::new(&response.assignment, header).expect("receiver");
+        while !receiver.is_complete() {
+            let HostMessage::BundleChunk(chunk) =
+                read_message(&mut reader, MAX_DECISION_MESSAGE_SIZE).expect("chunk")
+            else {
+                panic!("expected a chunk");
+            };
+            receiver.accept(&chunk).expect("accept");
+        }
+        let received = receiver.finish().expect("complete");
+        assert_eq!(received.files, files);
+        assert_eq!(
+            content_digest_of(&received.manifest),
+            assignment.content_digest
+        );
     }
 
     #[test]
-    fn policy_response_with_wrong_digest_fails_verification() {
-        let mut response = RemotePolicyResponse::new("{}".to_string());
-        response.profile = r#"{"extends":"default"}"#.to_string();
-        assert!(response.verify().is_err());
+    fn inventory_must_match_the_content_digest() {
+        let (mut assignment, header) = bundle(&sample_files());
+        assignment.content_digest = content_digest_of(b"other");
+        assert!(BundleReceiver::new(&assignment, &header).is_err());
     }
 
     #[test]
-    fn policy_version_is_a_sha256_digest() {
+    fn inventory_limits_are_enforced() {
+        let many: BTreeMap<_, _> = (0..=MAX_BUNDLE_FILES)
+            .map(|i| (format!("f{i}"), Vec::new()))
+            .collect();
+        let (assignment, header) = bundle(&many);
+        assert!(BundleReceiver::new(&assignment, &header).is_err());
+
+        let empty = BTreeMap::new();
+        let (assignment, header) = bundle(&empty);
+        assert!(BundleReceiver::new(&assignment, &header).is_err());
+    }
+
+    #[test]
+    fn chunks_outside_the_inventory_or_out_of_order_are_rejected() {
+        let files = sample_files();
+        let (assignment, header) = bundle(&files);
+        let chunk = |path: &str, data: &[u8]| RemoteBundleChunk {
+            path: path.to_string(),
+            data: base64_encode(data),
+        };
+
+        let mut receiver = BundleReceiver::new(&assignment, &header).expect("receiver");
+        assert!(receiver.accept(&chunk("extra.json", b"{}")).is_err());
+
+        let mut receiver = BundleReceiver::new(&assignment, &header).expect("receiver");
+        assert!(receiver.accept(&chunk("groups.json", b"{}x")).is_err());
+
+        let mut receiver = BundleReceiver::new(&assignment, &header).expect("receiver");
+        receiver
+            .accept(&chunk("packs/big/data", &[7u8; 10]))
+            .expect("start");
+        assert!(receiver.accept(&chunk("groups.json", b"{}")).is_err());
+
+        let mut receiver = BundleReceiver::new(&assignment, &header).expect("receiver");
+        receiver
+            .accept(&chunk("groups.json", b"{}"))
+            .expect("whole file");
+        assert!(receiver.accept(&chunk("groups.json", b"{}")).is_err());
+
+        let mut receiver = BundleReceiver::new(&assignment, &header).expect("receiver");
+        receiver
+            .accept(&chunk("packs/big/data", &[7u8; 10]))
+            .expect("start");
+        assert!(receiver.accept(&chunk("packs/big/data", b"")).is_err());
+
+        let mut receiver = BundleReceiver::new(&assignment, &header).expect("receiver");
+        let oversized = vec![7u8; MAX_BUNDLE_CHUNK_BYTES + 1];
+        assert!(
+            receiver
+                .accept(&chunk("packs/big/data", &oversized))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn incomplete_transfer_does_not_finish() {
+        let files = sample_files();
+        let (assignment, header) = bundle(&files);
+        let mut receiver = BundleReceiver::new(&assignment, &header).expect("receiver");
+        let chunks = bundle_chunks(&files);
+        for chunk in &chunks[..chunks.len() - 1] {
+            receiver.accept(chunk).expect("accept");
+        }
+        assert!(!receiver.is_complete());
+        assert!(receiver.finish().is_err());
+    }
+
+    #[test]
+    fn unchanged_answer_needs_the_assigned_bundle_held() {
+        let (assignment, _) = bundle(&sample_files());
+        let response = RemotePolicyResponse {
+            assignment: assignment.clone(),
+            bundle: None,
+        };
+        assert!(
+            response
+                .is_unchanged(Some(&assignment.content_digest))
+                .expect("held")
+        );
+        assert!(response.is_unchanged(None).is_err());
+        assert!(response.is_unchanged(Some("sha256:00")).is_err());
+    }
+
+    #[test]
+    fn content_digest_is_a_sha256_digest() {
         // SHA-256 of the empty string.
         assert_eq!(
-            policy_version_of(""),
+            content_digest_of(b""),
             "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-    }
-
-    #[test]
-    fn policy_response_may_exceed_the_decision_cap() {
-        let profile = "x".repeat(MAX_DECISION_MESSAGE_SIZE as usize);
-        let response = HostMessage::PolicyResponse(RemotePolicyResponse::new(profile));
-        let mut buf = Vec::new();
-        assert!(write_message(&mut buf, &response, MAX_DECISION_MESSAGE_SIZE).is_err());
-        assert!(buf.is_empty());
-        write_message(&mut buf, &response, MAX_POLICY_MESSAGE_SIZE).expect("encode");
-        assert!(
-            read_message::<_, HostMessage>(
-                &mut Cursor::new(buf.clone()),
-                MAX_DECISION_MESSAGE_SIZE
-            )
-            .is_err()
-        );
-        assert!(
-            read_message::<_, HostMessage>(&mut Cursor::new(buf), MAX_POLICY_MESSAGE_SIZE).is_ok()
         );
     }
 

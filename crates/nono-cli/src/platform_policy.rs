@@ -72,6 +72,7 @@ fn policy_sources(
 
 #[derive(Debug)]
 enum RefreshFailure {
+    LaunchBlocked(Option<String>),
     Unauthorized(String),
     Unavailable(String),
     ServiceUnavailable(String),
@@ -104,12 +105,18 @@ impl RefreshFailure {
                                 .is_some_and(|policy| policy.management_mode == "audit_only")))
             }
             Self::ServiceUnavailable(_) => explicit_local,
-            Self::Invalid(_) | Self::Unauthorized(_) => false,
+            Self::LaunchBlocked(_) | Self::Invalid(_) | Self::Unauthorized(_) => false,
         }
     }
 
     fn error(self) -> NonoError {
         let message = match self {
+            Self::LaunchBlocked(reason) => {
+                return NonoError::ActionRequired(crate::platform_session_control::with_reason(
+                    "[platform_launch_blocked] Launch blocked by a Platform administrator.",
+                    reason.as_deref(),
+                ));
+            }
             Self::Unauthorized(message) => format!(
                 "{message}; device authentication was refused. Check its enrollment on the platform. A revoked device must be restored by a platform operator before `nono platform login` can enroll it again; the existing enrollment and policy remain in place."
             ),
@@ -377,6 +384,7 @@ fn request<T: serde::de::DeserializeOwned>(
         .method(method)
         .uri(&url)
         .header("x-nono-protocol-version", "1")
+        .header(crate::platform_session_control::DETAILS_HEADER, "1")
         .header("x-nono-subject-id", &state.subject_id)
         .header("x-nono-timestamp", &signed.timestamp)
         .header("x-nono-request-id", &signed.request_id)
@@ -402,6 +410,8 @@ fn request<T: serde::de::DeserializeOwned>(
                 #[serde(rename = "error")]
                 _error: String,
                 message: String,
+                code: Option<String>,
+                reason: Option<String>,
             }
 
             let blocked = response
@@ -411,14 +421,13 @@ fn request<T: serde::de::DeserializeOwned>(
                 .read_to_vec()
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<PolicyErrorResponse>(&bytes).ok())
-                .is_some_and(|error| {
-                    error.message
-                        == "forbidden: New session launches are blocked by a Platform administrator."
+                .filter(|error| {
+                    error.code.as_deref() == Some("platform_launch_blocked")
+                        || error.message
+                            == "forbidden: New session launches are blocked by a Platform administrator."
                 });
-            if blocked {
-                return Err(RefreshFailure::Invalid(
-                    "New session launches are blocked by a Platform administrator.".into(),
-                ));
+            if let Some(blocked) = blocked {
+                return Err(RefreshFailure::LaunchBlocked(blocked.reason));
             }
         }
         let mut message = format!(
@@ -613,7 +622,10 @@ fn unavailable_base(claims: &AssignmentClaims, base: &str) -> String {
         .collect::<Vec<_>>();
     if offered.is_empty() {
         format!(
-            "this device's platform assignment does not offer '{base}' and offers no alternatives"
+            "this device's platform assignment does not offer '{base}' and offers no \
+             alternatives. Publishing a profile does not offer it: an administrator adds it to \
+             this device's assignment. Run 'nono platform status --refresh' to see what this \
+             device is offered"
         )
     } else {
         format!(
@@ -665,12 +677,15 @@ pub(crate) fn with_effective_profile<T: Serialize>(
 }
 
 pub(crate) fn prepare_start(args: &mut SandboxArgs, silent: bool) -> Result<()> {
-    prepare_start_inner(args, silent).map_err(|error| {
+    prepare_start_inner(args, silent).map_err(|failure| {
+        if matches!(failure, RefreshFailure::LaunchBlocked(_)) {
+            return failure.error();
+        }
         tracing::error!(
             stage = "platform_policy_startup",
             "Platform policy startup rejected; session not started"
         );
-        let reason = error_reason(error);
+        let reason = error_reason(failure.error());
         let reason = reason.strip_prefix("platform policy: ").unwrap_or(&reason);
         NonoError::ActionRequired(format!(
             "platform policy startup failed: {reason}\nSession not started."
@@ -678,7 +693,10 @@ pub(crate) fn prepare_start(args: &mut SandboxArgs, silent: bool) -> Result<()> 
     })
 }
 
-fn prepare_start_inner(args: &mut SandboxArgs, silent: bool) -> Result<()> {
+fn prepare_start_inner(
+    args: &mut SandboxArgs,
+    silent: bool,
+) -> std::result::Result<(), RefreshFailure> {
     let Some(state) = platform_client::load_policy_state()? else {
         return Ok(());
     };
@@ -694,6 +712,7 @@ fn prepare_start_inner(args: &mut SandboxArgs, silent: bool) -> Result<()> {
         .as_deref()
         .map(|name| profile::extends_platform_assigned(name, &args.extends))
         .unwrap_or_default();
+    requested.validate()?;
     let claims = match refresh_inner(&state, false, &requested.selectors) {
         Ok(claims) => claims,
         Err(error)
@@ -715,7 +734,7 @@ fn prepare_start_inner(args: &mut SandboxArgs, silent: bool) -> Result<()> {
             }
             None
         }
-        Err(error) => return Err(error.error()),
+        Err(error) => return Err(error),
     };
     let selected = claims.as_ref().or(previous.as_ref());
     let Some(mode) = selected
@@ -764,7 +783,8 @@ fn prepare_start_inner(args: &mut SandboxArgs, silent: bool) -> Result<()> {
             return Err(NonoError::ProfileInheritance(
                 "'@platform' requires advisory mode and a fresh verified platform assignment"
                     .into(),
-            ));
+            )
+            .into());
         }
         // A thin local profile layered over an assigned profile. Requires this
         // launch's fresh verified assignment: never a cache or local fallback,
@@ -854,6 +874,16 @@ mod tests {
     };
     use base64::engine::general_purpose::STANDARD;
     use serde_json::{Value, json};
+
+    #[test]
+    fn launch_block_is_a_single_line_and_disallows_local_fallback() {
+        let failure = RefreshFailure::LaunchBlocked(Some("Speak to\nAdmin".into()));
+        assert!(!failure.allows_local_fallback(true, None, Some("advisory")));
+        assert_eq!(
+            error_reason(failure.error()),
+            "[platform_launch_blocked] Launch blocked by a Platform administrator. Reason: Speak to Admin"
+        );
+    }
 
     fn state() -> PlatformState {
         PlatformState {

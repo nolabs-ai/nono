@@ -17,10 +17,10 @@ use std::sync::{Mutex, OnceLock};
 use tracing::warn;
 
 /// Length prefix size: 4 bytes (u32 big-endian)
-const LENGTH_PREFIX_SIZE: usize = 4;
+pub(crate) const LENGTH_PREFIX_SIZE: usize = 4;
 
 /// Maximum message size: 64 KiB (prevents memory exhaustion from malicious messages)
-const MAX_MESSAGE_SIZE: u32 = 64 * 1024;
+pub(crate) const MAX_MESSAGE_SIZE: u32 = 64 * 1024;
 const SCM_RIGHTS_BUFFER_CAPACITY: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

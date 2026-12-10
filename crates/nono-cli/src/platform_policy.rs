@@ -205,7 +205,7 @@ fn hydrate_cache(state: &PlatformState, cache: &mut CachedPolicy) -> Result<()> 
     Ok(())
 }
 
-fn validate_root(root: &PolicyTrustRoot) -> Result<()> {
+pub(crate) fn validate_root(root: &PolicyTrustRoot) -> Result<()> {
     let bytes = URL_SAFE_NO_PAD
         .decode(&root.public_key)
         .map_err(|_| NonoError::ConfigParse("invalid policy public key".into()))?;

@@ -38,6 +38,8 @@ fn excluded(name: &str) -> bool {
             | "rollback-include"
             | "rollback-all"
             | "rollback-dest"
+            | "host"
+            | "host-session"
     )
 }
 
@@ -374,5 +376,24 @@ mod tests {
     fn linux_isolation_is_recorded() {
         let cli = parse(&["nono", "run", "--isolate", "ipc", "--", "echo"], &[]);
         assert_eq!(inputs(&cli).get("isolate"), Some(&InputSource::CommandLine));
+    }
+
+    #[test]
+    fn host_connection_flags_are_not_policy_inputs() {
+        let cli = parse(
+            &[
+                "nono",
+                "run",
+                "--host",
+                "vsock://2:10243",
+                "--allow",
+                "/tmp",
+                "--",
+                "true",
+            ],
+            &[("NONO_HOST_SESSION", "s1")],
+        );
+        let names: Vec<_> = inputs(&cli).keys().map(String::as_str).collect();
+        assert_eq!(names, ["allow"]);
     }
 }

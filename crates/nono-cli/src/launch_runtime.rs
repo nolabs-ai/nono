@@ -784,6 +784,8 @@ mod tests {
         RunArgs {
             sandbox,
             detached: false,
+            host: None,
+            host_session: None,
             detach_timeout_secs: None,
             rollback: false,
             no_rollback_prompt: false,

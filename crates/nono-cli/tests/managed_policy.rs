@@ -2628,6 +2628,59 @@ fn advisory_selection_fails_closed_without_a_fresh_offer() {
 }
 
 #[test]
+fn an_unavailable_selection_says_what_to_do_before_any_summary() {
+    // The revision belongs to the assignment, not the local profile, so a
+    // revision suffix is refused before the platform is asked for anything
+    // and before a policy summary suggests the launch is going ahead.
+    let client = client_with_agent_profiles();
+    client
+        .test
+        .write_profile("pinned", r#"{"extends":["@platform/codex:r2"]}"#);
+    let before = client.platform.requests.load(Ordering::SeqCst);
+    let pinned = local_layer_command(&client.test, "pinned")
+        .args(["--", "/bin/echo", "MUST_NOT_RUN"])
+        .output()
+        .expect("run");
+    assert!(!pinned.status.success());
+    assert!(!String::from_utf8_lossy(&pinned.stdout).contains("MUST_NOT_RUN"));
+    let stderr = String::from_utf8_lossy(&pinned.stderr);
+    assert!(stderr.contains("pins a revision"), "{stderr}");
+    assert!(stderr.contains("\"@platform/codex\""), "{stderr}");
+    assert!(!stderr.contains("Local profile override"), "{stderr}");
+    assert_eq!(client.platform.requests.load(Ordering::SeqCst), before);
+
+    // With nothing offered, the refusal says how a profile becomes offered and
+    // where to check, and status says the same plainly.
+    let bare = Client::new(Some(static_profile()));
+    bare.test
+        .write_profile("thin", r#"{"extends":"@platform/codex"}"#);
+    let refused = local_layer_command(&bare.test, "thin")
+        .args(["--", "/bin/echo", "MUST_NOT_RUN"])
+        .output()
+        .expect("run");
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("offers no alternatives"), "{stderr}");
+    assert!(stderr.contains("an administrator adds it"), "{stderr}");
+    assert!(
+        stderr.contains("nono platform status --refresh"),
+        "{stderr}"
+    );
+    let status = bare
+        .test
+        .command()
+        .args(["platform", "status", "--refresh"])
+        .output()
+        .expect("status");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&status.stdout),
+        String::from_utf8_lossy(&status.stderr)
+    );
+    assert!(text.contains("none offered by this assignment"), "{text}");
+}
+
+#[test]
 fn a_tampered_alternative_fails_verification_before_the_command_runs() {
     let client = client_with_agent_profiles();
     client

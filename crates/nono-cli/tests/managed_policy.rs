@@ -27,6 +27,8 @@ use std::{
     time::Duration,
 };
 
+const ENROLLMENT_TOKEN: &str = "test-token";
+
 fn digest(bytes: &[u8]) -> String {
     format!(
         "sha256:{}",
@@ -99,6 +101,24 @@ impl Client {
         include_pack: bool,
         groups: serde_json::Value,
         alternatives: Vec<(&'static str, serde_json::Value)>,
+    ) -> Self {
+        Self::with_assignment(
+            profile,
+            include_pack,
+            groups,
+            alternatives,
+            "device",
+            "device",
+        )
+    }
+
+    fn with_assignment(
+        profile: Option<serde_json::Value>,
+        include_pack: bool,
+        groups: serde_json::Value,
+        alternatives: Vec<(&'static str, serde_json::Value)>,
+        subject_kind: &'static str,
+        subject_id: &'static str,
     ) -> Self {
         let test = nono_test!("managed-policy");
         let allowed = test.root().join("allowed.txt");
@@ -186,11 +206,11 @@ impl Client {
         let config = test.home().join(".config/nono");
         fs::create_dir_all(&config).expect("config");
         fs::write(config.join("platform.json"), json!({
-            "protocol_version":"1", "platform_url":origin, "tenant_id":"tenant", "subject_id":"device",
-            "subject_kind":"device", "management_mode":"audit_only", "last_policy_mode":mode,
+            "protocol_version":"1", "platform_url":origin, "tenant_id":"tenant", "subject_id":subject_id,
+            "subject_kind":subject_kind, "management_mode":"audit_only", "last_policy_mode":mode,
             "key_algorithm":trust.algorithm, "key_ref":format!("file://{}",key_file.display()), "enrolled_at":"2026-01-01T00:00:00Z"
         }).to_string()).expect("enrollment");
-        let scope = serde_json::to_vec(&(&origin, "tenant", "device")).expect("scope");
+        let scope = serde_json::to_vec(&(&origin, "tenant", subject_id)).expect("scope");
         let cache = test.state().join("nono/platform-policy").join(format!(
             "{}.json",
             digest(&scope).trim_start_matches("sha256:")
@@ -217,7 +237,7 @@ impl Client {
             while !stop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let (path, request_id, select) = read_request(&mut stream);
+                        let (path, request_id, select, body) = read_request(&mut stream);
                         if matches!(path.as_str(), REFRESH_PATH | "/api/v1/enrollment/unenroll")
                             && status.load(Ordering::SeqCst) != 200
                         {
@@ -233,14 +253,18 @@ impl Client {
                             continue;
                         }
                         let response = if path == "/api/v1/enrollment/exchange" {
+                            let request: serde_json::Value =
+                                serde_json::from_slice(&body).expect("enrollment request");
+                            assert_eq!(request["subject_kind"], subject_kind);
+                            assert_eq!(request["token"], ENROLLMENT_TOKEN);
                             serde_json::to_vec(&json!({
-                                "protocol_version":"1","tenant_id":"tenant","subject_id":"device",
-                                "subject_kind":"device","management_mode":"audit_only",
+                                "protocol_version":"1","tenant_id":"tenant","subject_id":subject_id,
+                                "subject_kind":subject_kind,"management_mode":"audit_only",
                                 "enrolled_at":"2026-01-01T00:00:00Z","policy_trust_root":trust
                             }))
                             .expect("enrollment response")
                         } else if path == "/api/v1/enrollment/unenroll" {
-                            serde_json::to_vec(&json!({"protocol_version":"1","tenant_id":"tenant","subject_id":"device","unenrolled_at":chrono::Utc::now()})).expect("unenrollment confirmation")
+                            serde_json::to_vec(&json!({"protocol_version":"1","tenant_id":"tenant","subject_id":subject_id,"unenrolled_at":chrono::Utc::now()})).expect("unenrollment confirmation")
                         } else if path == TRUST_PATH {
                             serde_json::to_vec(&trust).expect("trust response")
                         } else {
@@ -294,7 +318,7 @@ impl Client {
                             let claims = AssignmentClaims {
                                 protocol_version: PROTOCOL.into(),
                                 tenant_id: "tenant".into(),
-                                subject_id: "device".into(),
+                                subject_id: subject_id.into(),
                                 request_id,
                                 issued_at: chrono::Utc::now(),
                                 management_mode: match response_mode.load(Ordering::SeqCst) {
@@ -354,7 +378,7 @@ impl Client {
     }
 }
 
-fn read_request(stream: &mut TcpStream) -> (String, String, Vec<String>) {
+fn read_request(stream: &mut TcpStream) -> (String, String, Vec<String>, Vec<u8>) {
     stream.set_nonblocking(false).expect("blocking stream");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -406,7 +430,7 @@ fn read_request(stream: &mut TcpStream) -> (String, String, Vec<String>) {
         );
         select = context.select;
     }
-    (path, request_id, select)
+    (path, request_id, select, body)
 }
 
 /// Export a profile document through the real CLI and sign it as the platform
@@ -1373,7 +1397,7 @@ fn explicit_refresh_repairs_cache_only_after_fresh_verification_and_preserves_pi
     }
 }
 
-fn enroll(client: &Client) -> std::process::Output {
+fn enroll(client: &Client, args: &[&str]) -> std::process::Output {
     let path = client.test.home().join(".config/nono/platform.json");
     let state: serde_json::Value =
         serde_json::from_slice(&fs::read(&path).expect("enrollment")).expect("JSON");
@@ -1388,21 +1412,46 @@ fn enroll(client: &Client) -> std::process::Output {
             "--url",
             state["platform_url"].as_str().expect("URL"),
             "--token",
-            "test-token",
+            ENROLLMENT_TOKEN,
             "--keyref",
             state["key_ref"].as_str().expect("key"),
-            "--name",
-            "Test laptop",
         ])
+        .args(args)
         .output()
         .expect("enroll")
+}
+
+#[test]
+fn workload_enrollment_with_a_one_time_token() {
+    let client = Client::with_assignment(
+        None,
+        false,
+        json!({}),
+        Vec::new(),
+        "workload",
+        "ci-workload",
+    );
+    let output = enroll(&client, &["--workload", "--name", "CI workload"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("Workload enrolled"), "{text}");
+    let state: serde_json::Value = serde_json::from_slice(
+        &fs::read(client.test.home().join(".config/nono/platform.json")).expect("saved enrollment"),
+    )
+    .expect("JSON");
+    assert_eq!(state["subject_kind"], "workload");
+    assert_eq!(state["subject_id"], "ci-workload");
 }
 
 #[test]
 fn enrollment_immediately_verifies_and_reports_the_effective_assignment() {
     for advisory in [false, true] {
         let client = Client::new(advisory.then(static_profile));
-        let output = enroll(&client);
+        let output = enroll(&client, &["--name", "Test laptop"]);
         assert!(
             output.status.success(),
             "{}",
@@ -1456,7 +1505,7 @@ fn failed_enrollment_policy_check_keeps_identity_and_can_be_retried() {
         } else {
             client.platform.refresh_status.store(503, Ordering::SeqCst);
         }
-        let output = enroll(&client);
+        let output = enroll(&client, &["--name", "Test laptop"]);
         assert!(!output.status.success());
         let text = String::from_utf8_lossy(&output.stdout);
         assert!(

@@ -1111,7 +1111,7 @@ nono audit verify <session-id> --public-key-file ./audit-signing-key.pub
 
 #### `--rollback-exclude`
 
-Exclude from rollback snapshots. Repeatable. Values containing glob characters (`*`, `?`, `[`) are matched against filenames. Plain names match exact path components; names with `/` match as path substrings. Does NOT affect sandbox permissions — excluded directories are still sandboxed.
+Exclude from rollback snapshots. Repeatable. Values containing glob characters (`*`, `?`, `[`) match filenames. Absolute paths without glob characters match the named path and its descendants. Relative patterns containing `/` match full-path substrings. Plain names match exact path components. Sandbox permissions are unaffected.
 
 ```bash
 # Exclude a custom directory from rollback
@@ -1126,7 +1126,7 @@ nono run --rollback --rollback-exclude "*.log" -- my-agent
 
 #### `--rollback-include`
 
-Force-include a directory in rollback snapshots that would otherwise be auto-excluded. Repeatable. Accepts directory names (e.g., `target`, `node_modules`), not full paths. Use when you need rollback coverage on build artifacts or dependencies.
+Force-include a directory in rollback snapshots that would otherwise be auto-excluded. Repeatable. Plain names match exact path components. Absolute paths match the named path and its descendants. Relative patterns containing `/` match full-path substrings.
 
 ```bash
 # Include target/ in rollback (normally auto-excluded)

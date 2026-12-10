@@ -180,9 +180,12 @@ pub struct RemoteApprovalResponse { pub request_id: String, pub decision: Approv
 pub struct RemoteApprovalAck      { pub request_id: String }                      // v2+
 pub struct RemoteApprovalOutcome  { pub request_id: String, pub outcome: Outcome } // v3+
 
-pub struct RemotePolicyRequest  { pub version: u32, pub session: Option<String>,
-                                  pub launch_grants: Vec<LaunchGrant> }           // v3+
-pub struct RemotePolicyResponse { pub policy_version: String, pub profile: String } // v3+
+pub struct RemotePolicyRequest  { pub version: u32, pub session: Option<String>,   // v3+
+                                  pub policy_inputs: BTreeMap<String, LaunchInputSource>,
+                                  pub held_digest: Option<String> }
+pub struct RemotePolicyResponse { pub assignment: RemoteAssignment,               // v3+
+                                  pub bundle: Option<RemoteBundleHeader> }
+pub struct RemoteBundleChunk    { pub path: String, pub data: String }           // v3+
 
 pub fn write_message<W: Write, T: Serialize>(w: &mut W, m: &T) -> Result<()>;
 pub fn read_message<R: Read, T: DeserializeOwned>(r: &mut R) -> Result<T>;
@@ -193,7 +196,7 @@ length and a JSON payload, with `deny_unknown_fields`. It works over any
 `Read`/`Write` stream and never passes file descriptors. From v3, every
 message on the connection is a tagged variant, so the policy fetch, decisions
 and relayed traffic (part 2) share one vsock port per VM. Decision messages
-are capped at 64 KiB. Policy responses have their own, larger cap.
+are capped at 64 KiB. Policy responses have their own cap of 1 MiB.
 
 **Decisions.** The requester sends a request; the decider answers with a
 response carrying the same `request_id`; from v2 the requester acknowledges
@@ -203,13 +206,38 @@ delivered, `expired` when the notification was no longer valid. A decider
 answers v1 requesters without expecting an ack or an outcome.
 
 **Policy fetch.** Before it starts the sandbox, the guest supervisor asks
-for the profile to enforce. `policy_version` is the SHA-256 digest of
-`profile`. The guest recomputes it and refuses a response that does not
-match. The transport already identifies the host (part 5), and nothing
-caches or relays profiles, so the profile is not separately signed. Every
-later `RemoteApprovalRequest` from that session carries `policy_version`.
-`launch_grants` lists the grants the launcher added on the command line (see
-part 2).
+for the policy to enforce. The host answers with a nono bundle
+([nono-bundle-v1](../docs/protocols/nono-bundle-v1.md)), the format managed
+policy already delivers: an inventory of the policy and everything it
+depends on (the profiles it extends, its groups and packs), so nothing is
+resolved from the guest image. The guest loads it exactly as an enrolled
+device loads a platform bundle.
+
+- `RemotePolicyResponse` carries the assignment (profile ID, optional name,
+  revision and `content_digest`, the SHA-256 of the inventory) and the
+  inventory itself. The files follow as `RemoteBundleChunk`s of at most
+  32 KiB each, so no message exceeds the decision cap however large the
+  bundle; the limits are those of nono-bundle-v1 (1,000 files, 32 MiB).
+  The guest checks the inventory against `content_digest`, and each file
+  against the inventory.
+- `content_digest` is the session's policy version. Every later
+  `RemoteApprovalRequest` from the session carries it in `policy_version`.
+- `held_digest` names a bundle the guest already holds, from an earlier
+  session in the same VM or a cache on a persistent volume. If it is still
+  the assigned one, the host answers without the bundle.
+- `policy_inputs` names the launch options that affect policy, and whether
+  each came from the command line or the environment, as managed policy
+  records overrides. Their values are not sent (see part 2).
+
+A bundle may be signed. A host that relays a bundle a platform published
+sends its `bundle.sig` and the platform's key with it, and the guest
+verifies the signature, so the session's evidence records the publisher. A
+host serving a policy from its own configuration sends an unsigned bundle,
+which `nono profile show <profile> --format bundle` produces. Either way the
+guest trusts the bundle because the transport identifies the host (part 5);
+a signature records who published it, not whether the host may serve it.
+The platform's signed refresh claims are not relayed: they answer the
+host's own request to the platform, not the guest's.
 
 **Versions.** The guest and the host are upgraded independently. Each side
 accepts any version from its own `REMOTE_PROTOCOL_MIN_VERSION` up to its
@@ -239,15 +267,20 @@ passes `--host`.
 
 With `--host` set, `nono run`:
 
-1. **Fetches its profile from the host** before applying any sandbox. It
-   does not read a profile from the guest image, and `--profile` together
-   with `--host` is an error. If the host cannot be reached, refuses the
-   session, or returns a profile that does not validate or does not match
-   its digest, `nono run` refuses to start.
-2. **Reports its launch grants.** Grants the launcher adds on the command line
-   (`--allow`, `--read` and similar) are sent with the policy fetch. The host
-   records them with the policy version and may refuse the session. If it
-   accepts, they apply in the guest on top of the served profile, as today.
+1. **Fetches its policy from the host** before applying any sandbox, and
+   loads it as a managed profile: hooks are disabled and nothing falls back
+   to local policy. It does not read a profile from the guest image, and
+   `--profile` together with `--host` is an error. If the host cannot be
+   reached, refuses the session, or serves a bundle that does not verify or
+   does not validate, `nono run` refuses to start. The session's evidence
+   records the existing `platform_policy` event with `policy_source: "host"`,
+   the assignment, and whether the bundle was signed.
+2. **Reports its launch options.** Options the launcher adds on the command
+   line or in the environment (`--allow`, `--read` and similar) are named in
+   the policy fetch, as managed policy names overrides. The host records them
+   with the policy version and may refuse the session. If it accepts, they
+   apply in the guest on top of the served policy, as today; their values
+   stay in the guest's own session record.
 3. **Sends every approval request to the host.** It runs none of the
    profile's `approval_backends` itself. The host evaluates them (see part
    5).
@@ -282,42 +315,15 @@ Without `--host`, nothing changes. The profile is read locally, and its
 - Deadline expiry returns `ApprovalDecision::Timeout`; every non-`Granted`
   outcome is a denial, as today.
 
-**Concurrent decisions in the Linux supervisor.** The supervisor handles
-seccomp notifications on one thread and today calls the backend
-synchronously, so one slow decision stalls every other trapped `openat` in
-the sandbox. With a remote decider that can take seconds, a workload's own
-readiness checks stall behind it, which in turn blocks a platform's resume.
-This NEP adds a library trait method:
-
-```rust
-pub trait ApprovalBackend: Send + Sync {
-    fn request_approval(&self, request: &ApprovalRequest) -> Result<ApprovalDecision>;
-    fn backend_name(&self) -> &str;
-    /// Whether request_approval may run for several requests at once.
-    fn supports_concurrent_requests(&self) -> bool { false }
-}
-```
-
-The terminal backend keeps `false` (prompts share the TTY and pause the PTY
-relay); the webhook backend keeps `false` for now; the host connection
-returns `true`; a chain is concurrent only if all its members are.
-
-For a concurrent backend, everything up to the decision is unchanged and stays
-on the supervisor thread (path read, liveness check, local policy, protected
-roots, deny paths, rate limiter, trust interceptor). The backend call alone
-moves to a worker thread. The result returns over a channel and wakes the
-supervisor's `poll()` loop through a socket pair. The supervisor thread then
-does everything that touches the notify fd itself — audit, the second
-`notif_id_valid` check, `open_path_for_access`, `inject_fd`, or deny — in one
-function shared with the synchronous path. Workers never touch the notify fd.
-Beyond 64 decisions in flight the supervisor falls back to deciding
-synchronously.
-
-Sharing that function with the synchronous path is a refactor of code every
-existing deployment runs. It lands with tests showing that, for a
-non-concurrent backend, the order of operations, the audit events and the
-outcome of each notification are unchanged, and that no worker thread is
-started.
+**Concurrent decisions in the Linux supervisor.** The Linux supervisor
+already decides file-open approvals on worker threads when its backend can
+answer concurrently, so one slow decision does not stall every other trapped
+`openat` in the sandbox. Only the backend call runs on a worker; everything
+that touches the seccomp notify fd stays on the supervisor thread. Beyond
+64 decisions in flight, new requests are denied. With `--host` set, the host
+connection counts as a concurrent backend, as a webhook backend does today.
+This matters more with a host than locally: a decision may wait for the host
+to call an approval service, or for the VM to resume.
 
 **Relaying the session's traffic.** A guest behind a host has no direct
 route to the platform. The supervisor sends what it would otherwise deliver
@@ -420,8 +426,8 @@ unknown, not that the decision was not applied. When the guest reports the
 outcome, the decider appends it. An honest guest therefore gives an exact
 record; a dishonest one is no worse than having no outcome.
 
-The host also records, in the same chain, each profile it served with its
-`policy_version` and the launch grants reported with it, and the
+The host also records, in the same chain, each bundle it served with its
+`content_digest` and the launch options reported with it, and the
 guest-reported events described in part 2.
 
 **Forks and reverts.** A new VM identity always starts a new chain. When the
@@ -511,7 +517,9 @@ of extension the platform supports.
 Three interfaces let a deployment supply its own policy and secrets, so nono
 contains no platform-specific code:
 
-- **A policy source** returns the profile for an identity (VM, session).
+- **A policy source** returns the bundle and assignment for an identity
+  (VM, session): one built with `nono profile show --format bundle`, or one a
+  platform signed, with its key.
 - **A decider** answers a request for an identity. Its default
   implementation evaluates that identity's profile, including its
   `approval_backends` and `approval_defaults` (see "Approval backends on the
@@ -533,8 +541,8 @@ Per VM, the host side:
   identity claims in requests (`child_pid`, the guest's own session ID),
   apart from the session identifier described in part 2, which it scopes to
   the VM.
-- **Serves the profile** for each session from the policy source, and
-  records which `policy_version` and launch grants it accepted.
+- **Serves the policy bundle** for each session from the policy source, and
+  records which `content_digest` and launch options it accepted.
 - **Decides** through the decider for that identity, and denies a request
   whose `policy_version` is not the one it gave that session.
 - **Audits** into `<audit-dir>/<identity>/` via `open_shared`.
@@ -587,11 +595,10 @@ maintainers.
 | Piece | Location | Why |
 |---|---|---|
 | `supervisor::remote` wire types and framing | `nono` | Mechanism, used by both sides; no policy |
-| `ApprovalBackend::supports_concurrent_requests` | `nono` | Trait capability flag, default preserves behaviour |
 | `AuditRecorder::open_shared`, new audit events | `nono` | Audit mechanism |
 | `AF_VSOCK` denial in seccomp filters | `nono` | Enforcement mechanism |
 | Listener, profile serving, relays, proxy orchestration; policy-source, decider and credential-provider interfaces; default decider | `nono-host` | Host-side mechanism platforms embed; policy comes through the interfaces |
-| `--host` and `--host-session`, policy fetch, the host connection for approvals, relays, concurrent dispatch, egress bridge | `nono-cli` | Guest runtime wiring |
+| `--host` and `--host-session`, policy fetch, the host connection for approvals (decided concurrently), relays, egress bridge | `nono-cli` | Guest runtime wiring |
 
 ### Platforms
 
@@ -612,8 +619,6 @@ All opt-in. Without `--host`, nothing new runs:
 - No profile field is added. The host's address is a launch setting, so
   existing profiles keep their meaning, and a profile written for local use
   can be served by a host unchanged, apart from terminal approval backends.
-- Existing backends report `supports_concurrent_requests() == false` and keep
-  the synchronous path, with no change in behaviour (see part 2).
 - `AuditRecorder::new` is unchanged, and the new audit events appear only in
   logs written by a decider.
 - Profile credential sections keep working.
@@ -628,13 +633,11 @@ Each step can be released without the next, and none changes behaviour for
 existing users:
 
 1. **Library mechanism.** The wire protocol, `open_shared`, the new audit
-   events with verifier support, and `supports_concurrent_requests`
-   defaulting to `false`. Released before any producer, so verifiers know
-   the new events first.
+   events with verifier support, and the `AF_VSOCK` denial.
 2. **Guest side.** `--host` and `--host-session`, policy fetch, the host
    connection for approval requests, the relays, `AF_VSOCK` denial for every
-   sandboxed process including brokered commands, concurrent dispatch for
-   concurrent backends only, and the egress bridge.
+   sandboxed process including brokered commands, the host connection
+   counted as a concurrent backend, and the egress bridge.
 3. **`nono-host`.** The library with its interfaces, the default decider
    with approval backends on the host, relays and the optional credential
    proxy. The hardening items marked "Required before `proposed`" land in
@@ -672,8 +675,10 @@ Cloud Hypervisor guest that others can repeat:
   guest's own CID).
 - Policy fetch at start, including a cold boot from a volume-only or
   rootfs-only snapshot, and the added start-up time.
-- Launch grants are reported, recorded, and refused when the host refuses
+- Launch options are reported, recorded, and refused when the host refuses
   them.
+- Bundles served signed and unsigned, with extended profiles, groups and
+  packs, and a bundle held from an earlier session reused without transfer.
 - Audit events, recordings and terminal attach reach the platform through
   the host, and `nono remote connect` reattaches after suspend and resume.
 - Webhook approval backends called from the host, with the host's identity.
@@ -725,10 +730,11 @@ proof.
 **Fail-secure behaviour.**
 
 - `--host` set but the host cannot be reached at start, refuses the
-  session, or serves a profile that does not validate or match its digest:
+  session, or serves a bundle that does not match its content digest or
+  inventory, fails its signature check, or does not validate:
   `nono run` refuses to start. It never falls back to a local profile or to
   local decisions.
-- The host refuses the reported launch grants: the session does not start.
+- The host refuses the reported launch options: the session does not start.
 - A profile whose approval routing needs a terminal backend: the host
   refuses to serve it, so the session does not start.
 - Decider unreachable, slow or gone: the request is re-sent until the
@@ -745,8 +751,8 @@ proof.
 - Credential provider has no credential for an identity, or fails: nothing
   is injected or released and the request is refused; it never falls back to
   another identity's credential.
-- Concurrency limit reached or worker thread cannot start: synchronous
-  decision, never a skipped one.
+- Concurrency limit reached or worker thread cannot start: the request is
+  denied, never skipped or granted.
 - `AF_VSOCK` denial cannot be installed for any sandboxed process: that
   process is not started.
 - Truncated or tampered audit log: `open_shared` and appends fail; nothing is
@@ -975,16 +981,23 @@ approval backends defined in that profile could not run on the host. Policy
 fetch costs one round trip at start and makes the host the single owner of
 policy.
 
-**Refuse launch grants the served profile does not allow.** Stricter than
-reporting them, but platforms use launch grants for paths that only exist at
-launch (a checkout, an agent home), which a profile written in advance cannot
-name. Reporting and recording them, with the host able to refuse the
+**Refuse launch options the served profile does not allow.** Stricter than
+reporting them, but platforms use launch options for paths that only exist
+at launch (a checkout, an agent home), which a profile written in advance
+cannot name. Reporting and recording them, with the host able to refuse the
 session, keeps the host's record complete without breaking those launches.
 
-**Sign the served profile.** A signature would let a profile be cached or
-relayed by a third party, but neither happens: the guest fetches it directly
-from the host over a transport that already identifies the host. A digest
-gives a stable version and an integrity check without key management.
+**Serve a single profile document.** Simpler, but a profile that extends
+another, uses custom groups or names a pack would be resolved from whatever
+the guest image contains, so the guest could enforce something other than
+what the host recorded. A bundle carries every dependency, and reuses the
+format, loader and evidence managed policy already has.
+
+**Require every served bundle to be signed.** Without a platform, the host
+both builds and serves the policy, so a signature would only show the host
+agreeing with itself, and would add key management for every open-source
+deployment. Signatures are verified when present, where they add
+information: a bundle published by a platform and relayed by a host.
 
 **Push profile changes to running sessions.** Applying a change without a
 restart is convenient, but it changes what a session enforces mid-flight

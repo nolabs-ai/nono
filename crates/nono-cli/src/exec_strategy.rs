@@ -1720,6 +1720,12 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                 p.shutdown_attach_listener();
                 p.release_terminal_for_prompt();
             }
+            if let Some(notice) = supervisor
+                .and_then(|config| config.remote_control)
+                .and_then(crate::platform_session_control::SessionControl::applied_stop_notice)
+            {
+                print_terminal_safe_stderr(&notice);
+            }
 
             // Close the recording before the audit log records the session
             // end, so every chunk record precedes `session_ended`.
@@ -2703,7 +2709,6 @@ fn apply_platform_stop(
         .remote_control
         .is_some_and(|control| control.take_stop())
     {
-        print_terminal_safe_stderr("[nono] Platform administrator ended this session.");
         // Only use process identities owned by this supervisor. The stop
         // reply does not contain a PID or signal.
         if let Some(group) = pty.and_then(|proxy| nix::unistd::tcgetpgrp(proxy.master_fd()).ok()) {

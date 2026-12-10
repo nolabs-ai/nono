@@ -701,6 +701,7 @@ impl WebhookApproval {
             ("X-Nono-Request-Id", signed.request_id),
             ("X-Nono-Content-SHA256", signed.body_digest),
             ("X-Nono-Signature", signed.signature),
+            (crate::platform_session_control::DETAILS_HEADER, "1".into()),
             (HEADER_TIMEOUT_SECS, remaining.as_secs().max(1).to_string()),
         ];
         if method == "POST" {
@@ -1939,6 +1940,7 @@ mod tests {
                 "X-Nono-Request-Id",
                 "X-Nono-Content-SHA256",
                 "X-Nono-Signature",
+                "x-nono-session-control-details",
                 "X-Nono-Timeout-Secs",
                 "X-Nono-Approval-Response",
             ]
@@ -1950,6 +1952,7 @@ mod tests {
                 .map(|(_, v)| v.clone())
                 .unwrap()
         };
+        assert_eq!(value("x-nono-session-control-details"), "1");
         assert_eq!(value("X-Nono-Protocol-Version"), "1");
         assert_eq!(value("X-Nono-Subject-Id"), state.subject_id);
         assert_eq!(value("X-Nono-Timeout-Secs"), "90");

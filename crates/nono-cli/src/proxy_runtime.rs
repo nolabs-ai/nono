@@ -2893,45 +2893,104 @@ fn narrowing_capture_hosts(
     Ok(hosts)
 }
 
-/// A direct TCP grant reaches every host on its port, so one that covers a
-/// token endpoint lets the sandbox complete the exchange outside capture.
+fn split_host_port(host_port: &str) -> (&str, Option<u16>) {
+    match host_port.rsplit_once(':') {
+        Some((host, port)) => (host, port.parse().ok()),
+        None => (host_port, None),
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    bare.eq_ignore_ascii_case("localhost")
+        || bare
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Whether direct grants reach `host_port` outside the proxy: a TCP connect
+/// grant reaches every host on its port, and a loopback port grant reaches a
+/// token endpoint on loopback.
+fn direct_grant_reaches(
+    host_port: &str,
+    connect_ports: &[u16],
+    loopback_ports: &[u16],
+    loopback_ranges: &[(u16, u16)],
+) -> bool {
+    let (host, Some(port)) = split_host_port(host_port) else {
+        return false;
+    };
+    connect_ports.contains(&port)
+        || (is_loopback_host(host)
+            && (loopback_ports.contains(&port)
+                || loopback_ranges
+                    .iter()
+                    .any(|&(start, end)| (start..=end).contains(&port))))
+}
+
+/// Refuse a session whose direct grants reach a token endpoint, since the
+/// sandbox could then complete the exchange outside capture.
 fn reject_direct_grants_to_capture_hosts(
     proxy: &ProxyLaunchOptions,
     config: &nono_proxy::config::ProxyConfig,
+    caps: &CapabilitySet,
 ) -> Result<()> {
     for host_port in narrowing_capture_hosts(proxy, config)? {
-        let port = host_port
-            .rsplit_once(':')
-            .and_then(|(_, port)| port.parse::<u16>().ok());
-        if let Some(port) = port
-            && config.direct_connect_ports.contains(&port)
-        {
+        if direct_grant_reaches(
+            &host_port,
+            caps.tcp_connect_ports(),
+            caps.localhost_ports(),
+            caps.localhost_port_ranges(),
+        ) {
             return Err(NonoError::ConfigParse(format!(
-                "direct TCP connect grant for port {port} would let the sandbox reach OAuth \
-                 token endpoint {host_port} without capture; remove the grant or set \
-                 narrow_network: false on a provider whose sign-in happens outside the sandbox"
+                "a direct network grant (tcp_connect_ports, open_port or open_port_range) \
+                 would let the sandbox reach OAuth token endpoint {host_port} without capture; \
+                 remove the grant or set narrow_network: false on a provider whose sign-in \
+                 happens outside the sandbox"
             )));
         }
     }
     Ok(())
 }
 
-/// A command sandbox gets its own proxy without OAuth capture, so its network
-/// must not admit a token endpoint: the command would receive real tokens.
+/// A command sandbox never captures OAuth logins: it reaches the network
+/// directly or through its own proxy, which has no capture. Refuse a command
+/// whose network can reach a token endpoint, since it would receive real
+/// tokens.
 fn reject_command_access_to_capture_hosts(
-    proxy: &ProxyLaunchOptions,
-    base: &nono_proxy::config::ProxyConfig,
-    scoped: &nono_proxy::config::ProxyConfig,
+    capture_hosts: &[String],
+    sandbox: &crate::command_policy::CommandSandboxConfig,
+    routes: &[nono_proxy::config::RouteConfig],
     scope: &str,
 ) -> Result<()> {
-    let filter = nono_proxy::filter::ProxyFilter::new_strict(&scoped.allowed_hosts);
-    for host_port in narrowing_capture_hosts(proxy, base)? {
-        let host = host_port
-            .rsplit_once(':')
-            .map_or(host_port.as_str(), |(host, _)| host);
-        if filter.check_host_with_ips(host, &[]).is_allowed()
-            || filter.check_host_with_ips(&host_port, &[]).is_allowed()
-        {
+    let Some(network) = sandbox.network.as_ref() else {
+        return Ok(());
+    };
+    let filter = nono_proxy::filter::ProxyFilter::new_strict(&network.allow_domain);
+    let loopback_ranges: Vec<(u16, u16)> = network
+        .open_port_range
+        .iter()
+        .map(|&[start, end]| (start, end))
+        .collect();
+    for host_port in capture_hosts {
+        let (host, _) = split_host_port(host_port);
+        let via_route = routes.iter().any(|route| {
+            origin_host_port(&route.upstream)
+                .ok()
+                .flatten()
+                .is_some_and(|upstream| &upstream == host_port)
+        });
+        let reachable = network.allow_all
+            || filter.check_host_with_ips(host, &[]).is_allowed()
+            || filter.check_host_with_ips(host_port, &[]).is_allowed()
+            || via_route
+            || direct_grant_reaches(
+                host_port,
+                &network.tcp_connect_ports,
+                &network.open_port,
+                &loopback_ranges,
+            );
+        if reachable {
             return Err(NonoError::ConfigParse(format!(
                 "command '{scope}' may reach OAuth token endpoint {host_port}, but command \
                  sandboxes do not capture OAuth logins; run the login in the session sandbox \
@@ -3244,7 +3303,7 @@ pub(crate) fn start_proxy_runtime(
     let (mut proxy_config, provider_network_effect) =
         build_proxy_config_with_provider_effect(proxy)?;
     proxy_config.direct_connect_ports = caps.tcp_connect_ports().to_vec();
-    reject_direct_grants_to_capture_hosts(proxy, &proxy_config)?;
+    reject_direct_grants_to_capture_hosts(proxy, &proxy_config, caps)?;
     proxy_config.outer_caps = Some(caps.clone());
     // Cloned into the session and every command-scoped proxy config, so all
     // listeners share one registry.
@@ -3483,8 +3542,13 @@ fn start_command_scoped_proxies(
         return Ok((envs, handles));
     };
     let scopes = command_proxy_scopes(policies);
+    let capture_hosts = narrowing_capture_hosts(proxy, base)?;
     for (scope_index, (scope, sandbox)) in scopes.into_iter().enumerate() {
         let credential_names = scoped_proxy_credential_names(proxy, sandbox);
+        // Every command policy, proxied or not, before deciding on a proxy.
+        let mut retained = base.clone();
+        retain_scoped_proxy_routes(&mut retained, &credential_names);
+        reject_command_access_to_capture_hosts(&capture_hosts, sandbox, &retained.routes, &scope)?;
         if !requires_command_scoped_proxy(sandbox, &credential_names) {
             continue;
         }
@@ -3505,7 +3569,6 @@ fn start_command_scoped_proxies(
             scope_index,
             !config.routes.is_empty(),
         )?;
-        reject_command_access_to_capture_hosts(proxy, base, &config, &scope)?;
         config.oauth_capture.clear();
         let handle = rt
             .block_on(nono_proxy::server::start_with_nonce_resolver(
@@ -6780,33 +6843,122 @@ mod tests {
 
     #[test]
     fn capture_hosts_cannot_be_reached_around_the_proxy() {
+        use crate::command_policy::{CommandNetworkConfig, CommandSandboxConfig};
+
+        let command = |network: CommandNetworkConfig| CommandSandboxConfig {
+            network: Some(network),
+            ..CommandSandboxConfig::default()
+        };
+        let domains = |hosts: &[&str]| CommandNetworkConfig {
+            allow_domain: hosts.iter().map(|host| host.to_string()).collect(),
+            ..CommandNetworkConfig::default()
+        };
         for narrow_network in [true, false] {
             let launch = codex_provider_launch(narrow_network);
-            let mut config = build_proxy_config_from_flags(&launch).expect("provider config");
-
-            // A direct TCP grant on the token endpoint's port bypasses capture.
-            config.direct_connect_ports = vec![443];
-            let direct = reject_direct_grants_to_capture_hosts(&launch, &config);
-            config.direct_connect_ports = vec![5432];
-            reject_direct_grants_to_capture_hosts(&launch, &config).expect("unrelated port");
-
-            // A command sandbox's own proxy does not capture OAuth logins.
-            let mut scoped = config.clone();
-            let mut command = |allowed: &[&str]| {
-                scoped.allowed_hosts = allowed.iter().map(|host| host.to_string()).collect();
-                reject_command_access_to_capture_hosts(&launch, &config, &scoped, "login")
+            let config = build_proxy_config_from_flags(&launch).expect("provider config");
+            let hosts = narrowing_capture_hosts(&launch, &config).expect("capture hosts");
+            let route_to = |upstream: &str| {
+                let mut route = config.routes[0].clone();
+                route.upstream = upstream.to_string();
+                route
             };
-            let wildcard = command(&["*"]);
-            let token_host = command(&["auth.openai.com"]);
-            let suffix = command(&["*.openai.com"]);
-            command(&["api.github.com"]).expect("unrelated host");
-            command(&[]).expect("no network");
+            let check = |network: CommandNetworkConfig,
+                         routes: &[nono_proxy::config::RouteConfig]| {
+                reject_command_access_to_capture_hosts(&hosts, &command(network), routes, "login")
+            };
 
-            for result in [direct, wildcard, token_host, suffix] {
+            // A session's direct TCP grant on the token port bypasses capture.
+            let direct = reject_direct_grants_to_capture_hosts(
+                &launch,
+                &config,
+                &CapabilitySet::new().allow_tcp_connect(443),
+            );
+            reject_direct_grants_to_capture_hosts(
+                &launch,
+                &config,
+                &CapabilitySet::new().allow_tcp_connect(5432),
+            )
+            .expect("unrelated port");
+            // A loopback port grant does not reach a remote token host.
+            reject_direct_grants_to_capture_hosts(
+                &launch,
+                &config,
+                &CapabilitySet::new().allow_localhost_port(443),
+            )
+            .expect("loopback grant, remote host");
+
+            let reaching = [
+                direct,
+                check(domains(&["*"]), &[]),
+                check(domains(&["auth.openai.com"]), &[]),
+                check(domains(&["*.openai.com"]), &[]),
+                check(
+                    CommandNetworkConfig {
+                        allow_all: true,
+                        ..CommandNetworkConfig::default()
+                    },
+                    &[],
+                ),
+                check(
+                    CommandNetworkConfig {
+                        tcp_connect_ports: vec![443],
+                        ..CommandNetworkConfig::default()
+                    },
+                    &[],
+                ),
+                // A retained credential route to the token host.
+                check(domains(&[]), &[route_to("https://auth.openai.com/oauth")]),
+            ];
+            for result in reaching {
                 // Opting out of narrowing opts out of these checks too: the
                 // sign-in is then performed outside the sandbox.
                 assert_eq!(result.is_err(), narrow_network, "{result:?}");
             }
+            check(domains(&["api.github.com"]), &[]).expect("unrelated host");
+            check(domains(&[]), &[route_to("https://api.openai.com/v1")]).expect("api route");
+            reject_command_access_to_capture_hosts(
+                &hosts,
+                &CommandSandboxConfig::default(),
+                &[],
+                "login",
+            )
+            .expect("no command network");
+        }
+    }
+
+    #[test]
+    fn loopback_port_grants_cannot_reach_a_local_token_endpoint() {
+        use crate::command_policy::{CommandNetworkConfig, CommandSandboxConfig};
+
+        let hosts = vec!["127.0.0.1:8443".to_string()];
+        assert!(direct_grant_reaches(&hosts[0], &[], &[8443], &[]));
+        assert!(direct_grant_reaches(&hosts[0], &[], &[], &[(8400, 8500)]));
+        assert!(!direct_grant_reaches(
+            &hosts[0],
+            &[],
+            &[8444],
+            &[(8000, 8442)]
+        ));
+        assert!(direct_grant_reaches("localhost:8443", &[], &[8443], &[]));
+        assert!(direct_grant_reaches("[::1]:8443", &[], &[8443], &[]));
+
+        for network in [
+            CommandNetworkConfig {
+                open_port: vec![8443],
+                ..CommandNetworkConfig::default()
+            },
+            CommandNetworkConfig {
+                open_port_range: vec![[8440, 8450]],
+                ..CommandNetworkConfig::default()
+            },
+        ] {
+            let sandbox = CommandSandboxConfig {
+                network: Some(network),
+                ..CommandSandboxConfig::default()
+            };
+            assert!(
+                reject_command_access_to_capture_hosts(&hosts, &sandbox, &[], "login").is_err()
+            );
         }
     }
 

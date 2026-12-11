@@ -2039,12 +2039,12 @@ pub struct RunArgs {
     #[arg(long, conflicts_with = "rollback", help_heading = "ROLLBACK")]
     pub no_rollback: bool,
 
-    /// Exclude from snapshots. Globs match filenames; plain names match path components
+    /// Exclude from snapshots by name, path, or filename glob
     #[arg(long, value_name = "PATTERN", help_heading = "ROLLBACK")]
     pub rollback_exclude: Vec<String>,
 
-    /// Force-include an auto-excluded directory (name only, not full path)
-    #[arg(long, value_name = "DIR_NAME", help_heading = "ROLLBACK")]
+    /// Force-include an auto-excluded directory by name or path
+    #[arg(long, value_name = "PATTERN", help_heading = "ROLLBACK")]
     pub rollback_include: Vec<String>,
 
     /// Include all directories in snapshots. VCS dirs (.git) always excluded

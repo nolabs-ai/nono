@@ -843,7 +843,7 @@ mod tests {
     #[tokio::test]
     async fn open_tcp_upstream_fails_closed_when_resolved_addrs_empty() {
         let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -875,7 +875,7 @@ mod tests {
     #[tokio::test]
     async fn open_tcp_upstream_sets_liveness_on_both_strategies() {
         let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()

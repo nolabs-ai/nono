@@ -136,13 +136,9 @@ fn main() {
     }
     tool_sandbox::record_main_start();
 
-    // Both rustls providers are in the dependency graph (ring via ureq,
-    // aws-lc-rs via the AWS SDK in nono-proxy), so rustls cannot infer a
-    // process default and any dependency that builds a TLS config without
-    // naming a provider panics. Choose ring, which nono's own TLS code names
-    // explicitly. This only fills the default: code that selects a provider
-    // keeps it. `Err` means a default is already installed, which is fine.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // Install AWS-LC for HTTP clients that use the process default, even
+    // when transitive features enable another Rustls provider.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let mut command = Cli::command();
     let matches = command.get_matches_mut();

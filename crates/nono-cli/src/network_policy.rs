@@ -415,12 +415,41 @@ pub fn expand_proxy_allow(policy: &NetworkPolicy, entries: &[String]) -> Vec<Str
 }
 
 /// Check if a domain is a loopback address (localhost, 127.x.x.x, ::1).
+///
+/// `domain` may carry the decorations a host can pick up from a URL or a
+/// `host:port` config entry: an IPv6 literal wrapped in brackets (e.g.
+/// `"[::1]"`, the form `url::Url::host_str()` returns — see
+/// `parse_allow_domain_arg` in `proxy_runtime.rs`) and/or a trailing
+/// `:port` (e.g. `"127.0.0.1:43118"`, `"[::1]:8080"`). `Ipv4Addr`/`Ipv6Addr`
+/// parsing rejects both decorations, so strip them before parsing.
+///
+/// A bracket-free host is only treated as `host:port` when it has exactly
+/// one `:`; a bare IPv6 literal has several and is never written with a
+/// trailing port without brackets, so it is left untouched.
 fn is_loopback_domain(domain: &str) -> bool {
-    domain == "localhost"
-        || domain
+    let bracketed = domain
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once(']'))
+        .filter(|(_, after)| {
+            after.is_empty()
+                || after
+                    .strip_prefix(':')
+                    .is_some_and(|p| p.parse::<u16>().is_ok())
+        })
+        .map(|(host, _after)| host);
+    let host = match bracketed {
+        Some(host) => host,
+        None if domain.matches(':').count() == 1 => domain
+            .rsplit_once(':')
+            .filter(|(_, port)| port.parse::<u16>().is_ok())
+            .map_or(domain, |(host, _)| host),
+        None => domain,
+    };
+    host == "localhost"
+        || host
             .parse::<std::net::Ipv4Addr>()
             .is_ok_and(|ip| ip.is_loopback())
-        || domain
+        || host
             .parse::<std::net::Ipv6Addr>()
             .is_ok_and(|ip| ip.is_loopback())
 }
@@ -1465,6 +1494,116 @@ mod tests {
         assert_eq!(route.endpoint_rules[0].path, "/repos/my-org/**");
         assert_eq!(route.endpoint_rules[1].method, "POST");
         assert_eq!(route.endpoint_rules[1].path, "/repos/my-org/*/issues");
+    }
+
+    // ── is_loopback_domain ───────────────────────────────────────────────
+
+    #[test]
+    fn test_is_loopback_domain_recognises_bracketed_ipv6_loopback() {
+        // Regression test: `parse_allow_domain_arg` stores `url::Url`'s
+        // `host_str()` verbatim, which wraps IPv6 hosts in brackets
+        // ("[::1]"). The bare `Ipv6Addr` parser rejects the brackets, so
+        // this used to return false for a loopback address.
+        assert!(is_loopback_domain("[::1]"));
+    }
+
+    #[test]
+    fn test_is_loopback_domain_rejects_bracketed_ipv6_non_loopback() {
+        assert!(!is_loopback_domain("[2001:db8::1]"));
+    }
+
+    #[test]
+    fn test_is_loopback_domain_unbracketed_ipv6_loopback() {
+        assert!(is_loopback_domain("::1"));
+    }
+
+    #[test]
+    fn test_is_loopback_domain_rejects_unbracketed_ipv6_non_loopback() {
+        assert!(!is_loopback_domain("2001:db8::1"));
+    }
+
+    #[test]
+    fn test_is_loopback_domain_ipv4_with_port() {
+        // Regression test for #2305: a literal `host:port` allow_domain
+        // entry (no URL parsing involved) also used to fail the loopback
+        // check, because `"127.0.0.1:43118"` doesn't parse as `Ipv4Addr`.
+        assert!(is_loopback_domain("127.0.0.1:43118"));
+    }
+
+    #[test]
+    fn test_is_loopback_domain_localhost_with_port() {
+        assert!(is_loopback_domain("localhost:8080"));
+    }
+
+    #[test]
+    fn test_is_loopback_domain_bracketed_ipv6_with_port() {
+        assert!(is_loopback_domain("[::1]:8080"));
+    }
+
+    #[test]
+    fn test_is_loopback_domain_bracketed_ipv6_non_loopback_with_port_rejected() {
+        assert!(!is_loopback_domain("[2001:db8::1]:8080"));
+    }
+
+    #[test]
+    fn test_is_loopback_domain_rejects_non_loopback_domain_with_port() {
+        assert!(!is_loopback_domain("example.com:443"));
+    }
+
+    #[test]
+    fn test_is_loopback_domain_rejects_bracketed_host_with_trailing_garbage() {
+        assert!(!is_loopback_domain("[::1]evil"));
+    }
+
+    #[test]
+    fn test_is_loopback_domain_rejects_bracketed_host_with_invalid_port() {
+        assert!(!is_loopback_domain("[::1]:notaport"));
+    }
+
+    #[test]
+    fn test_partition_allow_domain_with_endpoints_bracketed_ipv6_loopback() {
+        let json = embedded_network_policy_json();
+        let policy = load_network_policy(json).unwrap();
+
+        let entries = vec![crate::profile::AllowDomainEntry::WithEndpoints {
+            domain: "[::1]".to_string(),
+            endpoint_policy: None,
+            endpoints: vec![EndpointRule {
+                method: "GET".to_string(),
+                path: "/health".into(),
+            }],
+        }];
+
+        let (plain_hosts, endpoint_routes) = partition_allow_domain(&policy, &entries).unwrap();
+
+        assert!(plain_hosts.is_empty());
+        assert_eq!(endpoint_routes.len(), 1);
+        // A bracketed IPv6 loopback must still get the "http" upstream
+        // scheme, not "https" — it's a local dev server, not a live host.
+        assert_eq!(endpoint_routes[0].upstream, "http://[::1]");
+    }
+
+    #[test]
+    fn test_partition_allow_domain_with_endpoints_host_port_loopback() {
+        // Reproduces #2305 exactly: a loopback `host:port` domain must get
+        // an "http" upstream, the same as the bare host without a port.
+        let json = embedded_network_policy_json();
+        let policy = load_network_policy(json).unwrap();
+
+        let entries = vec![crate::profile::AllowDomainEntry::WithEndpoints {
+            domain: "127.0.0.1:43118".to_string(),
+            endpoint_policy: None,
+            endpoints: vec![EndpointRule {
+                method: "*".to_string(),
+                path: "/api/**".into(),
+            }],
+        }];
+
+        let (plain_hosts, endpoint_routes) = partition_allow_domain(&policy, &entries).unwrap();
+
+        assert!(plain_hosts.is_empty());
+        assert_eq!(endpoint_routes.len(), 1);
+        assert_eq!(endpoint_routes[0].upstream, "http://127.0.0.1:43118");
     }
 
     #[test]

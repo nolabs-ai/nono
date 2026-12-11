@@ -42,6 +42,8 @@ pub(crate) struct ActiveProxyRuntime {
     pub(crate) tool_sandbox_trust_bundle_paths: Vec<std::path::PathBuf>,
     pub(crate) handle: Option<nono_proxy::server::ProxyHandle>,
     pub(crate) scoped_handles: Vec<nono_proxy::server::ProxyHandle>,
+    /// What credential providers did to the session's domain allowlist.
+    pub(crate) provider_network_effect: Option<ProviderNetworkEffect>,
 }
 
 type ScopedProxyRuntimes = (
@@ -2431,6 +2433,17 @@ pub(crate) fn parse_allow_endpoint_arg(
 pub(crate) fn build_proxy_config_from_flags(
     proxy: &ProxyLaunchOptions,
 ) -> Result<nono_proxy::config::ProxyConfig> {
+    build_proxy_config_with_provider_effect(proxy).map(|(config, _)| config)
+}
+
+/// Build the proxy configuration and report what credential providers did to
+/// the session's domain allowlist, so the launch can tell the user.
+pub(crate) fn build_proxy_config_with_provider_effect(
+    proxy: &ProxyLaunchOptions,
+) -> Result<(
+    nono_proxy::config::ProxyConfig,
+    Option<ProviderNetworkEffect>,
+)> {
     validate_proxy_launch_no_proxy_conflicts(proxy)?;
 
     let net_policy_json = crate::config::embedded::embedded_network_policy_json();
@@ -2614,7 +2627,7 @@ pub(crate) fn build_proxy_config_from_flags(
     proxy_config.enable_h2 = proxy.enable_h2;
     proxy_config.no_proxy = proxy.no_proxy.clone();
     proxy_config.enable_network_audit = !proxy.audit_disabled;
-    synthesize_credential_provider_proxy_config(proxy, &mut proxy_config)?;
+    let provider_effect = synthesize_credential_provider_proxy_config(proxy, &mut proxy_config)?;
     if !proxy_config.oauth_capture.is_empty() {
         proxy_config.oauth_capture_store_path = Some(
             crate::state_paths::user_state_dir()?
@@ -2623,7 +2636,7 @@ pub(crate) fn build_proxy_config_from_flags(
         );
     }
 
-    Ok(proxy_config)
+    Ok((proxy_config, provider_effect))
 }
 
 /// Build the credential-capture backend for a set of `credential_capture`
@@ -2670,13 +2683,26 @@ fn build_credential_capture_backend_with_registry(
     Ok(Some(Arc::new(backend)))
 }
 
+/// Hosts credential providers added to the session's domain allowlist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProviderNetworkEffect {
+    /// Providers whose hosts were added, sorted.
+    pub providers: Vec<String>,
+    /// True when the session would otherwise have had an open network.
+    pub narrowed: bool,
+    /// The session's whole allowlist after the providers' hosts were added.
+    pub allowlist: Vec<String>,
+}
+
 fn synthesize_credential_provider_proxy_config(
     proxy: &ProxyLaunchOptions,
     proxy_config: &mut nono_proxy::config::ProxyConfig,
-) -> Result<()> {
+) -> Result<Option<ProviderNetworkEffect>> {
     if proxy.credential_providers.is_empty() && proxy.credential_routes.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
+    let was_open = proxy_config.allowed_hosts.is_empty() && !proxy_config.strict_filter;
+    let mut narrowing_providers = BTreeSet::new();
 
     let mut consumers_by_provider: HashMap<String, Vec<String>> = HashMap::new();
     for route in &proxy.credential_routes {
@@ -2744,8 +2770,11 @@ fn synthesize_credential_provider_proxy_config(
                 .entry(route.provider.clone())
                 .or_default()
                 .push(format!("proxy.{prefix}"));
-            if let Some(host_port) = origin_host_port(api_host)? {
+            if provider.narrow_network
+                && let Some(host_port) = origin_host_port(api_host)?
+            {
                 push_unique(&mut proxy_config.allowed_hosts, host_port);
+                narrowing_providers.insert(route.provider.clone());
             }
         }
     }
@@ -2787,8 +2816,11 @@ fn synthesize_credential_provider_proxy_config(
                 request_nonce_fields: endpoint.request_nonce_fields.clone(),
                 passthrough_paths: endpoint.passthrough_paths.clone(),
             });
-            if let Some(host_port) = origin_host_port(&endpoint.host)? {
+            if provider.narrow_network
+                && let Some(host_port) = origin_host_port(&endpoint.host)?
+            {
                 push_unique(&mut proxy_config.allowed_hosts, host_port);
+                narrowing_providers.insert(name.clone());
             }
         }
         proxy_config
@@ -2800,7 +2832,14 @@ fn synthesize_credential_provider_proxy_config(
             });
     }
 
-    Ok(())
+    if narrowing_providers.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(ProviderNetworkEffect {
+        providers: narrowing_providers.into_iter().collect(),
+        narrowed: was_open,
+        allowlist: proxy_config.allowed_hosts.clone(),
+    }))
 }
 
 fn provider_route_prefix(route_name: &str, index: usize, total: usize) -> String {
@@ -3108,6 +3147,7 @@ pub(crate) fn start_proxy_runtime(
             tool_sandbox_trust_bundle_paths: Vec::new(),
             handle: None,
             scoped_handles: Vec::new(),
+            provider_network_effect: None,
         });
     };
     if !proxy.is_active() {
@@ -3118,6 +3158,7 @@ pub(crate) fn start_proxy_runtime(
             tool_sandbox_trust_bundle_paths: Vec::new(),
             handle: None,
             scoped_handles: Vec::new(),
+            provider_network_effect: None,
         });
     }
 
@@ -3127,7 +3168,8 @@ pub(crate) fn start_proxy_runtime(
         secret_registry.register(env_var, value);
     }
     let _source_env_guard = ScopedEnvVars::set(&proxy.proxy_source_env_vars);
-    let mut proxy_config = build_proxy_config_from_flags(proxy)?;
+    let (mut proxy_config, provider_network_effect) =
+        build_proxy_config_with_provider_effect(proxy)?;
     proxy_config.direct_connect_ports = caps.tcp_connect_ports().to_vec();
     proxy_config.outer_caps = Some(caps.clone());
     // Cloned into the session and every command-scoped proxy config, so all
@@ -3337,6 +3379,7 @@ pub(crate) fn start_proxy_runtime(
         tool_sandbox_trust_bundle_paths,
         handle: Some(handle),
         scoped_handles,
+        provider_network_effect,
     })
 }
 
@@ -6633,6 +6676,80 @@ mod tests {
         );
     }
 
+    fn codex_provider_launch(narrow_network: bool) -> ProxyLaunchOptions {
+        let provider: crate::profile::CredentialProviderDef =
+            serde_json::from_value(serde_json::json!({
+                "type": "oauth_capture",
+                "token_endpoints": [{
+                    "host": "https://auth.openai.com",
+                    "path": "/oauth/token",
+                    "response_fields": [{ "path": "access_token", "kind": "opaque" }]
+                }],
+                "api_hosts": ["https://api.openai.com"],
+                "narrow_network": narrow_network
+            }))
+            .expect("provider parses");
+        ProxyLaunchOptions {
+            credential_providers: HashMap::from([("codex".to_string(), provider)]),
+            credential_routes: vec![crate::profile::CredentialRouteDef {
+                name: "openai_oauth".to_string(),
+                provider: "codex".to_string(),
+                env_var: None,
+                base_url_env_var: None,
+                endpoint_policy: None,
+                upgrades: vec![],
+            }],
+            ..ProxyLaunchOptions::default()
+        }
+    }
+
+    #[test]
+    fn credential_provider_reports_how_it_changed_the_network() {
+        // By default a provider narrows an open session to its own hosts.
+        let (config, effect) =
+            build_proxy_config_with_provider_effect(&codex_provider_launch(true))
+                .expect("narrowing provider");
+        let effect = effect.expect("the provider added hosts");
+        assert!(effect.narrowed);
+        assert_eq!(effect.providers, vec!["codex".to_string()]);
+        assert_eq!(effect.allowlist, config.allowed_hosts);
+        assert!(
+            effect
+                .allowlist
+                .contains(&"auth.openai.com:443".to_string())
+        );
+        assert!(effect.allowlist.contains(&"api.openai.com:443".to_string()));
+
+        // Joining an allowlist the profile already has is not narrowing.
+        let mut filtered = codex_provider_launch(true);
+        filtered.domain_filter = Some(DomainFilterIntent {
+            allow_domain: vec![crate::profile::AllowDomainEntry::Plain(
+                "example.com".to_string(),
+            )],
+            ..Default::default()
+        });
+        let (_, effect) =
+            build_proxy_config_with_provider_effect(&filtered).expect("allowlisted provider");
+        let effect = effect.expect("the provider added hosts");
+        assert!(!effect.narrowed);
+        assert!(effect.allowlist.contains(&"example.com".to_string()));
+
+        // Opted out: the network stays open, while capture and the API
+        // route are still configured.
+        let (config, effect) =
+            build_proxy_config_with_provider_effect(&codex_provider_launch(false))
+                .expect("non-narrowing provider");
+        assert!(effect.is_none());
+        assert!(config.allowed_hosts.is_empty());
+        assert_eq!(config.oauth_capture.len(), 1);
+        assert!(
+            config
+                .routes
+                .iter()
+                .any(|route| route.upstream == "https://api.openai.com")
+        );
+    }
+
     #[test]
     fn test_credential_provider_routes_synthesize_proxy_config() {
         let mut providers = HashMap::new();
@@ -6665,6 +6782,7 @@ mod tests {
                 store: None,
                 credential_store: None,
                 helpers: None,
+                narrow_network: true,
             },
         );
         let proxy = ProxyLaunchOptions {
@@ -6743,6 +6861,7 @@ mod tests {
                 store: None,
                 credential_store: None,
                 helpers: None,
+                narrow_network: true,
             },
         );
         let proxy = ProxyLaunchOptions {

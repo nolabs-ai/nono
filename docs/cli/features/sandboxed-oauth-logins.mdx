@@ -294,6 +294,30 @@ For example, the HashiCorp Vault CLI sends the token as
 `X-Vault-Token: <raw token>`, so a `vault_oidc` provider sets
 `inject_header: "X-Vault-Token"` and `credential_format: "{}"`.
 
+### Network policy and `narrow_network`
+
+Capture covers token exchanges that reach a token host through the proxy, so a
+provider keeps the session on a domain allowlist. Each token endpoint host and
+routed `api_hosts` origin is added to the allowlist. A profile with an open
+network therefore becomes an allowlist of the provider's hosts, and nono says
+so at startup:
+
+```text
+ net  credential provider codex limits this session to an allowlist: auth.openai.com:443, api.openai.com:443. Add other hosts with network.allow_domain.
+```
+
+Add the other hosts the workload needs with `network.allow_domain`. A profile
+that already has an allowlist keeps it, with the provider's hosts added.
+
+Set `"narrow_network": false` on a provider only when sign-in happens outside
+the sandbox, for example when a trusted service performs the token exchange
+and the sandbox only ever receives phantoms. The session's network policy is
+then left as the profile wrote it, and capture, refresh and phantom resolution
+work as before. A sign-in started inside an open sandbox is not protected.
+
+`network.no_proxy` must not cover a token endpoint host or a routed API host:
+nono refuses to start when it does, because the traffic would bypass capture.
+
 ### Binding the callback when the login CLI is a mediated command
 
 The examples above assume the sandboxed agent itself performs the login, using

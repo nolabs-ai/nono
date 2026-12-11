@@ -419,6 +419,9 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         None,
     )?;
+    if let Some(effect) = active_proxy.provider_network_effect.as_ref() {
+        output::print_provider_network_effect(flags.silent, effect);
+    }
     let proxy_env_vars = active_proxy.env_vars;
     let tool_sandbox_proxy_credentials = active_proxy.tool_sandbox_proxy_credentials;
     let scoped_proxy_env_vars = active_proxy.scoped_proxy_env_vars;

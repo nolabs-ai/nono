@@ -315,8 +315,17 @@ and the sandbox only ever receives phantoms. The session's network policy is
 then left as the profile wrote it, and capture, refresh and phantom resolution
 work as before. A sign-in started inside an open sandbox is not protected.
 
-`network.no_proxy` must not cover a token endpoint host or a routed API host:
-nono refuses to start when it does, because the traffic would bypass capture.
+A provider with token endpoints starts the proxy even when no credential route
+uses it. While a provider narrows the network, nono refuses to start when
+anything else could reach one of its token endpoints without capture:
+
+- `network.no_proxy` covering a token endpoint host or a routed API host. A
+  loopback token endpoint also removes `localhost` and `127.0.0.1` from the
+  generated `NO_PROXY`.
+- A direct TCP connect grant (`tcp_connect_ports`) on a token endpoint's port,
+  which reaches every host on that port.
+- A mediated command whose network admits a token endpoint host. Command
+  sandboxes get their own proxy, which does not capture OAuth logins.
 
 ### Binding the callback when the login CLI is a mediated command
 
@@ -324,7 +333,10 @@ The examples above assume the sandboxed agent itself performs the login, using
 the top-level `network.open_port` grant for its loopback callback listener. If
 instead the login CLI runs as a mediated command (declared in
 `command_policies`), it must be granted its callback port on that command's
-network policy — the session sandbox's grant does not extend to a command sandbox:
+network policy — the session sandbox's grant does not extend to a command sandbox.
+The command's network must not admit a capture provider's token endpoint, as
+described above, so this suits logins whose tokens come from a service the
+command may reach directly, such as Vault:
 
 ```json
 "network": {

@@ -191,6 +191,12 @@ impl ProxyLaunchOptions {
                 .as_ref()
                 .is_some_and(|credentials| !credentials.credentials.is_empty())
             || !self.credential_routes.is_empty()
+            // A provider with token endpoints must be captured even when no
+            // credential route uses it.
+            || self
+                .credential_providers
+                .values()
+                .any(|provider| !provider.token_endpoints.is_empty())
             || self.upstream_proxy.is_some()
             || !self.network_approval_backends.is_empty()
     }

@@ -2869,6 +2869,79 @@ fn origin_host_port(origin: &str) -> Result<Option<String>> {
     Ok(Some(format!("{}:{}", host.to_lowercase(), port)))
 }
 
+/// `host:port` of every token endpoint whose provider narrows the network:
+/// the hosts the sandbox must reach only through OAuth capture.
+fn narrowing_capture_hosts(
+    proxy: &ProxyLaunchOptions,
+    config: &nono_proxy::config::ProxyConfig,
+) -> Result<Vec<String>> {
+    let mut hosts = Vec::new();
+    for capture in &config.oauth_capture {
+        let narrows = proxy
+            .credential_providers
+            .get(&capture.provider)
+            .is_none_or(|provider| provider.narrow_network);
+        if !narrows {
+            continue;
+        }
+        for endpoint in &capture.token_endpoints {
+            if let Some(host_port) = origin_host_port(&endpoint.host)? {
+                push_unique(&mut hosts, host_port);
+            }
+        }
+    }
+    Ok(hosts)
+}
+
+/// A direct TCP grant reaches every host on its port, so one that covers a
+/// token endpoint lets the sandbox complete the exchange outside capture.
+fn reject_direct_grants_to_capture_hosts(
+    proxy: &ProxyLaunchOptions,
+    config: &nono_proxy::config::ProxyConfig,
+) -> Result<()> {
+    for host_port in narrowing_capture_hosts(proxy, config)? {
+        let port = host_port
+            .rsplit_once(':')
+            .and_then(|(_, port)| port.parse::<u16>().ok());
+        if let Some(port) = port
+            && config.direct_connect_ports.contains(&port)
+        {
+            return Err(NonoError::ConfigParse(format!(
+                "direct TCP connect grant for port {port} would let the sandbox reach OAuth \
+                 token endpoint {host_port} without capture; remove the grant or set \
+                 narrow_network: false on a provider whose sign-in happens outside the sandbox"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// A command sandbox gets its own proxy without OAuth capture, so its network
+/// must not admit a token endpoint: the command would receive real tokens.
+fn reject_command_access_to_capture_hosts(
+    proxy: &ProxyLaunchOptions,
+    base: &nono_proxy::config::ProxyConfig,
+    scoped: &nono_proxy::config::ProxyConfig,
+    scope: &str,
+) -> Result<()> {
+    let filter = nono_proxy::filter::ProxyFilter::new_strict(&scoped.allowed_hosts);
+    for host_port in narrowing_capture_hosts(proxy, base)? {
+        let host = host_port
+            .rsplit_once(':')
+            .map_or(host_port.as_str(), |(host, _)| host);
+        if filter.check_host_with_ips(host, &[]).is_allowed()
+            || filter.check_host_with_ips(&host_port, &[]).is_allowed()
+        {
+            return Err(NonoError::ConfigParse(format!(
+                "command '{scope}' may reach OAuth token endpoint {host_port}, but command \
+                 sandboxes do not capture OAuth logins; run the login in the session sandbox \
+                 or remove the host from the command's network"
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[must_use = "proxy launch no_proxy conflict validation result must be handled"]
 fn validate_proxy_launch_no_proxy_conflicts(proxy: &ProxyLaunchOptions) -> Result<()> {
     let mut allow_domain = Vec::new();
@@ -3171,6 +3244,7 @@ pub(crate) fn start_proxy_runtime(
     let (mut proxy_config, provider_network_effect) =
         build_proxy_config_with_provider_effect(proxy)?;
     proxy_config.direct_connect_ports = caps.tcp_connect_ports().to_vec();
+    reject_direct_grants_to_capture_hosts(proxy, &proxy_config)?;
     proxy_config.outer_caps = Some(caps.clone());
     // Cloned into the session and every command-scoped proxy config, so all
     // listeners share one registry.
@@ -3431,6 +3505,7 @@ fn start_command_scoped_proxies(
             scope_index,
             !config.routes.is_empty(),
         )?;
+        reject_command_access_to_capture_hosts(proxy, base, &config, &scope)?;
         config.oauth_capture.clear();
         let handle = rt
             .block_on(nono_proxy::server::start_with_nonce_resolver(
@@ -6700,6 +6775,38 @@ mod tests {
                 upgrades: vec![],
             }],
             ..ProxyLaunchOptions::default()
+        }
+    }
+
+    #[test]
+    fn capture_hosts_cannot_be_reached_around_the_proxy() {
+        for narrow_network in [true, false] {
+            let launch = codex_provider_launch(narrow_network);
+            let mut config = build_proxy_config_from_flags(&launch).expect("provider config");
+
+            // A direct TCP grant on the token endpoint's port bypasses capture.
+            config.direct_connect_ports = vec![443];
+            let direct = reject_direct_grants_to_capture_hosts(&launch, &config);
+            config.direct_connect_ports = vec![5432];
+            reject_direct_grants_to_capture_hosts(&launch, &config).expect("unrelated port");
+
+            // A command sandbox's own proxy does not capture OAuth logins.
+            let mut scoped = config.clone();
+            let mut command = |allowed: &[&str]| {
+                scoped.allowed_hosts = allowed.iter().map(|host| host.to_string()).collect();
+                reject_command_access_to_capture_hosts(&launch, &config, &scoped, "login")
+            };
+            let wildcard = command(&["*"]);
+            let token_host = command(&["auth.openai.com"]);
+            let suffix = command(&["*.openai.com"]);
+            command(&["api.github.com"]).expect("unrelated host");
+            command(&[]).expect("no network");
+
+            for result in [direct, wildcard, token_host, suffix] {
+                // Opting out of narrowing opts out of these checks too: the
+                // sign-in is then performed outside the sandbox.
+                assert_eq!(result.is_err(), narrow_network, "{result:?}");
+            }
         }
     }
 

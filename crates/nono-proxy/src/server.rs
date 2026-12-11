@@ -1419,8 +1419,15 @@ pub async fn start_with_network_approval(
     let mut loaded_routes = credential_store.loaded_prefixes();
     loaded_routes.extend(route_store.spiffe_loaded_prefixes());
     let config_loopback_upstream = crate::route::config_has_loopback_proxy_route(&config.routes);
-    let managed_loopback_upstream =
-        route_store.has_managed_loopback_upstream() || config_loopback_upstream;
+    // A loopback OAuth token host must be captured like a loopback route
+    // upstream, so the default loopback NO_PROXY entries must not bypass it.
+    let capture_loopback_upstream = oauth_capture_store
+        .host_ports()
+        .iter()
+        .any(|host_port| crate::route::is_loopback_host_port(host_port));
+    let managed_loopback_upstream = route_store.has_managed_loopback_upstream()
+        || config_loopback_upstream
+        || capture_loopback_upstream;
     if config_loopback_upstream && !route_store.has_managed_loopback_upstream() {
         debug!(
             "NO_PROXY: clearing loopback via config route match ({} route(s))",
@@ -5190,6 +5197,19 @@ mod tests {
                 })
                 .await
                 .unwrap();
+
+                // A client following the environment must send the loopback
+                // token host to the proxy rather than bypass capture.
+                for (name, value) in handle.env_vars() {
+                    if name.eq_ignore_ascii_case("no_proxy") || name == "NONO_NO_PROXY" {
+                        for entry in value.split(',') {
+                            assert!(
+                                entry != "localhost" && entry != "127.0.0.1",
+                                "{name}={value} bypasses the loopback token host"
+                            );
+                        }
+                    }
+                }
 
                 let mut sock = TcpStream::connect(("127.0.0.1", handle.port))
                     .await

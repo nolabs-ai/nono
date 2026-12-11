@@ -4,11 +4,11 @@
 
 use crate::audit_attestation::verify_audit_attestation;
 use crate::audit_event_reader::{command_policy_events_json, load_capability_decisions};
-use crate::audit_integrity::verify_audit_log;
+use crate::audit_integrity::{AUDIT_EVENTS_FILENAME, verify_audit_log};
 use crate::audit_ledger::verify_session_in_ledger;
 use crate::audit_session::{
     SessionInfo, discover_sessions, format_bytes, is_legacy_audit_only_session,
-    is_primary_audit_session, load_session, remove_session,
+    is_primary_audit_session, load_session, remove_session, resolve_session_dir,
 };
 use crate::cli::{
     AuditArgs, AuditCleanupArgs, AuditCommands, AuditListArgs, AuditShowArgs, AuditVerifyArgs,
@@ -16,9 +16,13 @@ use crate::cli::{
 use crate::command_display::{format_command_line, truncate_command};
 use crate::theme;
 use colored::Colorize;
+use nix::fcntl::{OFlag, open, openat};
+use nix::sys::stat::Mode;
+use nono::audit::verify_audit_log_prefix;
 use nono::undo::{CommandPolicySummary, SnapshotManager};
 use nono::{NonoError, Result};
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 /// Prefix used for all audit command output
@@ -565,6 +569,9 @@ fn format_capability_decision(entry: &nono::supervisor::AuditEntry) -> Option<St
 }
 
 fn cmd_verify(args: AuditVerifyArgs) -> Result<()> {
+    if args.live {
+        return cmd_verify_live(&args.session_id, args.json);
+    }
     let session = load_session(&args.session_id)?;
     let result = verify_audit_log(&session.dir, session.metadata.audit_integrity.as_ref())?;
     let ledger = verify_session_in_ledger(&session.metadata)?;
@@ -705,6 +712,64 @@ fn cmd_verify(args: AuditVerifyArgs) -> Result<()> {
             "Audit integrity verification failed".to_string(),
         ))
     }
+}
+
+fn cmd_verify_live(session_id: &str, json: bool) -> Result<()> {
+    let dir = resolve_session_dir(session_id)?;
+    let path = dir.join(AUDIT_EVENTS_FILENAME);
+    let dir_fd = open(
+        &dir,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        NonoError::Snapshot(format!(
+            "Failed to open audit directory {}: {e}",
+            dir.display()
+        ))
+    })?;
+    let log_fd = openat(
+        &dir_fd,
+        AUDIT_EVENTS_FILENAME,
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        NonoError::Snapshot(format!(
+            "Failed to open audit event log {}: {e}",
+            path.display()
+        ))
+    })?;
+    let result = verify_audit_log_prefix(&File::from(log_fd), &path)?;
+    let chain_head = result.computed_chain_head;
+    if json {
+        let status = if chain_head.is_some() {
+            "prefix_consistent"
+        } else {
+            "awaiting_records"
+        };
+        println!(
+            "{}",
+            serde_json::json!({
+                "session_id": session_id,
+                "status": status,
+                "event_count": result.event_count,
+                "chain_head": chain_head,
+            })
+        );
+    } else if let Some(head) = chain_head {
+        eprintln!(
+            "{} Audit prefix is self-consistent for session {session_id} ({} events)\n  Chain: {head}",
+            prefix(),
+            result.event_count
+        );
+    } else {
+        eprintln!(
+            "{} Awaiting complete audit records for session {session_id}",
+            prefix()
+        );
+    }
+    Ok(())
 }
 
 fn print_recording_verification(recording: &crate::terminal_capture::recording::RecordingReport) {

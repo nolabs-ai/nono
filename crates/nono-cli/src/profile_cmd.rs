@@ -2113,6 +2113,18 @@ pub(crate) fn cmd_diff(args: ProfileDiffArgs) -> Result<()> {
                     new.phantom_format
                 );
             }
+            if old.max_request_body_bytes != new.max_request_body_bytes {
+                println!(
+                    "      {} max_request_body_bytes: {:?}",
+                    theme::fg("-", t.red),
+                    old.max_request_body_bytes
+                );
+                println!(
+                    "      {} max_request_body_bytes: {:?}",
+                    theme::fg("+", t.green),
+                    new.max_request_body_bytes
+                );
+            }
         }
     }
 
@@ -2465,6 +2477,15 @@ fn diff_custom_credentials_json(
             detail.insert(
                 "phantom_format".into(),
                 serde_json::json!({"profile1": old.phantom_format, "profile2": new.phantom_format}),
+            );
+        }
+        if old.max_request_body_bytes != new.max_request_body_bytes {
+            detail.insert(
+                "max_request_body_bytes".into(),
+                serde_json::json!({
+                    "profile1": old.max_request_body_bytes,
+                    "profile2": new.max_request_body_bytes
+                }),
             );
         }
         changed_details.insert((*k).clone(), serde_json::Value::Object(detail));
@@ -3419,6 +3440,12 @@ fn resolve_to_manifest(
     // schema, so only static-key credentials are exported.
     let mut credentials = Vec::new();
     for (name, cred) in &prof.network.custom_credentials {
+        if cred.max_request_body_bytes.is_some() {
+            return Err(NonoError::ConfigParse(format!(
+                "custom credential '{name}' uses max_request_body_bytes, which a capability manifest cannot represent"
+            )));
+        }
+
         let inject_mode = match cred.inject_mode {
             profile::InjectMode::Header => manifest::InjectMode::Header,
             profile::InjectMode::UrlPath => manifest::InjectMode::UrlPath,
@@ -3591,6 +3618,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn request_body_limit_cannot_be_lost_in_manifest_export() {
+        let mut profile = Profile::default();
+        let credential = serde_json::from_value(serde_json::json!({
+            "upstream": "https://git.example.com",
+            "credential_key": "git_token",
+            "max_request_body_bytes": 100
+        }))
+        .expect("valid custom credential");
+        profile
+            .network
+            .custom_credentials
+            .insert("git".to_string(), credential);
+        let err = resolve_to_manifest(&profile, std::path::Path::new("/tmp"), None)
+            .expect_err("manifest cannot preserve the route limit");
+        assert!(err.to_string().contains("max_request_body_bytes"));
     }
 
     /// The profile authoring guide is compiled into the binary and surfaced

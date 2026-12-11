@@ -2025,6 +2025,7 @@ fn collect_tool_sandbox_proxy_grants(
             aws_auth: credential.aws_auth.clone(),
             spiffe: None,
             rate_limit: None,
+            max_request_body_bytes: None,
         };
 
         if let Some(existing) = custom_credentials.get(&grant.name) {
@@ -2739,6 +2740,7 @@ fn synthesize_credential_provider_proxy_config(
                 spiffe: None,
                 upgrades,
                 rate_limit: None,
+                max_request_body_bytes: None,
             });
             consumers_by_provider
                 .entry(route.provider.clone())
@@ -4478,6 +4480,7 @@ mod tests {
                 aws_auth: None,
                 spiffe: None,
                 rate_limit: None,
+                max_request_body_bytes: None,
             },
         );
 
@@ -5156,6 +5159,7 @@ mod tests {
             spiffe: None,
             upgrades: vec![],
             rate_limit: None,
+            max_request_body_bytes: None,
         });
         proxy_config.routes.push(nono_proxy::config::RouteConfig {
             prefix: "session-api".to_string(),

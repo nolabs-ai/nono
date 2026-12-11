@@ -96,6 +96,26 @@ pub enum AuditEventPayload {
         /// Command policy decision event.
         event: Box<CommandPolicyAuditEvent>,
     },
+    /// Whether the guest supervisor that asked a host for a decision
+    /// acknowledged receiving it. A host writes this after the decision
+    /// itself, which it audits before sending. `acknowledged: false` means
+    /// delivery is unknown, not that the decision was not applied.
+    DecisionAcknowledgement {
+        /// The request the decision answered.
+        request_id: String,
+        /// Whether the requester confirmed receipt.
+        acknowledged: bool,
+        /// Who decided, for example the host and the identity it served.
+        decider: String,
+    },
+    /// What the guest supervisor reported doing with a decision it
+    /// acknowledged. A claim by the guest, recorded by the host.
+    DecisionOutcome {
+        /// The request the decision answered.
+        request_id: String,
+        /// What the guest reported.
+        outcome: crate::supervisor::remote::DecisionOutcome,
+    },
     /// A payload type this build does not know: written by a newer nono, or
     /// an extension event recorded with
     /// [`AuditRecorder::record_extension_event`].
@@ -434,6 +454,17 @@ pub struct AuditRecorder {
     /// Set once `session_ended` is recorded; later appends are refused so the
     /// log cannot grow past the integrity summary computed at session end.
     ended: bool,
+    /// Set when other processes may append to the same log.
+    #[cfg(unix)]
+    shared: Option<SharedLog>,
+}
+
+/// Read position in a log that other writers may also append to.
+#[cfg(unix)]
+struct SharedLog {
+    path: PathBuf,
+    /// Bytes of the log already verified and folded into the chain state.
+    offset: u64,
 }
 
 impl AuditRecorder {
@@ -466,7 +497,117 @@ impl AuditRecorder {
             redaction_policy,
             command_policy_summary: CommandPolicySummaryBuilder::new(),
             ended: false,
+            #[cfg(unix)]
+            shared: None,
         })
+    }
+
+    /// Open a log that several processes may append to, continuing its chain.
+    ///
+    /// Existing records are verified and become the chain head. Before every
+    /// append the recorder takes an exclusive `flock` on the log and verifies
+    /// and folds in any records other writers appended since its last append,
+    /// so writers on one host extend a single linear chain. A record that does
+    /// not continue the chain (sequence, previous chain hash, leaf hash or
+    /// chain hash), or a truncated record, is an error, and nothing is
+    /// appended after it.
+    ///
+    /// The integrity summary from [`finalize`](Self::finalize) covers the
+    /// whole log. The command policy summary covers only events this recorder
+    /// wrote. Recording `session_ended` closes this recorder only, not the
+    /// log.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the log cannot be opened, locked or read, or an
+    /// existing record fails verification.
+    #[cfg(unix)]
+    pub fn open_shared(session_dir: PathBuf) -> Result<Self> {
+        let path = session_dir.join(AUDIT_EVENTS_FILENAME);
+        let mut recorder =
+            Self::new_with_policy(session_dir, crate::ScrubPolicy::secure_default())?;
+        recorder.shared = Some(SharedLog { path, offset: 0 });
+        let _lock = recorder.lock_and_catch_up()?;
+        Ok(recorder)
+    }
+
+    /// Take the exclusive log lock and fold in records other writers
+    /// appended. The lock is held until the returned guard is dropped.
+    #[cfg(unix)]
+    fn lock_and_catch_up(&mut self) -> Result<nix::fcntl::Flock<File>> {
+        let handle = self.file.try_clone().map_err(|e| {
+            NonoError::Snapshot(format!("Failed to duplicate audit log handle: {e}"))
+        })?;
+        let lock = nix::fcntl::Flock::lock(handle, nix::fcntl::FlockArg::LockExclusive)
+            .map_err(|(_, e)| NonoError::Snapshot(format!("Failed to lock audit log: {e}")))?;
+        self.catch_up()?;
+        Ok(lock)
+    }
+
+    #[cfg(unix)]
+    fn catch_up(&mut self) -> Result<()> {
+        let Some(shared) = self.shared.as_ref() else {
+            return Ok(());
+        };
+        let mut reader = File::open(&shared.path)
+            .and_then(|mut file| file.seek(SeekFrom::Start(shared.offset)).map(|_| file))
+            .map(BufReader::new)
+            .map_err(|e| NonoError::Snapshot(format!("Failed to read audit log: {e}")))?;
+        let mut offset = shared.offset;
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let read = reader
+                .read_until(b'\n', &mut line)
+                .map_err(|e| NonoError::Snapshot(format!("Failed to read audit log: {e}")))?;
+            if read == 0 {
+                break;
+            }
+            let corrupt = |reason: String| NonoError::AuditLedgerCorrupt {
+                line: usize::try_from(self.next_sequence)
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(1),
+                reason,
+            };
+            let Some(record_bytes) = line.strip_suffix(b"\n") else {
+                return Err(corrupt("truncated record".to_string()));
+            };
+            let record: AuditEventRecord = serde_json::from_slice(record_bytes)
+                .map_err(|e| corrupt(format!("invalid record: {e}")))?;
+            self.check_continues_chain(&record).map_err(corrupt)?;
+            self.next_sequence = self.next_sequence.saturating_add(1);
+            self.previous_chain = Some(record.chain_hash);
+            self.leaf_hashes.push(record.leaf_hash);
+            offset = offset.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+        }
+        if let Some(shared) = self.shared.as_mut() {
+            shared.offset = offset;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn check_continues_chain(&self, record: &AuditEventRecord) -> std::result::Result<(), String> {
+        if record.sequence != self.next_sequence {
+            return Err(format!(
+                "sequence {} where {} was expected",
+                record.sequence, self.next_sequence
+            ));
+        }
+        if record.prev_chain != self.previous_chain {
+            return Err("previous chain hash does not match the chain head".to_string());
+        }
+        let event_json = record
+            .event_json
+            .as_ref()
+            .ok_or_else(|| "missing canonical event JSON".to_string())?;
+        if hash_event(event_json.as_bytes()) != record.leaf_hash {
+            return Err("leaf hash does not match the event".to_string());
+        }
+        if hash_chain(record.prev_chain.as_ref(), &record.leaf_hash) != record.chain_hash {
+            return Err("chain hash does not match".to_string());
+        }
+        Ok(())
     }
 
     /// Record a session start event.
@@ -493,6 +634,32 @@ impl AuditRecorder {
     /// Record a capability approval decision.
     pub fn record_capability_decision(&mut self, entry: AuditEntry) -> Result<()> {
         self.append_event(AuditEventPayload::CapabilityDecision { entry })
+    }
+
+    /// Record whether a host's decision was acknowledged by its requester.
+    pub fn record_decision_acknowledgement(
+        &mut self,
+        request_id: String,
+        acknowledged: bool,
+        decider: String,
+    ) -> Result<()> {
+        self.append_event(AuditEventPayload::DecisionAcknowledgement {
+            request_id,
+            acknowledged,
+            decider,
+        })
+    }
+
+    /// Record what the guest reported doing with a decision.
+    pub fn record_decision_outcome(
+        &mut self,
+        request_id: String,
+        outcome: crate::supervisor::remote::DecisionOutcome,
+    ) -> Result<()> {
+        self.append_event(AuditEventPayload::DecisionOutcome {
+            request_id,
+            outcome,
+        })
     }
 
     /// Record a URL-open request result.
@@ -635,6 +802,12 @@ impl AuditRecorder {
                 "Audit log is closed: session already ended".to_string(),
             ));
         }
+        #[cfg(unix)]
+        let _lock = if self.shared.is_some() {
+            Some(self.lock_and_catch_up()?)
+        } else {
+            None
+        };
         let event_bytes = serde_json::to_vec(event)
             .map_err(|e| NonoError::Snapshot(format!("Failed to serialize audit event: {e}")))?;
         let leaf_hash = hash_event(&event_bytes);
@@ -659,6 +832,13 @@ impl AuditRecorder {
             .and_then(|_| self.file.write_all(b"\n"))
             .and_then(|_| self.file.flush())
             .map_err(|e| NonoError::Snapshot(format!("Failed to append audit record: {e}")))?;
+        #[cfg(unix)]
+        if let Some(shared) = self.shared.as_mut() {
+            shared.offset = shared
+                .offset
+                .saturating_add(u64::try_from(line.len()).unwrap_or(u64::MAX))
+                .saturating_add(1);
+        }
         self.next_sequence = self.next_sequence.saturating_add(1);
         self.previous_chain = Some(chain_hash);
         self.leaf_hashes.push(leaf_hash);
@@ -1893,6 +2073,124 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    fn shared_event(recorder: &mut AuditRecorder, n: u64) {
+        recorder
+            .record_decision_acknowledgement(format!("req-{n}"), true, "host".to_string())
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_recorders_extend_one_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = AuditRecorder::open_shared(dir.path().to_path_buf()).unwrap();
+        let mut b = AuditRecorder::open_shared(dir.path().to_path_buf()).unwrap();
+        for n in 0..6 {
+            let recorder = if n % 2 == 0 { &mut a } else { &mut b };
+            shared_event(recorder, n);
+        }
+        let summary = b.finalize().unwrap();
+        let result = verify_audit_log(dir.path(), Some(&summary)).unwrap();
+        assert!(result.records_verified);
+        assert_eq!(result.event_count, 6);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_recorder_continues_an_existing_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut first = AuditRecorder::open_shared(dir.path().to_path_buf()).unwrap();
+            shared_event(&mut first, 0);
+            shared_event(&mut first, 1);
+        }
+        let mut second = AuditRecorder::open_shared(dir.path().to_path_buf()).unwrap();
+        assert_eq!(second.next_sequence(), 2);
+        shared_event(&mut second, 2);
+        let summary = second.finalize().unwrap();
+        let result = verify_audit_log(dir.path(), Some(&summary)).unwrap();
+        assert!(result.records_verified);
+        assert_eq!(result.event_count, 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_recorder_continues_a_chain_written_by_a_plain_recorder() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut plain = AuditRecorder::new(dir.path().to_path_buf()).unwrap();
+            shared_event(&mut plain, 0);
+        }
+        let mut shared = AuditRecorder::open_shared(dir.path().to_path_buf()).unwrap();
+        shared_event(&mut shared, 1);
+        let result = verify_audit_log(dir.path(), None).unwrap();
+        assert!(result.records_verified);
+        assert_eq!(result.event_count, 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_shared_writers_keep_the_chain_linear() {
+        let dir = tempfile::tempdir().unwrap();
+        let writers: Vec<_> = (0..4)
+            .map(|_| {
+                let path = dir.path().to_path_buf();
+                std::thread::spawn(move || {
+                    let mut recorder = AuditRecorder::open_shared(path).unwrap();
+                    for n in 0..25 {
+                        shared_event(&mut recorder, n);
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        let result = verify_audit_log(dir.path(), None).unwrap();
+        assert!(result.records_verified);
+        assert_eq!(result.event_count, 100);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_recorder_refuses_a_tampered_log() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut recorder = AuditRecorder::open_shared(dir.path().to_path_buf()).unwrap();
+            shared_event(&mut recorder, 0);
+            shared_event(&mut recorder, 1);
+        }
+        let path = dir.path().join(AUDIT_EVENTS_FILENAME);
+        let original = std::fs::read_to_string(&path).unwrap();
+        let tampered = original.replacen("req-0", "req-9", 2);
+        assert_ne!(original, tampered);
+        std::fs::write(&path, tampered).unwrap();
+        assert!(matches!(
+            AuditRecorder::open_shared(dir.path().to_path_buf()),
+            Err(NonoError::AuditLedgerCorrupt { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_recorder_refuses_to_append_after_a_truncated_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = AuditRecorder::open_shared(dir.path().to_path_buf()).unwrap();
+        shared_event(&mut writer, 0);
+        let path = dir.path().join(AUDIT_EVENTS_FILENAME);
+        // Another writer appends half a record.
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(br#"{"sequence":1,"prev_chain""#).unwrap();
+        drop(file);
+        let before = std::fs::read(&path).unwrap();
+        assert!(matches!(
+            writer.record_decision_acknowledgement("req-1".to_string(), true, "host".to_string()),
+            Err(NonoError::AuditLedgerCorrupt { .. })
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
     #[test]
     fn recorder_produces_integrity_summary() {
         let dir = tempfile::tempdir().unwrap();
@@ -2015,12 +2313,21 @@ mod tests {
             })
             .unwrap();
         recorder
+            .record_decision_acknowledgement("req-1".to_string(), true, "host".to_string())
+            .unwrap();
+        recorder
+            .record_decision_outcome(
+                "req-1".to_string(),
+                crate::supervisor::remote::DecisionOutcome::Applied,
+            )
+            .unwrap();
+        recorder
             .record_session_ended("2026-04-21T00:00:01Z".to_string(), 7)
             .unwrap();
 
         let summary = recorder.finalize().unwrap();
         let verified = verify_audit_log(dir.path(), Some(&summary)).unwrap();
-        assert_eq!(verified.event_count, 5);
+        assert_eq!(verified.event_count, 7);
         assert_eq!(verified.merkle_scheme, "alpha");
         assert!(verified.records_verified);
     }

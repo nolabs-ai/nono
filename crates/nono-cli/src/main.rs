@@ -23,6 +23,7 @@ mod completions;
 mod config;
 #[cfg(unix)]
 mod connect_client;
+mod credential_cmd;
 mod credential_runtime;
 mod deprecation_warnings;
 mod device_key;

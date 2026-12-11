@@ -2680,6 +2680,146 @@ fn an_unavailable_selection_says_what_to_do_before_any_summary() {
     assert!(text.contains("none offered by this assignment"), "{text}");
 }
 
+fn direct_platform_command(test: &NonoTest, base: &str) -> std::process::Command {
+    let mut command = test.command();
+    command.args([
+        "run",
+        "--no-rollback",
+        "--no-diagnostics",
+        "--profile",
+        base,
+    ]);
+    command
+}
+
+#[test]
+fn advisory_device_runs_an_assigned_profile_directly() {
+    // `--profile @platform/<selector>` runs the offered profile with no local
+    // file, and `--profile @platform` runs the assignment's own profile.
+    let client = client_with_agent_profiles();
+    let selected = client.test.home().join("selected.txt");
+    fs::write(&selected, "SELECTED_ACCESS").expect("selected file");
+    let output = direct_platform_command(&client.test, "@platform/codex")
+        .args(["--", "/bin/cat"])
+        .arg(&selected)
+        .output()
+        .expect("run");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("SELECTED_ACCESS"));
+    assert!(stderr.contains("codex · revision 3"), "{stderr}");
+    assert!(stderr.contains("@platform/codex"), "{stderr}");
+    assert!(!stderr.contains("Platform + local layer"), "{stderr}");
+    assert!(!stderr.contains("Overrides"), "{stderr}");
+    let records = sessions(&client);
+    assert_eq!(records.len(), 1);
+    let policy = &records[0]["policy"];
+    assert_eq!(policy["policy_source"], "platform");
+    assert_eq!(policy["selected_selector"], "codex");
+    assert_eq!(policy["assigned_profile"], "assigned-codex");
+    assert_eq!(policy["assigned_revision"], 3);
+    assert_eq!(policy["overrides"], json!([]));
+
+    let default = direct_platform_command(&client.test, "@platform")
+        .args(["--", "/bin/cat"])
+        .arg(&client.allowed)
+        .output()
+        .expect("run");
+    assert!(
+        default.status.success(),
+        "{}",
+        String::from_utf8_lossy(&default.stderr)
+    );
+    assert!(String::from_utf8_lossy(&default.stdout).contains("ASSIGNED_ACCESS"));
+    let record = sessions(&client)
+        .into_iter()
+        .find(|record| record["policy"]["selected_selector"].is_null())
+        .expect("a session on the assignment's own profile");
+    assert_eq!(record["policy"]["policy_source"], "platform");
+    assert_eq!(record["policy"]["assigned_profile"], "assigned");
+
+    // Inspection reads the same name the same way, through the verified offer.
+    let inspect = |args: &[&str]| client.test.command().args(args).output().expect("inspect");
+    let shown = inspect(&["profile", "show", "@platform/codex"]);
+    assert!(
+        shown.status.success(),
+        "{}",
+        String::from_utf8_lossy(&shown.stderr)
+    );
+    let selected_path = selected.to_string_lossy().into_owned();
+    let allowed_path = client.allowed.to_string_lossy().into_owned();
+    let why = |path: &str| {
+        let output = inspect(&["why", "--profile", "@platform/codex", "--path", path]);
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    assert!(why(&selected_path).contains("ALLOWED"));
+    assert!(why(&allowed_path).contains("DENIED"));
+    let unoffered = inspect(&["profile", "show", "@platform/claude-code"]);
+    assert!(!unoffered.status.success());
+    assert!(String::from_utf8_lossy(&unoffered.stderr).contains("does not offer"));
+    let before = client.platform.requests.load(Ordering::SeqCst);
+    let bundle = inspect(&["profile", "show", "@platform/codex", "--format", "bundle"]);
+    assert!(!bundle.status.success());
+    assert!(String::from_utf8_lossy(&bundle.stderr).contains("depends on a device assignment"));
+    assert_eq!(client.platform.requests.load(Ordering::SeqCst), before);
+}
+
+#[test]
+fn a_direct_platform_profile_fails_closed() {
+    let mut client = client_with_agent_profiles();
+    let refused = |client: &Client, args: &[&str]| {
+        let output = direct_platform_command(&client.test, args[0])
+            .args(&args[1..])
+            .args(["--", "/bin/echo", "MUST_NOT_RUN"])
+            .output()
+            .expect("run");
+        assert!(!output.status.success());
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("MUST_NOT_RUN"));
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+
+    let unoffered = refused(&client, &["@platform/claude-code"]);
+    assert!(unoffered.contains("does not offer"), "{unoffered}");
+    assert!(unoffered.contains("@platform/codex"), "{unoffered}");
+
+    // A revision suffix and an added layer are refused before any request.
+    let before = client.platform.requests.load(Ordering::SeqCst);
+    let pinned = refused(&client, &["@platform/codex:r2"]);
+    assert!(pinned.contains("pins a revision"), "{pinned}");
+    assert!(pinned.contains("\"@platform/codex\""), "{pinned}");
+    let layered = refused(&client, &["@platform/codex", "--extends", "default"]);
+    assert!(
+        layered.contains("runs the assigned profile as delivered"),
+        "{layered}"
+    );
+    assert_eq!(client.platform.requests.load(Ordering::SeqCst), before);
+
+    // Enforced mode still refuses `--profile`, platform or not.
+    client.platform.mode.store(2, Ordering::SeqCst);
+    let enforced = refused(&client, &["@platform"]);
+    assert!(
+        enforced.contains("--profile is not permitted"),
+        "{enforced}"
+    );
+
+    // Never a cached or local fallback.
+    client.platform.mode.store(1, Ordering::SeqCst);
+    assert!(
+        direct_platform_command(&client.test, "@platform/codex")
+            .args(["--", "/bin/echo", "DIRECT"])
+            .output()
+            .expect("run")
+            .status
+            .success()
+    );
+    client.platform.stop();
+    let offline = refused(&client, &["@platform/codex"]);
+    assert!(
+        offline.contains("platform policy startup failed"),
+        "{offline}"
+    );
+}
+
 #[test]
 fn a_tampered_alternative_fails_verification_before_the_command_runs() {
     let client = client_with_agent_profiles();
@@ -2841,6 +2981,15 @@ fn platform_base_requires_enrollment_and_advisory_assignment() {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+        // Naming the base directly fails for the same reason, never as a file.
+        let direct = direct_platform_command(test, "@platform/codex")
+            .args(["--", "/bin/echo", "MUST_NOT_RUN"])
+            .output()
+            .expect("run");
+        assert!(!direct.status.success());
+        let stderr = String::from_utf8_lossy(&direct.stderr);
+        assert!(stderr.contains(reason), "{stderr}");
+        assert!(!stderr.contains("No such file"), "{stderr}");
         let validation = test
             .command()
             .args(["profile", "validate", "--json"])

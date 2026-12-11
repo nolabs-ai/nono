@@ -1436,8 +1436,13 @@
         "extra_params": {
           "type": "object",
           "additionalProperties": { "type": "string" },
-          "description": "Extra parameters merged into the token exchange POST body verbatim.",
+          "description": "Extra parameters appended to the token exchange POST body as written. Keys nono sets itself are rejected (grant_type, client_id, client_secret, scope, client_assertion, client_assertion_type, assertion, resource, compared case-insensitively); use auth.scope and auth.resource for those.",
           "default": {}
+        },
+        "resource": {
+          "type": "string",
+          "minLength": 1,
+          "description": "RFC 8707 resource indicator sent as `resource` in the token request. Omit to send no resource parameter. Set to \"upstream\" to send the route's upstream URL exactly as configured, or to an absolute URI or URN (e.g., \"urn:example:api\") to send that value as written. Must use only RFC 3986 URI characters with valid percent-encoding (no whitespace, control, or non-ASCII characters) and must not contain a fragment, query, or URL credentials (user:pass@). \"upstream\" is rejected on a wildcard upstream. This is the only way to send `resource`; extra_params cannot set it."
         }
       }
     },

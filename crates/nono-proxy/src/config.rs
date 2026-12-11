@@ -2053,6 +2053,7 @@ fn default_auth_scheme() -> String {
 ///
 /// The agent never sees client_id or client_secret — only a phantom token.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OAuth2Config {
     pub token_url: String,
     /// Mutually exclusive with `client_assertion`.
@@ -2071,9 +2072,168 @@ pub struct OAuth2Config {
     /// the grant itself sets are rejected; see [`validate_oauth2_extra_params`].
     #[serde(default)]
     pub extra_params: std::collections::HashMap<String, String>,
+    /// RFC 8707 resource indicator sent in the token request.
+    ///
+    /// Unset sends no `resource` parameter. An absolute URI (URNs included) is
+    /// sent exactly as written. [`OAUTH2_RESOURCE_UPSTREAM`] sends the route's
+    /// `upstream`. See [`validate_oauth2_config`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
 }
 
-/// Token request parameters set by nono's grants, matched case-insensitively.
+/// `auth.resource` value that sends the route's `upstream` as the resource.
+pub const OAUTH2_RESOURCE_UPSTREAM: &str = "upstream";
+
+/// Validate the token request parameters of an [`OAuth2Config`] and resolve
+/// the `resource` value to send.
+///
+/// The single check shared by every surface that loads an OAuth2 route (the
+/// CLI profile loader, `RouteStore::load` and `CredentialStore::load`) so the
+/// rules cannot drift: `extra_params` via [`validate_oauth2_extra_params`],
+/// then `resource`:
+///
+/// ```text
+///   resource unset          -> None (request body unchanged)
+///   resource = "upstream"   -> Some(upstream), validated like an explicit value
+///   resource = <abs URI>    -> Some(value), sent exactly as configured
+/// ```
+///
+/// A value must be an absolute URI (RFC 3986 §4.3) with no fragment (RFC 8707
+/// §2 MUST), no query (§2 SHOULD NOT), and no userinfo (a resource indicator
+/// names an API, never a username or password). It must consist only of
+/// RFC 3986 characters with well-formed percent-encoding: no whitespace,
+/// control, or non-ASCII characters. `"upstream"` is also rejected on a
+/// wildcard upstream: the pattern names many hosts, not the one API the token
+/// is for.
+///
+/// Errors about the `"upstream"` value never echo the upstream URL: it can
+/// carry credentials in its userinfo or query, and the operator already
+/// knows which upstream the route has.
+///
+/// # Errors
+///
+/// Returns a message describing the first invalid parameter.
+pub fn validate_oauth2_config<'a>(
+    oauth2: &'a OAuth2Config,
+    upstream: &'a str,
+) -> std::result::Result<Option<&'a str>, String> {
+    validate_oauth2_extra_params(&oauth2.extra_params)?;
+    let Some(resource) = oauth2.resource.as_deref() else {
+        return Ok(None);
+    };
+    if resource == OAUTH2_RESOURCE_UPSTREAM {
+        let upstream_error = |e: String| {
+            format!("auth.resource \"{OAUTH2_RESOURCE_UPSTREAM}\": the route's upstream {e}")
+        };
+        let parsed = validate_resource_uri(upstream).map_err(upstream_error)?;
+        if parsed.host_str().is_some_and(|host| host.contains('*')) {
+            return Err(upstream_error(
+                "is a wildcard pattern, not a single API; set auth.resource to the \
+                 resource URI the token is for"
+                    .to_string(),
+            ));
+        }
+        return Ok(Some(upstream));
+    }
+    if resource.eq_ignore_ascii_case(OAUTH2_RESOURCE_UPSTREAM) {
+        return Err(format!(
+            "auth.resource: \"{OAUTH2_RESOURCE_UPSTREAM}\" is case-sensitive; \
+             write it in lowercase to send the route's upstream"
+        ));
+    }
+    validate_resource_uri(resource).map_err(|e| format!("auth.resource: {e}"))?;
+    Ok(Some(resource))
+}
+
+/// Check `value` against the resource indicator rules and return it parsed.
+fn validate_resource_uri(value: &str) -> std::result::Result<url::Url, String> {
+    if value.is_empty() {
+        return Err("must not be empty".to_string());
+    }
+    // Check the raw string: `Url::parse` silently strips tabs and newlines.
+    if value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("must not contain whitespace or control characters".to_string());
+    }
+    // `Url::parse` follows WHATWG, which accepts non-ASCII hosts (IDNA) and
+    // reads `\` as `/`, but the value is sent as written, so it must already
+    // be a plain RFC 3986 URI. The offending character is not echoed.
+    if !value.chars().all(is_rfc3986_char) {
+        return Err(
+            "must contain only RFC 3986 URI characters (ASCII letters, digits and \
+             -._~:/?#[]@!$&'()*+,;=%); percent-encode anything else"
+                .to_string(),
+        );
+    }
+    if !has_valid_percent_encoding(value) {
+        return Err("must follow every '%' with two hex digits".to_string());
+    }
+    if value.contains('#') {
+        return Err("must not contain a fragment (RFC 8707 §2)".to_string());
+    }
+    if value.contains('?') {
+        return Err("must not contain a query (RFC 8707 §2)".to_string());
+    }
+    let not_absolute = |detail: String| {
+        format!(
+            "must be an absolute URI such as https://api.example.com or \
+             urn:example:api: {detail}"
+        )
+    };
+    let parsed = url::Url::parse(value).map_err(|e| not_absolute(e.to_string()))?;
+    if parsed.host().is_none() && parsed.path().is_empty() {
+        return Err(not_absolute("nothing follows the scheme".to_string()));
+    }
+    if parsed.has_host() {
+        // WHATWG repairs a missing, short or long `//` for special schemes
+        // (`https:api.example`, `https:/api.example`, `https:///api.example`),
+        // but the raw value is what gets sent, so check it as written.
+        let authority = value
+            .get(parsed.scheme().len()..)
+            .and_then(|rest| rest.strip_prefix("://"))
+            .filter(|rest| !rest.starts_with('/'))
+            .ok_or_else(|| {
+                not_absolute(format!(
+                    "expected \"{}://\" followed by the host",
+                    parsed.scheme()
+                ))
+            })?
+            .split('/')
+            .next()
+            .unwrap_or_default();
+        // Any `@` in the authority is userinfo, even an empty one
+        // (`https://@host`), which the parser reports as no username.
+        if authority.contains('@') {
+            return Err(
+                "must not contain URL credentials (userinfo); a resource indicator \
+                 names an API, it is never a place to carry a username or password"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(parsed)
+}
+
+/// RFC 3986 §2: unreserved, reserved (gen-delims and sub-delims), or `%`.
+fn is_rfc3986_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "-._~:/?#[]@!$&'()*+,;=%".contains(c)
+}
+
+/// RFC 3986 §2.1: every `%` starts a `%XX` triplet.
+fn has_valid_percent_encoding(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes
+        .iter()
+        .enumerate()
+        .filter(|&(_, &b)| b == b'%')
+        .all(|(i, _)| {
+            bytes
+                .get(i + 1..i + 3)
+                .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+        })
+}
+
+/// Token request parameters nono sets itself, from the grant or a dedicated
+/// `auth` field (`scope`, `resource`), matched case-insensitively.
 const RESERVED_OAUTH2_PARAMS: &[&str] = &[
     "grant_type",
     "client_id",
@@ -2082,10 +2242,11 @@ const RESERVED_OAUTH2_PARAMS: &[&str] = &[
     "client_assertion",
     "client_assertion_type",
     "assertion",
+    "resource",
 ];
 
-/// Validate `OAuth2Config::extra_params`, shared by the profile loader and the
-/// proxy route builder so the rules cannot drift.
+/// Validate `OAuth2Config::extra_params`. Loaders call it through
+/// [`validate_oauth2_config`].
 ///
 /// Rejects empty keys and keys nono already sends: RFC 6749 §3.2 forbids
 /// repeating a request parameter, and a repeated `grant_type` or credential
@@ -2103,13 +2264,16 @@ pub fn validate_oauth2_extra_params(
         if key.is_empty() {
             return Err("auth.extra_params keys cannot be empty".to_string());
         }
-        if RESERVED_OAUTH2_PARAMS
+        if let Some(reserved) = RESERVED_OAUTH2_PARAMS
             .iter()
-            .any(|reserved| key.eq_ignore_ascii_case(reserved))
+            .find(|reserved| key.eq_ignore_ascii_case(reserved))
         {
-            return Err(format!(
-                "auth.extra_params cannot set '{key}': nono sets it for the token request"
-            ));
+            let reason = match *reserved {
+                "scope" => "use auth.scope instead",
+                "resource" => "use auth.resource instead",
+                _ => "nono sets it for the token request",
+            };
+            return Err(format!("auth.extra_params cannot set '{key}': {reason}"));
         }
     }
     Ok(())
@@ -3400,6 +3564,202 @@ mod tests {
         }"#;
         let config: OAuth2Config = serde_json::from_str(json).unwrap();
         assert_eq!(config.scope, "");
+        assert_eq!(config.resource, None);
+    }
+
+    fn oauth2_with_resource(resource: Option<&str>) -> OAuth2Config {
+        OAuth2Config {
+            token_url: "https://zone.greendale.example/oauth/2/token".to_string(),
+            client_id: "env://KC_CLIENT_ID".to_string(),
+            client_secret: "env://KC_CLIENT_SECRET".to_string(),
+            scope: String::new(),
+            client_assertion: None,
+            extra_params: Default::default(),
+            resource: resource.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn test_oauth2_config_resource_deserialization() {
+        let json = r#"{
+            "token_url": "https://zone.greendale.example/oauth/2/token",
+            "client_id": "env://KC_CLIENT_ID",
+            "client_secret": "env://KC_CLIENT_SECRET",
+            "resource": "urn:greendale:human-being-api"
+        }"#;
+        let config: OAuth2Config = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            config.resource.as_deref(),
+            Some("urn:greendale:human-being-api")
+        );
+    }
+
+    #[test]
+    fn test_validate_oauth2_config_valid() {
+        let upstream = "https://api.greendale.example";
+        let cases: &[(&str, Option<&str>, Option<&str>)] = &[
+            ("unset sends nothing", None, None),
+            ("upstream sentinel", Some("upstream"), Some(upstream)),
+            (
+                "https uri sent as written",
+                Some("https://api.greendale.example/v1/"),
+                Some("https://api.greendale.example/v1/"),
+            ),
+            (
+                "urn",
+                Some("urn:greendale:human-being-api"),
+                Some("urn:greendale:human-being-api"),
+            ),
+            (
+                "no trailing slash normalization",
+                Some("https://api.greendale.example"),
+                Some("https://api.greendale.example"),
+            ),
+            (
+                "percent-encoded urn",
+                Some("urn:greendale:human%20being%2Fapi"),
+                Some("urn:greendale:human%20being%2Fapi"),
+            ),
+            (
+                "punycode host",
+                Some("https://xn--bcher-kva.greendale.example"),
+                Some("https://xn--bcher-kva.greendale.example"),
+            ),
+            (
+                "at sign in a urn path is not userinfo",
+                Some("urn:greendale:troy@study-room"),
+                Some("urn:greendale:troy@study-room"),
+            ),
+            (
+                "at sign in an https path is not userinfo",
+                Some("https://api.greendale.example/users/@abed"),
+                Some("https://api.greendale.example/users/@abed"),
+            ),
+        ];
+        for (name, resource, want) in cases {
+            let oauth2 = oauth2_with_resource(*resource);
+            assert_eq!(
+                validate_oauth2_config(&oauth2, upstream),
+                Ok(*want),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_oauth2_config_invalid() {
+        let upstream = "https://api.greendale.example";
+        let cases: &[(&str, &str, &str)] = &[
+            ("empty", "", "must not be empty"),
+            ("crlf", "urn:greendale:x\r\nX-Evil: 1", "control"),
+            ("lf", "urn:greendale:x\n", "control"),
+            ("tab", "urn:greendale:\tx", "control"),
+            ("space", "urn:greendale: x", "whitespace"),
+            ("relative path", "/api/v1", "absolute URI"),
+            ("bare host", "api.greendale.example", "absolute URI"),
+            ("wrong case sentinel", "Upstream", "case-sensitive"),
+            ("upper case sentinel", "UPSTREAM", "case-sensitive"),
+            ("scheme only", "urn:", "absolute URI"),
+            ("https without host", "https://", "absolute URI"),
+            (
+                "fragment",
+                "https://api.greendale.example/#study-room",
+                "fragment",
+            ),
+            (
+                "query",
+                "https://api.greendale.example/?dean=pelton",
+                "query",
+            ),
+            (
+                "userinfo user and pass",
+                "https://troy:barnes@api.greendale.example",
+                "userinfo",
+            ),
+            (
+                "userinfo user only",
+                "https://troy@api.greendale.example",
+                "userinfo",
+            ),
+            (
+                "non-ascii host",
+                "https://ápi.greendale.example",
+                "RFC 3986",
+            ),
+            ("non-ascii urn", "urn:greendale:señor-chang", "RFC 3986"),
+            ("backslashes", "https:\\\\api.greendale.example", "RFC 3986"),
+            ("pipe", "urn:greendale:troy|abed", "RFC 3986"),
+            ("double quote", "urn:greendale:\"dean\"", "RFC 3986"),
+            ("braces", "https://api.greendale.example/{id}", "RFC 3986"),
+            ("bad percent hex", "urn:greendale:%zz", "two hex digits"),
+            ("truncated percent", "urn:greendale:abc%4", "two hex digits"),
+            ("trailing percent", "urn:greendale:abc%", "two hex digits"),
+            ("missing slashes", "https:api.greendale.example", "://"),
+            ("one slash", "https:/api.greendale.example", "://"),
+            ("three slashes", "https:///api.greendale.example", "://"),
+            (
+                "empty userinfo",
+                "https://@api.greendale.example",
+                "userinfo",
+            ),
+            (
+                "empty user and pass",
+                "https://:@api.greendale.example",
+                "userinfo",
+            ),
+        ];
+        for (name, resource, want) in cases {
+            let oauth2 = oauth2_with_resource(Some(resource));
+            let err = validate_oauth2_config(&oauth2, upstream)
+                .expect_err(&format!("{name} should be rejected"));
+            assert!(err.contains(want), "{name}: {err}");
+            assert!(
+                !err.contains("barnes"),
+                "{name}: error must not echo the password: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_oauth2_config_validates_upstream_value() {
+        let oauth2 = oauth2_with_resource(Some(OAUTH2_RESOURCE_UPSTREAM));
+        let cases: &[(&str, &str)] = &[
+            (
+                "https://api.greendale.example/?api_key=streets-ahead",
+                "query",
+            ),
+            ("https://api.greendale.example/#paintball", "fragment"),
+            ("https://*.greendale.example", "wildcard"),
+            ("https://study.*.greendale.example", "wildcard"),
+            ("https://ápi.greendale.example", "RFC 3986"),
+            ("https:\\\\api.greendale.example", "RFC 3986"),
+        ];
+        for (upstream, want) in cases {
+            let err = validate_oauth2_config(&oauth2, upstream).unwrap_err();
+            assert!(err.contains("\"upstream\""), "{upstream}: {err}");
+            assert!(err.contains(want), "{upstream}: {err}");
+            assert!(
+                !err.contains("greendale.example") && !err.contains("streets-ahead"),
+                "error must not echo the upstream: {err}"
+            );
+            assert!(
+                !err.contains("or \"upstream\""),
+                "must not suggest the sentinel the operator already used: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_oauth2_config_rejects_upstream_userinfo_without_leaking_it() {
+        let oauth2 = oauth2_with_resource(Some(OAUTH2_RESOURCE_UPSTREAM));
+        let upstream = "https://troy:barnes-secret@api.greendale.example";
+        let err = validate_oauth2_config(&oauth2, upstream).unwrap_err();
+        assert!(err.contains("\"upstream\""), "{err}");
+        assert!(err.contains("userinfo"), "{err}");
+        assert!(
+            !err.contains("barnes-secret") && !err.contains("troy"),
+            "error must not leak the upstream's credentials: {err}"
+        );
     }
 
     #[test]
@@ -3596,10 +3956,27 @@ mod tests {
             "client_assertion",
             "client_assertion_type",
             "assertion",
+            "resource",
             "Grant_Type",
         ] {
             let err = validate_oauth2_extra_params(&extra_params_of(&[key])).unwrap_err();
             assert!(err.contains(key), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_oauth2_extra_params_validation_points_to_auth_fields() {
+        let cases = [
+            ("resource", "use auth.resource"),
+            ("RESOURCE", "use auth.resource"),
+            ("scope", "use auth.scope"),
+            ("Scope", "use auth.scope"),
+            ("grant_type", "nono sets it"),
+        ];
+        for (key, want) in cases {
+            let err = validate_oauth2_extra_params(&extra_params_of(&[key])).unwrap_err();
+            assert!(err.contains(key), "{err}");
+            assert!(err.contains(want), "{key}: {err}");
         }
     }
 
@@ -3620,6 +3997,34 @@ mod tests {
         let json = r#"{"prefix": "bedrock", "upstream": "https://bedrock-runtime.us-east-1.amazonaws.com"}"#;
         let route: RouteConfig = serde_json::from_str(json).unwrap();
         assert!(route.aws_auth.is_none());
+    }
+
+    #[test]
+    fn test_oauth2_config_unknown_field_rejected() {
+        // A misspelled `resource` must fail at load, not silently send no
+        // resource indicator.
+        let json = r#"{
+            "token_url": "https://zone.greendale.example/oauth/2/token",
+            "client_id": "env://KC_CLIENT_ID",
+            "client_secret": "env://KC_CLIENT_SECRET",
+            "resouce": "upstream"
+        }"#;
+        let err = serde_json::from_str::<OAuth2Config>(json)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("resouce"), "{err}");
+    }
+
+    #[test]
+    fn test_validate_oauth2_config_rejects_extra_params_resource() {
+        for resource in [None, Some("upstream")] {
+            let mut oauth2 = oauth2_with_resource(resource);
+            oauth2
+                .extra_params
+                .insert("RESOURCE".to_string(), "urn:greendale:other".to_string());
+            let err = validate_oauth2_config(&oauth2, "https://api.greendale.example").unwrap_err();
+            assert!(err.contains("use auth.resource"), "{resource:?}: {err}");
+        }
     }
 
     #[test]

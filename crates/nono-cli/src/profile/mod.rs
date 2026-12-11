@@ -3513,6 +3513,18 @@ where
 /// Load the selected source without inheritance or finalization. Keep source
 /// identity and package provenance shared by local and platform-layered loads.
 fn load_profile_source(name_or_path: &str) -> Result<Option<ResolvedBase>> {
+    // A reserved platform base named on its own reads as a profile that only
+    // extends it. Inspection then resolves it through the verified advisory
+    // assignment, and any other load reports why it cannot, rather than
+    // treating the name as a missing file.
+    if let Some(selector) = platform_base_selector(name_or_path) {
+        selector?;
+        let profile = Profile {
+            extends: Some(vec![name_or_path.to_string()]),
+            ..Profile::default()
+        };
+        return Ok(Some(ResolvedBase::Global(profile)));
+    }
     if is_registry_ref(name_or_path) {
         return load_base_profile_raw(name_or_path, None, None).map(Some);
     }
@@ -4116,9 +4128,8 @@ pub(crate) fn platform_base_selector(name: &str) -> Option<Result<Option<&str>>>
                 .split_once(':')
                 .map_or(selector, |(offer, _)| offer);
             Err(NonoError::ProfileInheritance(format!(
-                "'{}' pins a revision, which a local profile cannot do: the platform \
-                 assignment sets the revision of each profile it offers. Use \
-                 \"@platform/{offer}\"",
+                "'{}' pins a revision, but the platform assignment sets the revision of \
+                 each profile it offers. Use \"@platform/{offer}\"",
                 shown()
             )))
         }
@@ -6013,6 +6024,14 @@ mod tests {
         assert!(message("@other").contains("unknown reserved base"));
         assert!(message("@platformish").contains("unknown reserved base"));
         assert!(message("@platform").contains("requires advisory mode"));
+        // As a top-level `--profile` with no platform policy to resolve it, a
+        // reserved base gives that reason rather than a missing-file error.
+        let direct = load_profile_with_extends("@platform/codex-cli", &[])
+            .expect_err("no platform policy here");
+        assert!(
+            direct.to_string().contains("requires advisory mode"),
+            "{direct}"
+        );
         assert!(message("@platform/codex-cli").contains("requires advisory mode"));
         assert!(message("@platform/codex-cli").contains("@platform/codex-cli"));
         for invalid in [

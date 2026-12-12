@@ -2900,29 +2900,23 @@ fn split_host_port(host_port: &str) -> (&str, Option<u16>) {
     }
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
-    bare.eq_ignore_ascii_case("localhost")
-        || bare
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
-}
-
 /// Whether direct grants reach `host_port` outside the proxy: a TCP connect
 /// grant reaches every host on its port, and a loopback port grant reaches a
-/// token endpoint on loopback.
+/// token endpoint on loopback. Loopback port 0 grants every localhost port
+/// (Seatbelt's wildcard).
 fn direct_grant_reaches(
     host_port: &str,
     connect_ports: &[u16],
     loopback_ports: &[u16],
     loopback_ranges: &[(u16, u16)],
 ) -> bool {
-    let (host, Some(port)) = split_host_port(host_port) else {
+    let (_, Some(port)) = split_host_port(host_port) else {
         return false;
     };
     connect_ports.contains(&port)
-        || (is_loopback_host(host)
+        || (nono_proxy::route::is_loopback_host_port(host_port)
             && (loopback_ports.contains(&port)
+                || loopback_ports.contains(&0)
                 || loopback_ranges
                     .iter()
                     .any(|&(start, end)| (start..=end).contains(&port))))
@@ -2963,34 +2957,39 @@ fn reject_command_access_to_capture_hosts(
     routes: &[nono_proxy::config::RouteConfig],
     scope: &str,
 ) -> Result<()> {
-    let Some(network) = sandbox.network.as_ref() else {
-        return Ok(());
-    };
-    let filter = nono_proxy::filter::ProxyFilter::new_strict(&network.allow_domain);
+    let network = sandbox.network.as_ref();
+    let filter =
+        network.map(|network| nono_proxy::filter::ProxyFilter::new_strict(&network.allow_domain));
     let loopback_ranges: Vec<(u16, u16)> = network
-        .open_port_range
-        .iter()
-        .map(|&[start, end]| (start, end))
-        .collect();
+        .map(|network| {
+            network
+                .open_port_range
+                .iter()
+                .map(|&[start, end]| (start, end))
+                .collect()
+        })
+        .unwrap_or_default();
     for host_port in capture_hosts {
         let (host, _) = split_host_port(host_port);
-        let via_route = routes.iter().any(|route| {
-            origin_host_port(&route.upstream)
-                .ok()
-                .flatten()
-                .is_some_and(|upstream| &upstream == host_port)
+        // Routes are checked even without a network block: a proxy credential
+        // alone gives the command a scoped proxy that serves its routes.
+        let via_route = routes
+            .iter()
+            .any(|route| nono_proxy::route::route_upstream_covers(route, host_port));
+        let via_network = network.is_some_and(|network| {
+            network.allow_all
+                || filter.as_ref().is_some_and(|filter| {
+                    filter.check_host_with_ips(host, &[]).is_allowed()
+                        || filter.check_host_with_ips(host_port, &[]).is_allowed()
+                })
+                || direct_grant_reaches(
+                    host_port,
+                    &network.tcp_connect_ports,
+                    &network.open_port,
+                    &loopback_ranges,
+                )
         });
-        let reachable = network.allow_all
-            || filter.check_host_with_ips(host, &[]).is_allowed()
-            || filter.check_host_with_ips(host_port, &[]).is_allowed()
-            || via_route
-            || direct_grant_reaches(
-                host_port,
-                &network.tcp_connect_ports,
-                &network.open_port,
-                &loopback_ranges,
-            );
-        if reachable {
+        if via_route || via_network {
             return Err(NonoError::ConfigParse(format!(
                 "command '{scope}' may reach OAuth token endpoint {host_port}, but command \
                  sandboxes do not capture OAuth logins; run the login in the session sandbox \
@@ -6906,8 +6905,16 @@ mod tests {
                     },
                     &[],
                 ),
-                // A retained credential route to the token host.
+                // A retained credential route to the token host, exact or
+                // wildcard, with or without a command network block.
                 check(domains(&[]), &[route_to("https://auth.openai.com/oauth")]),
+                check(domains(&[]), &[route_to("https://*.openai.com")]),
+                reject_command_access_to_capture_hosts(
+                    &hosts,
+                    &CommandSandboxConfig::default(),
+                    &[route_to("https://auth.openai.com/oauth")],
+                    "login",
+                ),
             ];
             for result in reaching {
                 // Opting out of narrowing opts out of these checks too: the
@@ -6916,6 +6923,8 @@ mod tests {
             }
             check(domains(&["api.github.com"]), &[]).expect("unrelated host");
             check(domains(&[]), &[route_to("https://api.openai.com/v1")]).expect("api route");
+            check(domains(&[]), &[route_to("https://auth.openai.com:8443")])
+                .expect("route on another port");
             reject_command_access_to_capture_hosts(
                 &hosts,
                 &CommandSandboxConfig::default(),
@@ -6941,6 +6950,21 @@ mod tests {
         ));
         assert!(direct_grant_reaches("localhost:8443", &[], &[8443], &[]));
         assert!(direct_grant_reaches("[::1]:8443", &[], &[8443], &[]));
+        assert!(direct_grant_reaches(
+            "[::ffff:127.0.0.1]:8443",
+            &[],
+            &[8443],
+            &[]
+        ));
+        // Port 0 grants every localhost port (Seatbelt's wildcard), and only
+        // on loopback.
+        assert!(direct_grant_reaches(&hosts[0], &[], &[0], &[]));
+        assert!(!direct_grant_reaches(
+            "auth.example.com:443",
+            &[],
+            &[0],
+            &[]
+        ));
 
         for network in [
             CommandNetworkConfig {
@@ -6949,6 +6973,10 @@ mod tests {
             },
             CommandNetworkConfig {
                 open_port_range: vec![[8440, 8450]],
+                ..CommandNetworkConfig::default()
+            },
+            CommandNetworkConfig {
+                open_port: vec![0],
                 ..CommandNetworkConfig::default()
             },
         ] {
@@ -6960,6 +6988,23 @@ mod tests {
                 reject_command_access_to_capture_hosts(&hosts, &sandbox, &[], "login").is_err()
             );
         }
+
+        // The session-wide macOS wildcard reaches a local token endpoint too.
+        let mut launch = codex_provider_launch(true);
+        for provider in launch.credential_providers.values_mut() {
+            for endpoint in &mut provider.token_endpoints {
+                endpoint.host = "http://127.0.0.1:8443".to_string();
+            }
+        }
+        let config = build_proxy_config_from_flags(&launch).expect("provider config");
+        assert!(
+            reject_direct_grants_to_capture_hosts(
+                &launch,
+                &config,
+                &CapabilitySet::new().allow_localhost_port(0),
+            )
+            .is_err()
+        );
     }
 
     #[test]

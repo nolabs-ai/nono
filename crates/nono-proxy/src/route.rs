@@ -701,19 +701,30 @@ pub fn config_has_loopback_proxy_route(routes: &[RouteConfig]) -> bool {
     })
 }
 
-pub(crate) fn is_loopback_host_port(host_port: &str) -> bool {
-    let host = host_port
-        .rsplit_once(':')
-        .map(|(h, _)| h)
+/// Whether `host_port` names a loopback host, including IPv4-mapped IPv6
+/// loopback (`::ffff:127.0.0.1`), which Linux enforcement also treats as
+/// loopback.
+#[must_use]
+pub fn is_loopback_host_port(host_port: &str) -> bool {
+    let host = split_host_port(host_port)
+        .map(|(host, _)| host)
         .unwrap_or(host_port);
     let bare = host.trim_start_matches('[').trim_end_matches(']');
-    host == "localhost"
+    bare.eq_ignore_ascii_case("localhost")
         || bare
             .parse::<std::net::Ipv4Addr>()
             .is_ok_and(|ip| ip.is_loopback())
-        || bare
-            .parse::<std::net::Ipv6Addr>()
-            .is_ok_and(|ip| ip.is_loopback())
+        || bare.parse::<std::net::Ipv6Addr>().is_ok_and(|ip| {
+            ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        })
+}
+
+/// Whether `route`'s upstream covers `host_port`, using the normalised,
+/// wildcard-aware matching the proxy applies to requests.
+#[must_use]
+pub fn route_upstream_covers(route: &RouteConfig, host_port: &str) -> bool {
+    extract_host_port(&route.upstream)
+        .is_ok_and(|upstream| host_port_matches(&upstream, &normalise_host_port(host_port)))
 }
 
 /// Outcome of route selection for an intercepted request.

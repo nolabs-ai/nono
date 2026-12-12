@@ -324,10 +324,12 @@ anything else could reach one of its token endpoints without capture:
   generated `NO_PROXY`.
 - A direct TCP connect grant (`tcp_connect_ports`) on a token endpoint's port,
   which reaches every host on that port, or an `open_port` / `open_port_range`
-  grant on the port of a loopback token endpoint.
+  grant on the port of a loopback token endpoint. `open_port: [0]`, which on
+  macOS opens every localhost port, counts as covering it.
 - A mediated command that can reach a token endpoint, through `allow_all`,
-  `allow_domain`, a credential route to the token host, or the direct port
-  grants above. Command sandboxes never capture OAuth logins.
+  `allow_domain`, a credential route whose upstream (including a wildcard
+  upstream) covers the token host, or the direct port grants above. Command
+  sandboxes never capture OAuth logins.
 
 `nono wrap` cannot start a proxy, so it refuses a profile with a credential
 provider or route.

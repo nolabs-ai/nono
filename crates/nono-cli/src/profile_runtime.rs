@@ -1429,6 +1429,7 @@ mod tests {
                     phantom_fields: vec!["tokens.access_token".to_string()],
                 }),
                 helpers: None,
+                narrow_network: true,
             },
         );
         profile
@@ -1485,6 +1486,7 @@ mod tests {
                     phantom_fields: vec!["tokens.access_token".to_string()],
                 }),
                 helpers: None,
+                narrow_network: true,
             },
         );
 

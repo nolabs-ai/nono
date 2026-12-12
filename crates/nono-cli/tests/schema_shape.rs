@@ -1377,6 +1377,7 @@ fn test_schema_credential_provider_def_matches_rust_model() {
             "credential_store",
             "store",
             "helpers",
+            "narrow_network",
         ],
     );
     assert_schema_properties(

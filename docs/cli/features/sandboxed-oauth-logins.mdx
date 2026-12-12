@@ -294,13 +294,56 @@ For example, the HashiCorp Vault CLI sends the token as
 `X-Vault-Token: <raw token>`, so a `vault_oidc` provider sets
 `inject_header: "X-Vault-Token"` and `credential_format: "{}"`.
 
+### Network policy and `narrow_network`
+
+Capture covers token exchanges that reach a token host through the proxy, so a
+provider keeps the session on a domain allowlist. Each token endpoint host and
+routed `api_hosts` origin is added to the allowlist. A profile with an open
+network therefore becomes an allowlist of the provider's hosts, and nono says
+so at startup:
+
+```text
+ net  credential provider codex limits this session to an allowlist: auth.openai.com:443, api.openai.com:443. Add other hosts with network.allow_domain.
+```
+
+Add the other hosts the workload needs with `network.allow_domain`. A profile
+that already has an allowlist keeps it, with the provider's hosts added.
+
+Set `"narrow_network": false` on a provider only when sign-in happens outside
+the sandbox, for example when a trusted service performs the token exchange
+and the sandbox only ever receives phantoms. The session's network policy is
+then left as the profile wrote it, and capture, refresh and phantom resolution
+work as before. A sign-in started inside an open sandbox is not protected.
+
+A provider with token endpoints starts the proxy even when no credential route
+uses it. While a provider narrows the network, nono refuses to start when
+anything else could reach one of its token endpoints without capture:
+
+- `network.no_proxy` covering a token endpoint host or a routed API host. A
+  loopback token endpoint also removes `localhost` and `127.0.0.1` from the
+  generated `NO_PROXY`.
+- A direct TCP connect grant (`tcp_connect_ports`) on a token endpoint's port,
+  which reaches every host on that port, or an `open_port` / `open_port_range`
+  grant on the port of a loopback token endpoint. `open_port: [0]`, which on
+  macOS opens every localhost port, counts as covering it.
+- A mediated command that can reach a token endpoint, through `allow_all`,
+  `allow_domain`, a credential route whose upstream (including a wildcard
+  upstream) covers the token host, or the direct port grants above. Command
+  sandboxes never capture OAuth logins.
+
+`nono wrap` cannot start a proxy, so it refuses a profile with a credential
+provider or route.
+
 ### Binding the callback when the login CLI is a mediated command
 
 The examples above assume the sandboxed agent itself performs the login, using
 the top-level `network.open_port` grant for its loopback callback listener. If
 instead the login CLI runs as a mediated command (declared in
 `command_policies`), it must be granted its callback port on that command's
-network policy — the session sandbox's grant does not extend to a command sandbox:
+network policy — the session sandbox's grant does not extend to a command sandbox.
+The command's network must not admit a capture provider's token endpoint, as
+described above, so this suits logins whose tokens come from a service the
+command may reach directly, such as Vault:
 
 ```json
 "network": {

@@ -1984,6 +1984,7 @@ fn collect_tool_sandbox_proxy_grants(
 
         let route = crate::profile::CustomCredentialDef {
             redeem_phantoms: Vec::new(),
+            upgrades: Vec::new(),
             upstream,
             credential_key,
             auth: None,
@@ -4458,6 +4459,7 @@ mod tests {
             "mockhttp".to_string(),
             CustomCredentialDef {
                 redeem_phantoms: Vec::new(),
+                upgrades: Vec::new(),
                 upstream: "https://mockhttp.org".to_string(),
                 credential_key: Some("env://MOCK_API_KEY".to_string()),
                 auth: None,

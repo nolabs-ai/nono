@@ -1073,6 +1073,18 @@
         }
       }
     },
+    "WebSocketRuleConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "pattern": "^/[^?#\\u0000-\\u001F\\u007F-\\u009F]*$",
+          "description": "Absolute WebSocket path glob without a query or fragment."
+        }
+      }
+    },
     "CustomCredentialDef": {
       "type": "object",
       "description": "Custom credential route definition for the reverse proxy. Defines how to route requests and inject credentials for a service. Must set at least one of: credential_key, auth, aws_auth, spiffe, or redeem_phantoms. credential_key/auth/aws_auth/spiffe are mutually exclusive with each other. redeem_phantoms may stand alone OR combine with credential_key/auth (but not aws_auth/spiffe).",
@@ -1260,6 +1272,11 @@
             { "type": "null" }
           ],
           "description": "Optional per-route request-rate limit (RouteRateLimiter). Caps the rate of L7 requests forwarded to this credential's upstream to contain a runaway or compromised agent. Applies only to L7-visible traffic (reverse-proxy and TLS-intercepted CONNECT); it has no effect on opaque CONNECT tunnels."
+        },
+        "upgrades": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/WebSocketRuleConfig" },
+          "description": "WebSocket paths allowed on this upstream, subject to endpoint policy. Unsupported with aws_auth or spiffe."
         },
         "endpoint_policy": {
           "oneOf": [

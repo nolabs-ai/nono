@@ -1350,21 +1350,13 @@ pub enum EndpointPolicyOutcome<'a> {
 /// so the runtime policy only needs to retain normalized paths.
 #[derive(Debug, Default)]
 pub struct CompiledUpgradeRules {
-    rules: Vec<CompiledUpgradeRule>,
-}
-
-#[derive(Debug)]
-struct CompiledUpgradeRule {
-    path: String,
+    rules: Vec<globset::GlobMatcher>,
 }
 
 impl CompiledUpgradeRules {
-    /// Compile upgrade rules for one route. There is no glob support here —
-    /// `path` is matched exactly (after normalization) on purpose, since
-    /// upgrade targets are a small fixed set of endpoints, not a broad API
-    /// surface.
+    /// Compile normalized path globs using the endpoint policy separator rules.
     pub fn compile(rules: &[WebSocketRuleConfig]) -> Result<Self, String> {
-        let mut compiled = Vec::with_capacity(rules.len());
+        let mut compiled: Vec<globset::GlobMatcher> = Vec::with_capacity(rules.len());
         for rule in rules {
             if !rule.path.starts_with('/') {
                 return Err(format!(
@@ -1379,17 +1371,19 @@ impl CompiledUpgradeRules {
                 ));
             }
             let path = normalize_path(&rule.path);
-            if !compiled
-                .iter()
-                .any(|entry: &CompiledUpgradeRule| entry.path == path)
-            {
-                compiled.push(CompiledUpgradeRule { path });
+            if compiled.iter().any(|entry| entry.glob().glob() == path) {
+                continue;
             }
+            let glob = GlobBuilder::new(&path)
+                .literal_separator(true)
+                .build()
+                .map_err(|e| format!("invalid WebSocket path pattern '{}': {e}", rule.path))?;
+            compiled.push(glob.compile_matcher());
         }
         Ok(Self { rules: compiled })
     }
 
-    /// `true` if `protocol`+`method`+`path` matches one of the compiled
+    /// `true` if `path` matches one of the compiled
     /// rules. `path` is normalized (query string stripped, percent-decoded,
     /// trailing slash removed) before comparison so callers can pass the raw
     /// request path. Ambiguous paths (see [`path_is_ambiguous`]) never match.
@@ -1399,7 +1393,7 @@ impl CompiledUpgradeRules {
             return false;
         }
         let normalized = normalize_path(path);
-        self.rules.iter().any(|r| r.path == normalized)
+        self.rules.iter().any(|r| r.is_match(&normalized))
     }
 
     #[must_use]
@@ -3727,6 +3721,24 @@ mod tests {
         let compiled = CompiledUpgradeRules::compile(&rules).unwrap();
         assert!(compiled.matches("/backend-api/codex/responses?session=1"));
         assert!(!compiled.matches("/backend-api/codex/other"));
+    }
+
+    #[test]
+    fn websocket_rules_match_kubernetes_subresources_by_segment() {
+        let rules = ["exec", "portforward"].map(|action| WebSocketRuleConfig {
+            path: format!("/api/v1/namespaces/*/pods/*/{action}"),
+        });
+        let compiled = CompiledUpgradeRules::compile(&rules).unwrap();
+        assert!(compiled.matches("/api/v1/namespaces/dev/pods/web/exec?command=id"));
+        assert!(compiled.matches("/api/v1/namespaces/prod/pods/db/portforward"));
+        for target in [
+            "web/log",
+            "web/extra/exec",
+            "web%2Fextra/exec",
+            "web;param/exec",
+        ] {
+            assert!(!compiled.matches(&format!("/api/v1/namespaces/dev/pods/{target}")));
+        }
     }
 
     #[test]

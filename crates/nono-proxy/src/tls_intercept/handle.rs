@@ -4929,6 +4929,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn websocket_upgrade_requires_endpoint_approval() {
+        let pattern = "/api/v1/namespaces/*/pods/*/exec";
+        let mut route = credential_route_with(crate::config::EndpointPolicyConfig {
+            approve: vec![policy_rule("GET", pattern, None)],
+            ..Default::default()
+        });
+        route.upgrades.push(crate::config::WebSocketRuleConfig {
+            path: pattern.into(),
+        });
+        let store = RouteStore::load(&[route]).await.unwrap();
+        let backend = RecordingBackend::new(nono::ApprovalDecision::Granted);
+        let registry = crate::approval::ApprovalBackendRegistry::singleton(backend.clone());
+        let target = "/api/v1/namespaces/dev/pods/web/exec";
+        let selection = select_intercept_route(
+            &store,
+            "example.com",
+            443,
+            InterceptRouteRequest {
+                method: "GET",
+                path: target,
+                websocket_path: Some(target),
+                operation: None,
+            },
+            None,
+            Some(&registry),
+        )
+        .await;
+        assert!(
+            matches!(selection, RouteSelection::Selected(Some(route)) if route.id == "example_https")
+        );
+        assert_eq!(backend.calls(), 1);
+        assert!(
+            matches!(backend.last(), nono::ApprovalRequest::Endpoint { method, path, .. }
+            if method == "GET" && path == target)
+        );
+    }
+
+    #[tokio::test]
     async fn websocket_route_selection_is_default_deny() {
         let route: crate::config::RouteConfig = serde_json::from_str(
             r#"{
@@ -5046,17 +5084,39 @@ mod tests {
         let (mut client_test_side, mut proxy_client_side) = tokio::io::duplex(4096);
         let (mut proxy_upstream_side, mut upstream_test_side) = tokio::io::duplex(4096);
 
-        let request = Zeroizing::new(format!(
-            "GET /socket HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: {RFC6455_CLIENT_KEY}\r\nSec-WebSocket-Version: 13\r\n\r\n"
-        ));
+        let cred = crate::credential::LoadedCredential {
+            inject_mode: crate::config::InjectMode::Header,
+            proxy_inject_mode: crate::config::InjectMode::Header,
+            raw_credential: Zeroizing::new("managed".into()),
+            header_name: "Authorization".into(),
+            proxy_header_name: "Authorization".into(),
+            header_value: Zeroizing::new("Bearer managed".into()),
+            extra_headers: vec![],
+            path_pattern: None,
+            proxy_path_pattern: None,
+            path_replacement: None,
+            query_param_name: None,
+            proxy_query_param_name: None,
+        };
         let req = ParsedRequest {
             method: "GET".to_string(),
             path: "/socket".to_string(),
             version: "HTTP/1.1".to_string(),
-            header_bytes: Vec::new(),
+            header_bytes: format!(
+                "Authorization: Bearer client\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: {RFC6455_CLIENT_KEY}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: v5.channel.k8s.io\r\n"
+            ).into_bytes(),
             buffered: b"early-client-frame".to_vec(),
             body: None,
         };
+        let request = build_websocket_upstream_request(
+            &req,
+            "example.com",
+            Some(&cred),
+            Some("cluster"),
+            &[],
+            None,
+        )
+        .unwrap();
 
         let tunnel_result = tokio::time::timeout(Duration::from_secs(5), async {
             let (tunnel, _driver) = tokio::join!(
@@ -5076,7 +5136,7 @@ mod tests {
                     // bytes, in order (regression test for the
                     // buffered-bytes drop).
                     let expected_upstream = format!(
-                        "GET /socket HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: {RFC6455_CLIENT_KEY}\r\nSec-WebSocket-Version: 13\r\n\r\nearly-client-frame"
+                        "GET /socket HTTP/1.1\r\nHost: example.com\r\nAuthorization: Bearer managed\r\nconnection: Upgrade\r\nupgrade: websocket\r\nsec-websocket-key: {RFC6455_CLIENT_KEY}\r\nsec-websocket-version: 13\r\nsec-websocket-protocol: v5.channel.k8s.io\r\n\r\nearly-client-frame"
                     );
                     let mut received = vec![0u8; expected_upstream.len()];
                     upstream_test_side.read_exact(&mut received).await.unwrap();

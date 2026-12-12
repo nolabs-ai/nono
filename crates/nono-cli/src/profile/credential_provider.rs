@@ -620,6 +620,18 @@ mod tests {
     }
 
     #[test]
+    fn local_https_token_origins_are_valid() {
+        // proxy_runtime's loopback grant checks rely on these being accepted.
+        for origin in ["https://localhost.:8443", "https://127.0.0.1:8443"] {
+            let mut profile = provider_with(None, None);
+            for provider in profile.credential_providers.values_mut() {
+                provider.token_endpoints[0].host = origin.to_string();
+            }
+            validate_credential_provider_entries(&profile).expect(origin);
+        }
+    }
+
+    #[test]
     fn credential_format_without_placeholder_is_rejected() {
         let profile = provider_with(Some("X-Vault-Token"), Some("Bearer"));
         let err = validate_credential_provider_entries(&profile).expect_err("must reject");

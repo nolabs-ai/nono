@@ -6989,22 +6989,32 @@ mod tests {
             );
         }
 
-        // The session-wide macOS wildcard reaches a local token endpoint too.
-        let mut launch = codex_provider_launch(true);
-        for provider in launch.credential_providers.values_mut() {
-            for endpoint in &mut provider.token_endpoints {
-                endpoint.host = "http://127.0.0.1:8443".to_string();
+        // Session grants against a local HTTPS token endpoint, including the
+        // fully qualified `localhost.` and the macOS port-0 wildcard.
+        for origin in ["https://127.0.0.1:8443", "https://localhost.:8443"] {
+            let mut launch = codex_provider_launch(true);
+            for provider in launch.credential_providers.values_mut() {
+                for endpoint in &mut provider.token_endpoints {
+                    endpoint.host = origin.to_string();
+                }
             }
-        }
-        let config = build_proxy_config_from_flags(&launch).expect("provider config");
-        assert!(
+            let config = build_proxy_config_from_flags(&launch).expect("provider config");
+            for caps in [
+                CapabilitySet::new().allow_localhost_port(8443),
+                CapabilitySet::new().allow_localhost_port(0),
+            ] {
+                assert!(
+                    reject_direct_grants_to_capture_hosts(&launch, &config, &caps).is_err(),
+                    "{origin}"
+                );
+            }
             reject_direct_grants_to_capture_hosts(
                 &launch,
                 &config,
-                &CapabilitySet::new().allow_localhost_port(0),
+                &CapabilitySet::new().allow_localhost_port(9000),
             )
-            .is_err()
-        );
+            .expect("unrelated loopback port");
+        }
     }
 
     #[test]

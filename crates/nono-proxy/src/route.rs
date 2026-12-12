@@ -701,16 +701,19 @@ pub fn config_has_loopback_proxy_route(routes: &[RouteConfig]) -> bool {
     })
 }
 
-/// Whether `host_port` names a loopback host, including IPv4-mapped IPv6
-/// loopback (`::ffff:127.0.0.1`), which Linux enforcement also treats as
-/// loopback.
+/// Whether `host_port` names a loopback host: `localhost` and its
+/// subdomains in any case or with a trailing dot (normalised as the host
+/// filter does), loopback IPs, and IPv4-mapped IPv6 loopback
+/// (`::ffff:127.0.0.1`), which Linux enforcement also treats as loopback.
 #[must_use]
 pub fn is_loopback_host_port(host_port: &str) -> bool {
     let host = split_host_port(host_port)
         .map(|(host, _)| host)
         .unwrap_or(host_port);
     let bare = host.trim_start_matches('[').trim_end_matches(']');
-    bare.eq_ignore_ascii_case("localhost")
+    let name = nono::net_filter::HostFilter::normalize_authority_host(bare);
+    name == "localhost"
+        || name.ends_with(".localhost")
         || bare
             .parse::<std::net::Ipv4Addr>()
             .is_ok_and(|ip| ip.is_loopback())
@@ -2839,5 +2842,27 @@ h56ZLEEqHfVWFhJWIKRSabtxYPV/VJyMv+lo3L0QwSKsouHs3dtF1zVQ
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn loopback_host_names_are_normalised_before_comparison() {
+        for host_port in [
+            "localhost:8443",
+            "LOCALHOST:8443",
+            "localhost.:8443",
+            "auth.localhost.:8443",
+            "127.0.0.1:8443",
+            "[::1]:8443",
+            "[::ffff:127.0.0.1]:8443",
+        ] {
+            assert!(is_loopback_host_port(host_port), "{host_port}");
+        }
+        for host_port in [
+            "localhost.example.com:8443",
+            "notlocalhost:8443",
+            "10.0.0.1:8443",
+        ] {
+            assert!(!is_loopback_host_port(host_port), "{host_port}");
+        }
     }
 }

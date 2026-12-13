@@ -527,6 +527,23 @@ fn custom_websocket_rules_accept_only_absolute_paths() {
 }
 
 #[test]
+fn custom_websocket_upgrades_reject_oauth2() {
+    let validator = jsonschema::validator_for(&load_schema()).expect("schema compiles");
+    let mut profile = json!({"network": {"custom_credentials": {"api": {
+        "upstream": "https://api.example.com",
+        "auth": {
+            "token_url": "https://auth.example.com/oauth/token",
+            "client_id": "client",
+            "client_secret": "env://CLIENT_SECRET"
+        },
+        "upgrades": []
+    }}}});
+    assert!(validator.is_valid(&profile));
+    profile["network"]["custom_credentials"]["api"]["upgrades"] = json!([{"path": "/socket"}]);
+    assert!(!validator.is_valid(&profile));
+}
+
+#[test]
 fn test_schema_validates_custom_credential_with_spiffe_and_endpoint_policy() {
     let schema = load_schema();
     let validator = jsonschema::validator_for(&schema).expect("schema compiles");

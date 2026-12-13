@@ -1206,12 +1206,15 @@ where
     };
     let service = selected.map(|selected| selected.id);
     let route = selected.map(|selected| selected.route);
+    let oauth2_route = service.and_then(|s| ctx.credential_store.get_oauth2(s));
+    let spiffe_assertion_route = service.and_then(|s| ctx.credential_store.get_spiffe_assertion(s));
+    let aws_route = service.and_then(|s| ctx.credential_store.get_aws(s));
 
     if is_websocket_upgrade
         && (route.is_some_and(|rt| rt.has_spiffe_source())
-            || service
-                .and_then(|s| ctx.credential_store.get_aws(s))
-                .is_some())
+            || oauth2_route.is_some()
+            || spiffe_assertion_route.is_some()
+            || aws_route.is_some())
     {
         audit::log_denied(
             ctx.audit_log,
@@ -1238,14 +1241,8 @@ where
             .await;
     }
 
-    // OAuth2 presence only affects the audit `managed_credential_active` flag
-    // on this path; injection is not performed for intercepted requests.
-    let oauth2_route = service.and_then(|s| ctx.credential_store.get_oauth2(s));
-    let spiffe_assertion_route = service.and_then(|s| ctx.credential_store.get_spiffe_assertion(s));
-
     // Early branch: AWS SigV4 path is completely self-contained and runs
     // before resolve_managed_credential.
-    let aws_route = service.and_then(|s| ctx.credential_store.get_aws(s));
     if let Some(aws) = aws_route {
         // `has_aws_route` guarantees the pre-read for any host with an AWS route.
         let (Some(headers), Some(operation)) = (aws_headers, resolved_operation.as_ref()) else {
@@ -2450,12 +2447,18 @@ fn build_websocket_upstream_request(
     redeem_phantoms: &[String],
     nonce_resolver: Option<&dyn crate::token::NonceResolver>,
 ) -> Result<Zeroizing<String>> {
-    let injected_header_names = reverse::injected_credential_header_names(cred);
-    let filtered_headers =
-        reverse::filter_headers_for_upgrade(&req.header_bytes, &injected_header_names)?;
+    let transformed_path = Zeroizing::new(reverse::transform_path_for_credential(cred, &req.path)?);
+    let mut strip_headers = reverse::injected_credential_header_names(cred);
+    if let Some(cred) = cred.filter(|c| !c.proxy_header_name.is_empty()) {
+        strip_headers.push(cred.proxy_header_name.clone());
+    }
+    let filtered_headers = reverse::filter_headers_for_upgrade(&req.header_bytes, &strip_headers)?;
     let mut request = Zeroizing::new(format!(
         "{} {} {}\r\nHost: {}\r\n",
-        req.method, req.path, req.version, upstream_authority
+        req.method,
+        transformed_path.as_str(),
+        req.version,
+        upstream_authority
     ));
     if let Some(cred) = cred {
         reverse::inject_credential_for_mode(cred, &mut request);
@@ -4887,6 +4890,46 @@ mod tests {
     }
 
     #[test]
+    fn websocket_request_transforms_target_and_strips_proxy_credentials() {
+        use crate::config::InjectMode;
+
+        let mut cred = crate::credential::LoadedCredential {
+            inject_mode: InjectMode::QueryParam,
+            proxy_inject_mode: InjectMode::Header,
+            raw_credential: Zeroizing::new("managed".into()),
+            header_name: String::new(),
+            proxy_header_name: "Authorization".into(),
+            header_value: Zeroizing::new(String::new()),
+            extra_headers: vec![],
+            path_pattern: None,
+            proxy_path_pattern: None,
+            path_replacement: None,
+            query_param_name: Some("key".into()),
+            proxy_query_param_name: None,
+        };
+        let mut req = templated_ws_request("client");
+        req.path = "/socket?key=client&v=1".into();
+        let build = |req: &ParsedRequest, cred: &crate::credential::LoadedCredential| {
+            build_websocket_upstream_request(req, "chat.example", Some(cred), None, &[], None)
+        };
+        let outbound = build(&req, &cred).unwrap();
+        assert!(outbound.starts_with("GET /socket?key=managed&v=1 HTTP/1.1\r\n"));
+        assert!(!outbound.contains("client"));
+
+        cred.inject_mode = InjectMode::UrlPath;
+        cred.path_pattern = Some("/bot{}/".into());
+        cred.query_param_name = None;
+        cred.proxy_inject_mode = InjectMode::QueryParam;
+        cred.proxy_query_param_name = Some("key".into());
+        cred.proxy_header_name.clear();
+        req.header_bytes = b"Connection: Upgrade\r\nUpgrade: websocket\r\n".to_vec();
+        assert!(build(&req, &cred).is_err());
+        req.path = "/botclient/socket?key=client&v=1".into();
+        let outbound = build(&req, &cred).unwrap();
+        assert!(outbound.starts_with("GET /botmanaged/socket?v=1 HTTP/1.1\r\n"));
+    }
+
+    #[test]
     fn websocket_request_resolves_templated_phantom() {
         let phantom = format!("sk-ant-oat01-{}", "a".repeat(64));
         let resolver = TemplatedTestResolver {
@@ -5089,7 +5132,7 @@ mod tests {
             proxy_inject_mode: crate::config::InjectMode::Header,
             raw_credential: Zeroizing::new("managed".into()),
             header_name: "Authorization".into(),
-            proxy_header_name: "Authorization".into(),
+            proxy_header_name: "X-Proxy-Token".into(),
             header_value: Zeroizing::new("Bearer managed".into()),
             extra_headers: vec![],
             path_pattern: None,
@@ -5103,7 +5146,7 @@ mod tests {
             path: "/socket".to_string(),
             version: "HTTP/1.1".to_string(),
             header_bytes: format!(
-                "Authorization: Bearer client\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: {RFC6455_CLIENT_KEY}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: v5.channel.k8s.io\r\n"
+                "Authorization: Bearer client\r\nx-proxy-token: client\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: {RFC6455_CLIENT_KEY}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: v5.channel.k8s.io\r\n"
             ).into_bytes(),
             buffered: b"early-client-frame".to_vec(),
             body: None,

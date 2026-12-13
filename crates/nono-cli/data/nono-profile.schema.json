@@ -1098,6 +1098,19 @@
       ],
       "allOf": [
         {
+          "if": {
+            "required": ["upgrades"],
+            "properties": { "upgrades": { "minItems": 1 } }
+          },
+          "then": {
+            "properties": {
+              "auth": { "type": "null" },
+              "aws_auth": { "type": "null" },
+              "spiffe": { "type": "null" }
+            }
+          }
+        },
+        {
           "not": {
             "allOf": [
               { "required": ["credential_key"], "properties": { "credential_key": { "not": { "type": "null" } } } },
@@ -1276,7 +1289,7 @@
         "upgrades": {
           "type": "array",
           "items": { "$ref": "#/$defs/WebSocketRuleConfig" },
-          "description": "WebSocket paths allowed on this upstream, subject to endpoint policy. Unsupported with aws_auth or spiffe."
+          "description": "WebSocket paths allowed on this upstream, subject to endpoint policy. Unsupported with auth, aws_auth, or spiffe."
         },
         "endpoint_policy": {
           "oneOf": [

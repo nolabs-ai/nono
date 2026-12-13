@@ -651,9 +651,9 @@ fn validate_phantom_format(name: &str, cred: &CustomCredentialDef) -> Result<()>
 ///   - `basic_auth`: no additional required fields
 fn validate_custom_credential(name: &str, cred: &CustomCredentialDef) -> Result<()> {
     if !cred.upgrades.is_empty() {
-        if cred.aws_auth.is_some() || cred.spiffe.is_some() {
+        if cred.auth.is_some() || cred.aws_auth.is_some() || cred.spiffe.is_some() {
             return Err(NonoError::ProfileParse(format!(
-                "custom credential '{name}' cannot use upgrades with aws_auth or spiffe"
+                "custom credential '{name}' cannot use upgrades with auth, aws_auth, or spiffe"
             )));
         }
         nono_proxy::config::CompiledUpgradeRules::compile(&cred.upgrades).map_err(|err| {
@@ -6889,6 +6889,18 @@ mod tests {
             assert!(parse(route.clone()).is_err(), "{path:?}");
         }
         for mut route in [
+            serde_json::to_value(oauth2_cred_builder()).unwrap(),
+            serde_json::json!({
+                "upstream": "https://api.example.com",
+                "auth": {
+                    "token_url": "https://auth.example.com/oauth/token",
+                    "client_assertion": {
+                        "type": "spiffe_jwt",
+                        "workload_api_socket": "/run/spire/agent.sock",
+                        "audience": ["auth.example.com"]
+                    }
+                }
+            }),
             serde_json::to_value(aws_auth_cred_builder()).unwrap(),
             serde_json::json!({
                 "upstream": "https://api.example.com",

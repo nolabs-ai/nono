@@ -590,6 +590,15 @@ fn load_platform_base(
     claims: &AssignmentClaims,
     selector: Option<&str>,
 ) -> Result<profile::bundle::ManagedProfile> {
+    load_assigned_base(state, platform_bundle(claims, selector)?)
+}
+
+/// The verified bundle `selector` names in this launch's claims, with the same
+/// refusals whether it is layered under a local profile or run directly.
+fn platform_bundle<'a>(
+    claims: &'a AssignmentClaims,
+    selector: Option<&str>,
+) -> Result<&'a AssignedBundle> {
     let base = safe_base(selector);
     let assignment = match selector {
         None => claims.policy.as_ref().ok_or_else(|| {
@@ -609,7 +618,7 @@ fn load_platform_base(
             "'{base}' requires this launch's fresh verified platform assignment"
         )));
     }
-    load_assigned_base(state, assignment)
+    Ok(assignment)
 }
 
 /// Name the alternatives this device is offered when the selected one is not
@@ -700,18 +709,52 @@ fn prepare_start_inner(
     let Some(state) = platform_client::load_policy_state()? else {
         return Ok(());
     };
-    let local_override = args.profile.is_some() || args.config.is_some();
-    let previous = cached(&state)?;
-    let remembered_mode = platform_client::last_policy_mode(&state)?;
-    // Which reserved platform bases this launch's local profile reaches. The
-    // walk is a stub loader over local files with no network and no package
-    // installs, so it runs before the refresh and lets the request name only
-    // the profiles this launch needs.
-    let requested = args
+    // `--profile @platform` or `--profile @platform/<selector>` runs an
+    // assigned profile as delivered, with no local file. A malformed name, such
+    // as one with a revision suffix, is refused here with the same guidance as
+    // in a local profile's `extends`.
+    let direct = match args
         .profile
         .as_deref()
-        .map(|name| profile::extends_platform_assigned(name, &args.extends))
-        .unwrap_or_default();
+        .and_then(profile::platform_base_selector)
+    {
+        Some(selector) => Some(selector?.map(str::to_owned)),
+        None => None,
+    };
+    if let Some(selector) = &direct
+        && (args.config.is_some() || !args.extends.is_empty())
+    {
+        return Err(NonoError::ConfigParse(format!(
+            "--profile '{}' runs the assigned profile as delivered; to add to it, write a \
+             local profile that extends it",
+            safe_base(selector.as_deref())
+        ))
+        .into());
+    }
+    let local_override = (args.profile.is_some() && direct.is_none()) || args.config.is_some();
+    let previous = cached(&state)?;
+    let remembered_mode = platform_client::last_policy_mode(&state)?;
+    // Which reserved platform bases this launch reaches. For a local profile
+    // the walk is a stub loader over local files with no network and no
+    // package installs, so it runs before the refresh and lets the request
+    // name only the profiles this launch needs.
+    let requested = match &direct {
+        Some(selector) => {
+            let mut bases = profile::PlatformBases::default();
+            match selector {
+                Some(selector) => {
+                    bases.selectors.insert(selector.clone());
+                }
+                None => bases.default = true,
+            }
+            bases
+        }
+        None => args
+            .profile
+            .as_deref()
+            .map(|name| profile::extends_platform_assigned(name, &args.extends))
+            .unwrap_or_default(),
+    };
     requested.validate()?;
     let claims = match refresh_inner(&state, false, &requested.selectors) {
         Ok(claims) => claims,
@@ -766,7 +809,7 @@ fn prepare_start_inner(
     if mode == "enforced" {
         enforced::validate_inputs(args)?;
     }
-    if mode == "enforced" || (mode == "advisory" && !local_override) {
+    if mode == "enforced" || (mode == "advisory" && !local_override && direct.is_none()) {
         let policy = claims.as_ref().and_then(|c| c.policy.as_ref()).ok_or_else(|| NonoError::ActionRequired("platform policy could not be refreshed; explicitly choose --profile to run locally".into()))?;
         let root = load(&state)?
             .trust_root
@@ -778,6 +821,46 @@ fn prepare_start_inner(
         }
         session.policy_source = "platform".into();
         args.managed_profile = Some(loaded);
+    } else if let Some(selector) = &direct {
+        let base = safe_base(selector.as_deref());
+        if mode != "advisory" {
+            return Err(NonoError::ProfileInheritance(format!(
+                "'{base}' requires advisory mode and a fresh verified platform assignment"
+            ))
+            .into());
+        }
+        // Like a layered selection, a direct one needs this launch's fresh
+        // verified assignment: never a cache or local fallback.
+        let claims = claims.as_ref().ok_or_else(|| {
+            NonoError::ActionRequired(format!(
+                "'{base}' needs this launch's fresh verified platform assignment, but the \
+                 platform policy could not be refreshed"
+            ))
+        })?;
+        let bundle = platform_bundle(claims, selector.as_deref())?;
+        let root = load(&state)?
+            .trust_root
+            .ok_or_else(|| NonoError::ConfigParse("missing policy trust root".into()))?;
+        let loaded =
+            profile::bundle::ManagedProfile::from_sources(&policy_sources(bundle, &root)?)?;
+        session.policy_source = "platform".into();
+        if let Some(selector) = selector {
+            // Report the profile that runs, labelled by the selector the user
+            // typed, exactly as a layered selection is.
+            session.assigned_profile = Some(bundle.profile_id.clone());
+            session.assigned_name = Some(selector.clone());
+            session.assigned_revision = Some(bundle.revision);
+            session.assigned_digest = Some(bundle.content_digest.clone());
+            session.selected_selector = Some(selector.clone());
+        }
+        args.managed_profile = Some(loaded);
+        // `--profile` chose a platform profile here, not a local override, so
+        // it is not reported as one.
+        session.overrides.retain(|name| name != "profile");
+        session.override_sources.remove("profile");
+        // There is no local profile to load. Leaving the reserved name in place
+        // would also let later checks treat it as a user-authored file path.
+        args.profile = None;
     } else if let Some(local_name) = args.profile.as_deref().filter(|_| !requested.is_empty()) {
         if mode != "advisory" {
             return Err(NonoError::ProfileInheritance(

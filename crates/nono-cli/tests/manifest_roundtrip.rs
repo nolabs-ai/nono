@@ -7,6 +7,7 @@
 //! 4. Manifest grants are deduplicated and `override_deny` paths are excluded
 //! 5. Property-based: randomly generated profiles round-trip through manifests
 
+use nono_test_support::nono_test;
 use std::io::Write;
 use std::path::Path;
 use std::process::Command;
@@ -483,6 +484,7 @@ fn manifest_credential_env_var_accepted_and_round_trips() {
 /// `--dry-run`.
 #[test]
 fn manifest_custom_credential_does_not_unknown_service() {
+    let test = nono_test!("manifest-credential");
     let mut f = tempfile::NamedTempFile::new().expect("create temp file");
     let fs_grants = existing_exec_fs_grants_json();
     write!(
@@ -511,7 +513,8 @@ fn manifest_custom_credential_does_not_unknown_service() {
     )
     .expect("write manifest");
 
-    let output = nono_bin()
+    let output = test
+        .command()
         .args([
             "run",
             "--silent",

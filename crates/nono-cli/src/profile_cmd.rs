@@ -889,6 +889,13 @@ fn print_profile_line(
 #[allow(deprecated)] // reads profile.commands.{allow,deny} (deprecated v0.33.0)
 pub(crate) fn cmd_show(args: ProfileShowArgs) -> Result<()> {
     if matches!(args.format, Some(crate::cli::ProfileShowFormat::Bundle)) {
+        // A reserved platform base is device-specific, as it is in `extends`.
+        if profile::platform_base_selector(&args.profile).is_some() {
+            return Err(NonoError::ProfileInheritance(format!(
+                "'{}' depends on a device assignment and cannot be exported in a policy bundle",
+                args.profile
+            )));
+        }
         let bundle = profile::bundle::files::export(std::path::Path::new(&args.profile))?;
         println!(
             "{}",

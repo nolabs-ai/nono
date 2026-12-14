@@ -130,7 +130,20 @@ const DETACHED_SESSION_ID_ENV: &str = "NONO_DETACHED_SESSION_ID";
 
 pub(crate) use launch_runtime::rollback_base_exclusions;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn restore_default_sigpipe() {
+    // SAFETY: This runs at the start of `main`, before the process starts any
+    // threads. Restoring the Unix default lets a closed stdout pipe terminate
+    // the CLI instead of turning the next standard-library print into a panic.
+    unsafe {
+        nix::libc::signal(nix::libc::SIGPIPE, nix::libc::SIG_DFL);
+    }
+}
+
 fn main() {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    restore_default_sigpipe();
+
     if tool_sandbox::maybe_run_internal_tool_sandbox_entrypoint() {
         return;
     }

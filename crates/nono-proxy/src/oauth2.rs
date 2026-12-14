@@ -251,6 +251,23 @@ fn token_request_target(parsed: &url::Url) -> String {
     }
 }
 
+/// True when `url`'s host is a loopback address (`localhost`, `127.0.0.0/8`,
+/// or `::1`) — the only hosts a plaintext `http://` token exchange is
+/// allowed to target.
+///
+/// `url::Url::host_str()` returns IPv6 hosts wrapped in brackets (e.g.
+/// `"[::1]"`), which then fails to parse as `std::net::IpAddr`. Matching on
+/// the typed `url::Host` instead avoids that, mirroring the approach
+/// `profile::validate_upstream_url` already uses for the same problem.
+fn is_loopback_host(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(domain)) => domain == "localhost",
+        None => false,
+    }
+}
+
 /// Perform a single `client_credentials` token exchange against the token
 /// endpoint described in `config`.
 ///
@@ -270,12 +287,7 @@ async fn exchange_token(
             // HTTP is only permitted for loopback addresses (testing / local
             // mock servers). Sending a JWT-SVID or client_secret over plaintext
             // HTTP to a non-loopback host exposes the credential on the network.
-            let is_loopback = parsed.host_str().is_some_and(|h| {
-                h == "localhost"
-                    || h.parse::<std::net::IpAddr>()
-                        .is_ok_and(|ip| ip.is_loopback())
-            });
-            if !is_loopback {
+            if !is_loopback_host(&parsed) {
                 return Err(ProxyError::OAuth2Exchange(format!(
                     "token_url '{}' must use https:// (http:// is only permitted for loopback addresses)",
                     config.token_url
@@ -666,12 +678,7 @@ async fn exchange_jwt_assertion(
     let is_https = match scheme {
         "https" => true,
         "http" => {
-            let is_loopback = parsed.host_str().is_some_and(|h| {
-                h == "localhost"
-                    || h.parse::<std::net::IpAddr>()
-                        .is_ok_and(|ip| ip.is_loopback())
-            });
-            if !is_loopback {
+            if !is_loopback_host(&parsed) {
                 return Err(ProxyError::OAuth2Exchange(format!(
                     "token_url '{token_url}' must use https:// (http:// only allowed for loopback)"
                 )));
@@ -997,6 +1004,41 @@ mod tests {
     fn token_request_target_without_query_is_path() {
         let parsed = url::Url::parse("https://auth.example.com/oauth/token").unwrap();
         assert_eq!(token_request_target(&parsed), "/oauth/token");
+    }
+
+    // ── is_loopback_host ──────────────────────────────────────────────────
+
+    #[test]
+    fn test_is_loopback_host_ipv4() {
+        let url = url::Url::parse("http://127.0.0.1:9999/token").unwrap();
+        assert!(is_loopback_host(&url));
+    }
+
+    #[test]
+    fn test_is_loopback_host_localhost() {
+        let url = url::Url::parse("http://localhost:9999/token").unwrap();
+        assert!(is_loopback_host(&url));
+    }
+
+    #[test]
+    fn test_is_loopback_host_bracketed_ipv6_loopback() {
+        // Regression test: `url::Url::host_str()` returns IPv6 hosts wrapped
+        // in brackets ("[::1]"), which previously made this check reject a
+        // legitimate loopback token_url with a false "must use https://".
+        let url = url::Url::parse("http://[::1]:9999/token").unwrap();
+        assert!(is_loopback_host(&url));
+    }
+
+    #[test]
+    fn test_is_loopback_host_bracketed_ipv6_non_loopback_rejected() {
+        let url = url::Url::parse("http://[2001:db8::1]:9999/token").unwrap();
+        assert!(!is_loopback_host(&url));
+    }
+
+    #[test]
+    fn test_is_loopback_host_non_loopback_domain_rejected() {
+        let url = url::Url::parse("http://example.com:9999/token").unwrap();
+        assert!(!is_loopback_host(&url));
     }
 
     // ── TokenCache expiry logic ──────────────────────────────────────────

@@ -467,6 +467,20 @@ struct SharedLog {
     offset: u64,
 }
 
+fn open_log(path: &Path, read: bool) -> Result<File> {
+    OpenOptions::new()
+        .create(true)
+        .read(read)
+        .append(true)
+        .open(path)
+        .map_err(|e| {
+            NonoError::Snapshot(format!(
+                "Failed to open audit event log {}: {e}",
+                path.display()
+            ))
+        })
+}
+
 impl AuditRecorder {
     /// Create a recorder with the secure default redaction policy.
     pub fn new(session_dir: PathBuf) -> Result<Self> {
@@ -479,17 +493,12 @@ impl AuditRecorder {
         redaction_policy: crate::ScrubPolicy,
     ) -> Result<Self> {
         let path = session_dir.join(AUDIT_EVENTS_FILENAME);
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|e| {
-                NonoError::Snapshot(format!(
-                    "Failed to open audit event log {}: {e}",
-                    path.display()
-                ))
-            })?;
-        Ok(Self {
+        let file = open_log(&path, false)?;
+        Ok(Self::with_file(file, redaction_policy))
+    }
+
+    fn with_file(file: File, redaction_policy: crate::ScrubPolicy) -> Self {
+        Self {
             file,
             next_sequence: 0,
             previous_chain: None,
@@ -499,7 +508,7 @@ impl AuditRecorder {
             ended: false,
             #[cfg(unix)]
             shared: None,
-        })
+        }
     }
 
     /// Open a log that several processes may append to, continuing its chain.
@@ -519,13 +528,17 @@ impl AuditRecorder {
     ///
     /// # Errors
     ///
-    /// Returns an error if the log cannot be opened, locked or read, or an
-    /// existing record fails verification.
+    /// Returns an error if the log cannot be opened, locked or read, if an
+    /// existing record fails verification, or if the log's path has been
+    /// replaced by another file since this recorder opened it.
     #[cfg(unix)]
     pub fn open_shared(session_dir: PathBuf) -> Result<Self> {
         let path = session_dir.join(AUDIT_EVENTS_FILENAME);
-        let mut recorder =
-            Self::new_with_policy(session_dir, crate::ScrubPolicy::secure_default())?;
+        // Records other writers appended are read through this same open
+        // file, so they are always read from the file the lock covers and
+        // this recorder appends to.
+        let file = open_log(&path, true)?;
+        let mut recorder = Self::with_file(file, crate::ScrubPolicy::secure_default());
         recorder.shared = Some(SharedLog { path, offset: 0 });
         let _lock = recorder.lock_and_catch_up()?;
         Ok(recorder)
@@ -540,19 +553,49 @@ impl AuditRecorder {
         })?;
         let lock = nix::fcntl::Flock::lock(handle, nix::fcntl::FlockArg::LockExclusive)
             .map_err(|(_, e)| NonoError::Snapshot(format!("Failed to lock audit log: {e}")))?;
-        self.catch_up()?;
+        self.check_not_replaced(&lock)?;
+        self.catch_up(&lock)?;
         Ok(lock)
     }
 
+    /// Refuse a log whose path now names a different file than the one this
+    /// recorder holds. Writers that opened the old and new files would not
+    /// exclude each other, and a replaced log is rotation or tampering, so
+    /// nothing more is appended to either.
     #[cfg(unix)]
-    fn catch_up(&mut self) -> Result<()> {
+    fn check_not_replaced(&self, held: &File) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
         let Some(shared) = self.shared.as_ref() else {
             return Ok(());
         };
-        let mut reader = File::open(&shared.path)
-            .and_then(|mut file| file.seek(SeekFrom::Start(shared.offset)).map(|_| file))
-            .map(BufReader::new)
+        let held = held
+            .metadata()
             .map_err(|e| NonoError::Snapshot(format!("Failed to read audit log: {e}")))?;
+        let current = std::fs::metadata(&shared.path).map_err(|e| {
+            NonoError::Snapshot(format!(
+                "Audit log {} is no longer readable: {e}",
+                shared.path.display()
+            ))
+        })?;
+        if (held.dev(), held.ino()) != (current.dev(), current.ino()) {
+            return Err(NonoError::Snapshot(format!(
+                "Audit log {} was replaced by another file",
+                shared.path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn catch_up(&mut self, held: &File) -> Result<()> {
+        let Some(shared) = self.shared.as_ref() else {
+            return Ok(());
+        };
+        let mut handle = held;
+        handle
+            .seek(SeekFrom::Start(shared.offset))
+            .map_err(|e| NonoError::Snapshot(format!("Failed to read audit log: {e}")))?;
+        let mut reader = BufReader::new(handle);
         let mut offset = shared.offset;
         let mut line = Vec::new();
         loop {
@@ -2170,6 +2213,26 @@ mod tests {
             AuditRecorder::open_shared(dir.path().to_path_buf()),
             Err(NonoError::AuditLedgerCorrupt { .. })
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_recorder_refuses_a_log_replaced_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = AuditRecorder::open_shared(dir.path().to_path_buf()).unwrap();
+        shared_event(&mut writer, 0);
+        let path = dir.path().join(AUDIT_EVENTS_FILENAME);
+        // Replace the log the way `sed -i` or a rotation would: write a new
+        // file and rename it over the path.
+        let replacement = dir.path().join("replacement.ndjson");
+        std::fs::copy(&path, &replacement).unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(matches!(
+            writer.record_decision_acknowledgement("req-1".to_string(), true, "host".to_string()),
+            Err(NonoError::Snapshot(message)) if message.contains("replaced")
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
     #[cfg(unix)]

@@ -115,6 +115,10 @@ The default backend reads approval from `/dev/tty` directly (since stdin belongs
 The prompt ignores and discards terminal input during a one-second arming
 window before accepting a response. An empty response defaults to denial.
 
+When the prompt is ready, terminals that support [OSC 7501](https://www.superlogical.com/rex/docs/build/program-status)
+can show a permission badge on the tab. nono clears only its own status
+when the prompt closes.
+
 ### Webhook / Policy Approval
 
 - **Webhook** (implemented): HTTP callback to an external approval service. Set `"type": "webhook"` with a `url`. A local helper can listen on a Unix socket instead (`"url": "unix:///abs/path.sock"`); the launch is refused if the sandbox could replace that socket.

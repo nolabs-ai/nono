@@ -83,7 +83,7 @@ impl TerminalApproval {
             Self::prompt(
                 request,
                 deadline,
-                crate::terminal_prompt::read_consent_line_until,
+                crate::terminal_prompt::read_approval_line_until,
             )
         })
         .unwrap_or(Ok(ApprovalDecision::Timeout))
@@ -675,6 +675,80 @@ mod tests {
     }
 
     #[test]
+    fn approval_badge_clears_on_answer_timeout_and_read_error() {
+        use crate::terminal_prompt::read_consent_line_from;
+        use ApprovalDecision::{Denied, DeniedForSession, Granted, GrantedForSession, Timeout};
+        use nix::pty::{OpenptyResult, openpty};
+        use std::io::{BufRead, BufReader, ErrorKind, Write};
+        use std::sync::mpsc;
+
+        type Check = fn(&Result<ApprovalDecision>) -> bool;
+        let cases: [(ApprovalRequest, &'static [u8], Check); _] = [
+            (capability_request(), b"y\n", |r| matches!(r, Ok(Granted))),
+            (command_request(), b"n\n", |r| {
+                matches!(r, Ok(Denied { .. }))
+            }),
+            (network_request(), b"2\n", |r| {
+                matches!(r, Ok(GrantedForSession))
+            }),
+            (unix_socket_request(), b"4\n", |r| {
+                matches!(r, Ok(DeniedForSession))
+            }),
+            (
+                endpoint_request(),
+                b"\xff\n",
+                |r| matches!(r, Err(NonoError::Io(e)) if e.kind() == ErrorKind::InvalidData),
+            ),
+            (network_request(), b"", |r| matches!(r, Ok(Timeout))),
+        ];
+
+        let _serial = prompt_test_guard();
+        for (request, answer, expected) in cases {
+            let OpenptyResult { master, slave } = openpty(None, None).expect("openpty");
+            // Hold the original slave open until both reports have been read.
+            // macOS may discard pending output when the last descriptor closes.
+            let tty = nix::unistd::dup(&slave).expect("duplicate slave");
+            let (tx, rx) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let mut terminal = BufReader::new(std::fs::File::from(master));
+                let mut blocked = Vec::new();
+                let mut clear = Vec::new();
+                // Answer only after seeing the complete status report.
+                terminal
+                    .read_until(b'\\', &mut blocked)
+                    .expect("read badge");
+                terminal.get_mut().write_all(answer).expect("answer prompt");
+                terminal.read_until(b'\\', &mut clear).expect("read clear");
+                tx.send((blocked, clear)).expect("report terminal output");
+            });
+
+            let timeout = if answer.is_empty() {
+                Duration::from_millis(200)
+            } else {
+                Duration::from_secs(5)
+            };
+            let result =
+                TerminalApproval::prompt(&request, Instant::now() + timeout, |prompt, deadline| {
+                    read_consent_line_from(tty.into(), prompt, Duration::ZERO, Some(deadline), true)
+                });
+            let (blocked, clear) = rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("both reports");
+            worker.join().expect("terminal worker");
+            assert!(blocked.ends_with(
+                b"\x1b]7501;state=blocked:kind=permission:app=nono:id=nono/approval\x1b\\"
+            ));
+            assert!(clear.ends_with(b"\x1b]7501;state=clear:id=nono/approval\x1b\\"));
+            assert!(
+                expected(&result),
+                "request {} with input b\"{}\" returned {result:?}",
+                request.request_id(),
+                answer.escape_ascii()
+            );
+        }
+    }
+
+    #[test]
     fn timed_out_terminal_attempt_finishes_before_another_prompt_starts() {
         let _serial = prompt_test_guard();
         use crate::terminal_prompt::read_consent_line_from;
@@ -695,6 +769,7 @@ mod tests {
                         prompt,
                         Duration::ZERO,
                         Some(deadline),
+                        true,
                     )
                 },
             );
@@ -728,6 +803,7 @@ mod tests {
                     prompt,
                     Duration::ZERO,
                     Some(deadline),
+                    true,
                 )
             },
         )

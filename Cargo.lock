@@ -2850,6 +2850,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nono-host"
+version = "0.83.0"
+dependencies = [
+ "base64 0.23.1",
+ "nono",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
 name = "nono-proxy"
 version = "0.83.0"
 dependencies = [

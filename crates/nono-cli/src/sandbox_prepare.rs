@@ -950,6 +950,13 @@ pub(crate) fn has_proxy_intent(args: &SandboxArgs, prepared: &PreparedSandbox) -
         || !prepared.allow_domain.is_empty()
         || prepared.upstream_proxy.is_some()
         || (!args.allow_net && !prepared.network_approval_backends.is_empty())
+        // Matches `ProxyLaunchOptions::is_active`: routes and OAuth capture
+        // only work through the proxy.
+        || !prepared.credential_routes.is_empty()
+        || prepared
+            .credential_providers
+            .values()
+            .any(|provider| !provider.token_endpoints.is_empty())
 }
 
 fn has_upstream_proxy(args: &SandboxArgs, prepared: &PreparedSandbox) -> bool {
@@ -3299,6 +3306,29 @@ mod tests {
             assert!(proxy.network_approval_defaults.is_none());
             assert!(!proxy.strict_filter);
         }
+    }
+
+    #[test]
+    fn oauth_capture_provider_alone_needs_the_proxy() {
+        let mut prepared = empty_prepared();
+        let args = SandboxArgs::default();
+        assert!(!has_proxy_intent(&args, &prepared));
+        let provider: profile::CredentialProviderDef = serde_json::from_value(serde_json::json!({
+            "type": "oauth_capture",
+            "token_endpoints": [{
+                "host": "https://auth.example.com",
+                "path": "/oauth/token",
+                "response_fields": [{ "path": "access_token" }]
+            }],
+            "api_hosts": ["https://api.example.com"]
+        }))
+        .expect("provider parses");
+        prepared
+            .credential_providers
+            .insert("example".to_string(), provider);
+        // `nono wrap` refuses whatever has proxy intent, so it cannot launch
+        // this profile with unrestricted networking and no capture.
+        assert!(has_proxy_intent(&args, &prepared));
     }
 
     #[test]

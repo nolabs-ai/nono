@@ -853,7 +853,7 @@ fn validate_no_proxy_route_conflicts(
         for route_host in route_hosts {
             if no_proxy_entry_matches_route(no_proxy_entry, route_host) {
                 return Err(ProxyError::Config(format!(
-                    "no_proxy entry '{no_proxy_entry}' conflicts with route upstream '{route_host}': configured route traffic must go through the proxy, not bypass it"
+                    "no_proxy entry '{no_proxy_entry}' conflicts with proxied upstream '{route_host}': credential route and OAuth capture traffic must go through the proxy, not bypass it"
                 )));
             }
         }
@@ -1306,7 +1306,18 @@ pub async fn start_with_network_approval(
         RouteStore::load_with_registry(&config.routes, config.secret_registry.as_ref()).await?
     };
     let route_hosts = route_store.route_upstream_hosts();
-    validate_no_proxy_route_conflicts(&config.no_proxy, &route_hosts)?;
+    let mut oauth_capture_store = OAuthCaptureStore::load_with_command_stores(
+        &config.oauth_capture,
+        config.oauth_capture_store_path.clone(),
+        config.oauth_capture_command_stores.clone(),
+    )?;
+    // Hosts whose traffic must reach the proxy: credential route upstreams and
+    // OAuth capture token hosts. A NO_PROXY bypass for a token host would send
+    // the token exchange around capture, whether or not the host is also on
+    // the domain allowlist.
+    let mut proxied_hosts = route_hosts.clone();
+    proxied_hosts.extend(oauth_capture_store.host_ports());
+    validate_no_proxy_route_conflicts(&config.no_proxy, &proxied_hosts)?;
 
     // Use the caller-supplied password if one was provided (the standalone
     // `nono proxy --pass` case), otherwise mint a fresh random session token.
@@ -1339,11 +1350,6 @@ pub async fn start_with_network_approval(
     } else {
         None
     };
-    let mut oauth_capture_store = OAuthCaptureStore::load_with_command_stores(
-        &config.oauth_capture,
-        config.oauth_capture_store_path.clone(),
-        config.oauth_capture_command_stores.clone(),
-    )?;
     oauth_capture_store.set_secret_registry(config.secret_registry.clone());
     oauth_capture_store.set_audit_log(audit_log.clone());
     let oauth_capture_store = Arc::new(oauth_capture_store);
@@ -1413,8 +1419,15 @@ pub async fn start_with_network_approval(
     let mut loaded_routes = credential_store.loaded_prefixes();
     loaded_routes.extend(route_store.spiffe_loaded_prefixes());
     let config_loopback_upstream = crate::route::config_has_loopback_proxy_route(&config.routes);
-    let managed_loopback_upstream =
-        route_store.has_managed_loopback_upstream() || config_loopback_upstream;
+    // A loopback OAuth token host must be captured like a loopback route
+    // upstream, so the default loopback NO_PROXY entries must not bypass it.
+    let capture_loopback_upstream = oauth_capture_store
+        .host_ports()
+        .iter()
+        .any(|host_port| crate::route::is_loopback_host_port(host_port));
+    let managed_loopback_upstream = route_store.has_managed_loopback_upstream()
+        || config_loopback_upstream
+        || capture_loopback_upstream;
     if config_loopback_upstream && !route_store.has_managed_loopback_upstream() {
         debug!(
             "NO_PROXY: clearing loopback via config route match ({} route(s))",
@@ -1483,7 +1496,7 @@ pub async fn start_with_network_approval(
                         format!("{}:443", h)
                     }
                 };
-                if no_proxy_entry_matches_any_route(&normalised, &route_hosts) {
+                if no_proxy_entry_matches_any_route(&normalised, &proxied_hosts) {
                     return None;
                 }
                 // Only bypass the proxy if the sandbox grants direct
@@ -1502,10 +1515,16 @@ pub async fn start_with_network_approval(
     };
 
     let profile_no_proxy_hosts = config.no_proxy.as_slice();
-    let no_proxy_hosts =
-        merge_no_proxy_hosts(&smart_no_proxy_hosts, profile_no_proxy_hosts, &route_hosts);
-    let canonical_no_proxy_hosts =
-        merge_canonical_no_proxy_hosts(&smart_no_proxy_hosts, profile_no_proxy_hosts, &route_hosts);
+    let no_proxy_hosts = merge_no_proxy_hosts(
+        &smart_no_proxy_hosts,
+        profile_no_proxy_hosts,
+        &proxied_hosts,
+    );
+    let canonical_no_proxy_hosts = merge_canonical_no_proxy_hosts(
+        &smart_no_proxy_hosts,
+        profile_no_proxy_hosts,
+        &proxied_hosts,
+    );
 
     if !no_proxy_hosts.is_empty() {
         debug!("NO_PROXY bypass hosts: {:?}", no_proxy_hosts);
@@ -5052,6 +5071,224 @@ mod tests {
         handle.shutdown();
     }
 
+    fn oauth_capture_test_config(origin: &str) -> crate::config::OAuthCaptureConfig {
+        crate::config::OAuthCaptureConfig {
+            provider: "test".to_string(),
+            token_endpoints: vec![crate::config::OAuthTokenEndpointConfig {
+                host: origin.to_string(),
+                path: "/oauth/token".to_string(),
+                response_fields: ["access_token", "refresh_token"]
+                    .into_iter()
+                    .map(|path| crate::config::OAuthTokenResponseFieldConfig {
+                        path: path.to_string(),
+                        kind: crate::config::OAuthTokenResponseFieldKind::Opaque,
+                        format: None,
+                    })
+                    .collect(),
+                request_body: crate::config::OAuthTokenRequestBodyFormat::Auto,
+                response_body: crate::config::OAuthTokenRequestBodyFormat::Auto,
+                request_nonce_fields: Vec::new(),
+                passthrough_paths: Vec::new(),
+            }],
+            admitted_consumers: Vec::new(),
+        }
+    }
+
+    /// A NO_PROXY entry covering a capture-only token host would let the
+    /// token exchange bypass capture, so startup refuses it even though the
+    /// host is on no allowlist.
+    #[tokio::test]
+    async fn test_no_proxy_rejects_capture_only_token_host() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        for entry in [".openai.com", "*.openai.com", ".auth.openai.com"] {
+            let message = start_config_error(ProxyConfig {
+                oauth_capture: vec![oauth_capture_test_config("https://auth.openai.com")],
+                no_proxy: vec![entry.to_string()],
+                intercept_ca_dir: Some(dir.path().to_path_buf()),
+                ..Default::default()
+            })
+            .await?;
+            assert!(
+                message.contains(&format!(
+                    "no_proxy entry '{entry}' conflicts with proxied upstream 'auth.openai.com:443'"
+                )),
+                "unexpected error for {entry}: {message}"
+            );
+        }
+        Ok(())
+    }
+
+    /// The whole sign-in path under a domain allowlist that does not list the
+    /// token host: the client's token exchange reaches the upstream through
+    /// interception and the client receives phantoms, never the real tokens.
+    #[test]
+    fn oauth_token_exchange_returns_phantoms_under_an_allowlist() {
+        use base64::Engine;
+        use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::{TcpListener, TcpStream};
+
+        let _lock = crate::test_env::ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let ca = Arc::new(EphemeralCa::generate().unwrap());
+        let upstream_ca = dir.path().join("upstream-ca.pem");
+        std::fs::write(&upstream_ca, ca.cert_pem()).unwrap();
+        // The proxy trusts upstreams through the platform's native roots,
+        // which honour SSL_CERT_FILE.
+        let _env = crate::test_env::EnvVarGuard::set_all(&[(
+            "SSL_CERT_FILE",
+            upstream_ca.to_str().unwrap(),
+        )]);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                let cache = Arc::new(CertCache::new(Arc::clone(&ca)));
+                let acceptor = tokio_rustls::TlsAcceptor::from(
+                    tls_intercept::acceptor::build_server_config(cache, false).unwrap(),
+                );
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let upstream_port = listener.local_addr().unwrap().port();
+                let upstream = tokio::spawn(async move {
+                    let (sock, _) = listener.accept().await.unwrap();
+                    let mut tls = acceptor.accept(sock).await.unwrap();
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        let mut byte = [0];
+                        tls.read_exact(&mut byte).await.unwrap();
+                        request.push(byte[0]);
+                        assert!(request.len() < 16384);
+                    }
+                    let head = String::from_utf8(request).unwrap();
+                    assert!(head.starts_with("POST /oauth/token HTTP/1.1\r\n"), "{head}");
+                    let length: usize = head
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length: ")
+                                .map(|value| value.trim().parse().unwrap())
+                        })
+                        .unwrap();
+                    let mut body = vec![0; length];
+                    tls.read_exact(&mut body).await.unwrap();
+                    let tokens = br#"{"access_token":"real-access-token","refresh_token":"real-refresh-token","token_type":"Bearer","expires_in":3600}"#;
+                    tls.write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            tokens.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                    tls.write_all(tokens).await.unwrap();
+                    tls.shutdown().await.unwrap();
+                });
+
+                let origin = format!("https://localhost:{upstream_port}");
+                let handle = start(ProxyConfig {
+                    allowed_hosts: vec!["example.com".to_string()],
+                    oauth_capture: vec![oauth_capture_test_config(&origin)],
+                    intercept_ca_dir: Some(dir.path().to_path_buf()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+
+                // A client following the environment must send the loopback
+                // token host to the proxy rather than bypass capture.
+                for (name, value) in handle.env_vars() {
+                    if name.eq_ignore_ascii_case("no_proxy") || name == "NONO_NO_PROXY" {
+                        for entry in value.split(',') {
+                            assert!(
+                                entry != "localhost" && entry != "127.0.0.1",
+                                "{name}={value} bypasses the loopback token host"
+                            );
+                        }
+                    }
+                }
+
+                let mut sock = TcpStream::connect(("127.0.0.1", handle.port))
+                    .await
+                    .unwrap();
+                let auth = base64::engine::general_purpose::STANDARD
+                    .encode(format!("nono:{}", handle.token.as_str()));
+                sock.write_all(
+                    format!(
+                        "CONNECT localhost:{upstream_port} HTTP/1.1\r\nHost: localhost:{upstream_port}\r\nProxy-Authorization: Basic {auth}\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+                let mut response = Vec::new();
+                while !response.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    sock.read_exact(&mut byte).await.unwrap();
+                    response.push(byte[0]);
+                    assert!(response.len() < 16384);
+                }
+                assert!(response.starts_with(b"HTTP/1.1 200"));
+
+                let bundle = std::fs::read(handle.intercept_ca_path().unwrap()).unwrap();
+                let mut roots = rustls::RootCertStore::empty();
+                for cert in CertificateDer::pem_slice_iter(&bundle) {
+                    roots.add(cert.unwrap()).unwrap();
+                }
+                let client = rustls::ClientConfig::builder_with_provider(Arc::new(
+                    rustls::crypto::ring::default_provider(),
+                ))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+                let mut tls = tokio_rustls::TlsConnector::from(Arc::new(client))
+                    .connect(ServerName::try_from("localhost").unwrap(), sock)
+                    .await
+                    .unwrap();
+                let body = br#"{"grant_type":"authorization_code","code":"test-code"}"#;
+                tls.write_all(
+                    format!(
+                        "POST /oauth/token HTTP/1.1\r\nHost: localhost:{upstream_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+                tls.write_all(body).await.unwrap();
+
+                let mut received = Vec::new();
+                let mut chunk = [0; 4096];
+                loop {
+                    match tls.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => received.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let received = String::from_utf8(received).unwrap();
+                assert!(received.starts_with("HTTP/1.1 200"), "{received}");
+                assert!(!received.contains("real-access-token"), "{received}");
+                assert!(!received.contains("real-refresh-token"), "{received}");
+                let json_start = received.find('{').unwrap();
+                let tokens: serde_json::Value =
+                    serde_json::from_str(&received[json_start..]).unwrap();
+                for field in ["access_token", "refresh_token"] {
+                    let value = tokens[field].as_str().unwrap();
+                    assert!(value.starts_with("nono_"), "{field} is not a phantom: {value}");
+                }
+
+                upstream.await.unwrap();
+                handle.shutdown();
+            })
+            .await
+            .unwrap();
+        });
+    }
+
     #[tokio::test]
     async fn test_oauth_capture_routes_activate_intercept() {
         let dir = tempfile::tempdir().unwrap();
@@ -6627,7 +6864,7 @@ mod tests {
         };
         let message = start_config_error(config).await?;
 
-        assert!(message.contains("no_proxy entry '*.openai.com' conflicts with route upstream"));
+        assert!(message.contains("no_proxy entry '*.openai.com' conflicts with proxied upstream"));
         assert!(message.contains("api.openai.com:443"));
         Ok(())
     }
@@ -6669,7 +6906,9 @@ mod tests {
         };
         let message = start_config_error(config).await?;
 
-        assert!(message.contains("no_proxy entry '0:0:0:0:0:0:0:1' conflicts with route upstream"));
+        assert!(
+            message.contains("no_proxy entry '0:0:0:0:0:0:0:1' conflicts with proxied upstream")
+        );
         assert!(message.contains("[::1]:8080"));
         Ok(())
     }
@@ -6712,7 +6951,7 @@ mod tests {
             ..Default::default()
         };
         let message = start_config_error(config).await?;
-        assert!(message.contains("no_proxy entry '*.example.net' conflicts with route upstream"));
+        assert!(message.contains("no_proxy entry '*.example.net' conflicts with proxied upstream"));
         assert!(message.contains("*.dev.example.net:443"));
         Ok(())
     }

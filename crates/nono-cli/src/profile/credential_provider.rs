@@ -33,6 +33,22 @@ pub struct CredentialProviderDef {
     /// Optional human-invoked lifecycle commands. These are not run by capture.
     #[serde(default)]
     pub helpers: Option<CredentialProviderHelpers>,
+    /// Whether the provider puts the session on a domain allowlist. Defaults
+    /// to true: capture only covers a token exchange that reaches the token
+    /// host through the proxy, and an open network lets the sandbox reach it
+    /// another way. Set false only when sign-in happens outside the sandbox,
+    /// so the sandbox holds nothing but phantoms; a sign-in started inside an
+    /// open sandbox is then not protected.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub narrow_network: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -597,9 +613,22 @@ mod tests {
                 store: None,
                 credential_store: None,
                 helpers: None,
+                narrow_network: true,
             },
         );
         profile
+    }
+
+    #[test]
+    fn local_https_token_origins_are_valid() {
+        // proxy_runtime's loopback grant checks rely on these being accepted.
+        for origin in ["https://localhost.:8443", "https://127.0.0.1:8443"] {
+            let mut profile = provider_with(None, None);
+            for provider in profile.credential_providers.values_mut() {
+                provider.token_endpoints[0].host = origin.to_string();
+            }
+            validate_credential_provider_entries(&profile).expect(origin);
+        }
     }
 
     #[test]

@@ -1,4 +1,4 @@
-#![cfg(unix)]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::os::unix::process::ExitStatusExt;
 use std::process::Command;

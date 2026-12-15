@@ -475,6 +475,15 @@ connection's (VM, session). The proxy serves exactly one VM, so it runs
 `--no-auth` on loopback. A domain allowlist is mandatory: without one, the
 host refuses to start the proxy.
 
+Because the proxy runs on the host, the loopback it would reach is the
+host's and not the guest's. It therefore refuses loopback and unspecified
+destinations, whether given as an address or reached by resolving a name,
+whatever the allowlist, routes or approvals say. It records each of its
+decisions in the VM's audit log. When it intercepts TLS, the host offers its
+CA certificate together with the names of the variables that should point at
+it, and the guest stores a copy that the sandboxed process can read but not
+change or replace.
+
 **The platform's egress gateway.** Where a platform already replaces a
 placeholder header with a secret at its egress gateway, nono does not need
 its own proxy for those credentials. Such a gateway typically replaces the
@@ -682,6 +691,8 @@ Cloud Hypervisor guest that others can repeat:
 - Audit events, recordings and terminal attach reach the platform through
   the host, and `nono remote connect` reattaches after suspend and resume.
 - Webhook approval backends called from the host, with the host's identity.
+- The host's proxy refuses loopback destinations, including names that
+  resolve to loopback, and each of its decisions reaches the VM's audit log.
 - Long suspensions (hours to days): guest clock jumps, decision expiry, and
   platform certificate lifetimes.
 - Cloning a running workload from a snapshot (forking) and reverting to an

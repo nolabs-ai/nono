@@ -5166,6 +5166,28 @@ pub fn expand_vars(path: &str, workdir: &Path) -> Result<PathBuf> {
     Ok(PathBuf::from(expanded))
 }
 
+/// Expand rollback exclusion patterns that start with `~` or `$` as
+/// [`expand_vars`] expands paths. These must expand to absolute paths; other
+/// patterns are returned unchanged.
+pub(crate) fn expand_rollback_patterns(patterns: &[String], workdir: &Path) -> Result<Vec<String>> {
+    patterns
+        .iter()
+        .map(|pattern| {
+            if !pattern.starts_with('~') && !pattern.starts_with('$') {
+                return Ok(pattern.clone());
+            }
+            let expanded = expand_vars(pattern, workdir)?;
+            if !expanded.is_absolute() {
+                return Err(NonoError::ConfigParse(format!(
+                    "rollback exclude pattern '{pattern}' must expand to an absolute path, got '{}'",
+                    expanded.display()
+                )));
+            }
+            Ok(expanded.to_string_lossy().into_owned())
+        })
+        .collect()
+}
+
 /// List available profiles (built-in + user)
 pub fn list_profiles() -> Vec<String> {
     let mut profiles = builtin::list_builtin();
@@ -5440,6 +5462,43 @@ mod tests {
 
         let expanded = expand_vars("$HOME/.config", &workdir).expect("valid env");
         assert_eq!(expanded, PathBuf::from("/home/user/.config"));
+    }
+
+    #[test]
+    fn rollback_patterns_expand_home_and_variables() {
+        let _guard = match crate::test_env::ENV_LOCK.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let _env = crate::test_env::EnvVarGuard::set_all(&[("HOME", "/home/user")]);
+
+        let workdir = PathBuf::from("/projects/myapp");
+        let patterns = [
+            "~/.cache",
+            "$HOME/Library/Caches",
+            "$WORKDIR/build",
+            "target",
+            "build/output",
+        ]
+        .map(String::from);
+        let expanded = expand_rollback_patterns(&patterns, &workdir).expect("valid env");
+        assert_eq!(
+            expanded,
+            [
+                "/home/user/.cache",
+                "/home/user/Library/Caches",
+                "/projects/myapp/build",
+                "target",
+                "build/output",
+            ]
+        );
+
+        for pattern in ["$UNKNOWN/cache", "~other/cache"] {
+            assert!(
+                expand_rollback_patterns(&[pattern.to_string()], &workdir).is_err(),
+                "accepted {pattern}"
+            );
+        }
     }
 
     #[test]

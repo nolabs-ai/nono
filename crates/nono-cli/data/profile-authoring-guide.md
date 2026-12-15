@@ -954,7 +954,7 @@ Map of application name to hook configuration:
 
 | Field              | Type            | Description |
 |--------------------|-----------------|-------------|
-| `exclude_patterns` | array of string | Path component patterns to exclude from snapshots. |
+| `exclude_patterns` | array of string | Patterns to exclude from snapshots. Plain names match path components; absolute paths, which may start with `~` or a variable such as `$HOME`, match the path and its descendants. |
 | `exclude_globs`    | array of string | Glob patterns for filename exclusion. |
 
 ### open_urls

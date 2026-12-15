@@ -8,7 +8,7 @@
 use crate::error::{NonoError, Result};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 /// Configuration for the exclusion filter.
 ///
@@ -18,9 +18,9 @@ use std::path::Path;
 pub struct ExclusionConfig {
     /// Whether to respect .gitignore files
     pub use_gitignore: bool,
-    /// Absolute patterns match the path and its descendants. Relative patterns
-    /// containing `/` match full-path substrings. Other patterns match exact
-    /// path components.
+    /// Absolute patterns match the path and its descendants, as given and with
+    /// symlinks resolved. Relative patterns containing `/` match full-path
+    /// substrings. Other patterns match exact path components.
     pub exclude_patterns: Vec<String>,
     /// Glob patterns to exclude. Each pattern is matched against the
     /// filename (last path component) using standard glob syntax
@@ -52,9 +52,9 @@ impl Default for ExclusionConfig {
 #[derive(Clone)]
 pub struct ExclusionFilter {
     gitignore: Option<Gitignore>,
-    exclude_patterns: Vec<String>,
+    exclude_patterns: Vec<PathPattern>,
     exclude_globs: Option<GlobSet>,
-    force_include: Vec<String>,
+    force_include: Vec<PathPattern>,
 }
 
 impl ExclusionFilter {
@@ -100,9 +100,17 @@ impl ExclusionFilter {
 
         Ok(Self {
             gitignore,
-            exclude_patterns: config.exclude_patterns,
+            exclude_patterns: config
+                .exclude_patterns
+                .into_iter()
+                .map(PathPattern::new)
+                .collect(),
             exclude_globs,
-            force_include: config.force_include,
+            force_include: config
+                .force_include
+                .into_iter()
+                .map(PathPattern::new)
+                .collect(),
         })
     }
 
@@ -152,19 +160,66 @@ impl ExclusionFilter {
     }
 }
 
-fn matches_patterns(patterns: &[String], path: &Path) -> bool {
-    patterns.iter().any(|pattern| {
-        let pattern_path = Path::new(pattern);
-        if pattern_path.is_absolute() {
-            path.starts_with(pattern_path)
-        } else if pattern.contains('/') {
-            path.to_string_lossy().contains(pattern.as_str())
-        } else {
-            path.components().any(|component| {
-                matches!(component, std::path::Component::Normal(name) if name.to_string_lossy() == *pattern)
-            })
+fn matches_patterns(patterns: &[PathPattern], path: &Path) -> bool {
+    patterns.iter().any(|pattern| pattern.matches(path))
+}
+
+/// An exclusion or force-include pattern, parsed when the filter is built.
+#[derive(Debug, Clone)]
+enum PathPattern {
+    /// Matches these paths and their descendants: the absolute path as given
+    /// and, when it differs, with symlinks resolved.
+    Absolute(Vec<PathBuf>),
+    /// Matches full-path substrings.
+    Substring(String),
+    /// Matches exact path components.
+    Component(String),
+}
+
+impl PathPattern {
+    fn new(pattern: String) -> Self {
+        let path = PathBuf::from(&pattern);
+        if !path.is_absolute() {
+            return if pattern.contains('/') {
+                Self::Substring(pattern)
+            } else {
+                Self::Component(pattern)
+            };
         }
-    })
+        // Snapshots walk resolved paths, so a path given through a symlink
+        // must match in its resolved form too.
+        let resolved = resolve_symlinks(&path).filter(|resolved| *resolved != path);
+        Self::Absolute(std::iter::once(path).chain(resolved).collect())
+    }
+
+    fn matches(&self, path: &Path) -> bool {
+        match self {
+            Self::Absolute(roots) => roots.iter().any(|root| path.starts_with(root)),
+            Self::Substring(pattern) => path.to_string_lossy().contains(pattern.as_str()),
+            Self::Component(pattern) => path.components().any(|component| {
+                matches!(component, Component::Normal(name) if name.to_string_lossy() == *pattern)
+            }),
+        }
+    }
+}
+
+/// Resolve symlinks in the longest existing prefix of `path` and append the
+/// rest unchanged, so a path that doesn't exist yet resolves too.
+fn resolve_symlinks(path: &Path) -> Option<PathBuf> {
+    let mut existing = path;
+    let mut missing = Vec::new();
+    loop {
+        if let Ok(resolved) = std::fs::canonicalize(existing) {
+            return Some(
+                missing
+                    .iter()
+                    .rev()
+                    .fold(resolved, |resolved, name| resolved.join(name)),
+            );
+        }
+        missing.push(existing.file_name()?);
+        existing = existing.parent()?;
+    }
 }
 
 #[cfg(test)]
@@ -305,6 +360,35 @@ mod tests {
         assert!(!filter.is_excluded(Path::new("/projects/target/output")));
         assert!(filter.is_excluded(Path::new("/projects/target-backup/output")));
         assert!(filter.is_excluded(Path::new("/archive/projects/target/output")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn absolute_patterns_match_through_symlinks() {
+        let dir = TempDir::new().expect("tempdir");
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(real.join("cache")).expect("create cache");
+        std::fs::create_dir_all(real.join("kept")).expect("create kept");
+        std::os::unix::fs::symlink(&real, dir.path().join("link")).expect("symlink");
+        let linked = dir.path().join("link");
+        let config = ExclusionConfig {
+            use_gitignore: false,
+            exclude_patterns: vec![
+                linked.join("cache").to_string_lossy().into_owned(),
+                linked.join("missing/folder").to_string_lossy().into_owned(),
+                "kept".to_string(),
+            ],
+            exclude_globs: Vec::new(),
+            force_include: vec![linked.join("kept").to_string_lossy().into_owned()],
+        };
+        let filter = ExclusionFilter::new(config, dir.path()).expect("filter");
+        let resolved = std::fs::canonicalize(&real).expect("canonicalize");
+
+        assert!(filter.is_excluded(&resolved.join("cache/file")));
+        assert!(filter.is_excluded(&linked.join("cache/file")));
+        assert!(filter.is_excluded(&resolved.join("missing/folder/file")));
+        assert!(!filter.is_excluded(&resolved.join("cache-old/file")));
+        assert!(!filter.is_excluded(&resolved.join("kept/file")));
     }
 
     #[test]

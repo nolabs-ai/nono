@@ -1111,7 +1111,7 @@ nono audit verify <session-id> --public-key-file ./audit-signing-key.pub
 
 #### `--rollback-exclude`
 
-Exclude from rollback snapshots. Repeatable. Values containing glob characters (`*`, `?`, `[`) match filenames. Absolute paths without glob characters match the named path and its descendants. Relative patterns containing `/` match full-path substrings. Plain names match exact path components. Sandbox permissions are unaffected.
+Exclude from rollback snapshots. Repeatable. Values containing glob characters (`*`, `?`, `[`) match filenames. Absolute paths without glob characters match the named path and its descendants, with symlinks resolved. Relative patterns containing `/` match full-path substrings. Plain names match exact path components. Sandbox permissions are unaffected.
 
 ```bash
 # Exclude a custom directory from rollback
@@ -1122,11 +1122,14 @@ nono run --rollback --rollback-exclude vendor --rollback-exclude .terraform -- t
 
 # Exclude log files from rollback (glob pattern)
 nono run --rollback --rollback-exclude "*.log" -- my-agent
+
+# Exclude a folder and everything under it
+nono run --rollback --rollback-exclude ~/.cache -- my-agent
 ```
 
 #### `--rollback-include`
 
-Force-include a directory in rollback snapshots that would otherwise be auto-excluded. Repeatable. Plain names match exact path components. Absolute paths match the named path and its descendants. Relative patterns containing `/` match full-path substrings.
+Force-include a directory in rollback snapshots that would otherwise be auto-excluded. Repeatable. Plain names match exact path components. Absolute paths match the named path and its descendants, with symlinks resolved. Relative patterns containing `/` match full-path substrings.
 
 ```bash
 # Include target/ in rollback (normally auto-excluded)

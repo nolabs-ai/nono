@@ -198,10 +198,10 @@ Profiles can customize rollback behavior:
 ```json
 {
   "rollback": {
-    "exclude_patterns": ["node_modules", ".next", "__pycache__", "target"],
+    "exclude_patterns": ["node_modules", ".next", "__pycache__", "target", "~/.cache"],
     "exclude_globs": ["*.tmp.[0-9]*.[0-9]*"]
   }
 }
 ```
 
-These exclusions are combined with gitignore patterns from the working directory.
+Plain names match path components anywhere. Absolute paths, which can start with `~` or a variable such as `$HOME` or `$WORKDIR`, match that path and everything under it. These exclusions are combined with gitignore patterns from the working directory.

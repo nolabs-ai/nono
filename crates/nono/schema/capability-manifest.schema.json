@@ -358,7 +358,7 @@
         "exclude_patterns": {
           "type": "array",
           "items": { "type": "string" },
-          "description": "Patterns to exclude from rollback snapshots. Matched against path components (exact match) or as substrings of the full path if they contain a slash."
+          "description": "Patterns to exclude from rollback snapshots. Absolute paths match the path and its descendants, with symlinks resolved; a leading `~` or variable such as `$HOME` or `$WORKDIR` is expanded first. Relative patterns containing a slash match full-path substrings. Other patterns match exact path components."
         },
         "exclude_globs": {
           "type": "array",

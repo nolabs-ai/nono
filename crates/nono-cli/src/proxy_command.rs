@@ -283,24 +283,24 @@ pub(crate) fn connection_info(started: &StartedProxy) -> Result<ConnectionInfo> 
 /// Write the proxy's connection details for the process that started it.
 fn write_connection_info(path: &std::path::Path, info: &ConnectionInfo) -> Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
 
     let json = serde_json::to_vec(info)
         .map_err(|e| NonoError::SandboxInit(format!("cannot encode connection info: {e}")))?;
-    // Write beside the target and rename, so a reader never sees a partial file.
-    let partial = path.with_extension("partial");
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&partial)
-        .and_then(|mut file| file.write_all(&json).map(|()| file))
-        .map_err(|e| NonoError::SandboxInit(format!("cannot write {}: {e}", partial.display())))?;
-    file.flush()
-        .and_then(|()| file.sync_all())
-        .and_then(|()| std::fs::rename(&partial, path))
-        .map_err(|e| NonoError::SandboxInit(format!("cannot write {}: {e}", path.display())))
+    let write_error =
+        |e: std::io::Error| NonoError::SandboxInit(format!("cannot write {}: {e}", path.display()));
+    // Write a fresh, randomly named owner-only file beside the target and
+    // rename it over the target, so a reader never sees a partial file and a
+    // planted file or symlink in a shared directory is never opened.
+    let dir = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => std::path::Path::new("."),
+    };
+    let mut file = tempfile::NamedTempFile::new_in(dir).map_err(write_error)?;
+    file.write_all(&json)
+        .and_then(|()| file.as_file().sync_all())
+        .map_err(write_error)?;
+    file.persist(path).map_err(|e| write_error(e.error))?;
+    Ok(())
 }
 
 /// The session CA from a trust bundle, which the proxy writes last, after
@@ -659,6 +659,32 @@ mod tests {
 
     use super::*;
     use crate::test_env::{ENV_LOCK, EnvVarGuard};
+
+    #[test]
+    fn connection_info_never_follows_a_planted_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("dir");
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "keep").expect("victim");
+        let path = dir.path().join("proxy.json");
+        std::os::unix::fs::symlink(&victim, path.with_extension("partial")).expect("symlink");
+
+        let info = ConnectionInfo {
+            port: 3128,
+            env: std::collections::BTreeMap::new(),
+            ca_pem: None,
+            ca_env: Vec::new(),
+        };
+        write_connection_info(&path, &info).expect("written");
+
+        assert_eq!(std::fs::read_to_string(&victim).expect("victim"), "keep");
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("info")).expect("json");
+        assert_eq!(written["port"], 3128);
+        let mode = std::fs::metadata(&path).expect("meta").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
     use clap::Parser;
 
     /// `ProxyArgs` fields bind to `NONO_*` env vars (e.g. `NONO_PROFILE`),

@@ -3780,7 +3780,7 @@ fn command_proxy_scopes(
     scopes
 }
 
-fn extend_provider_base_url_env_vars(
+pub(crate) fn extend_provider_base_url_env_vars(
     proxy: &ProxyLaunchOptions,
     port: u16,
     env_vars: &mut Vec<(String, String)>,
@@ -3852,7 +3852,7 @@ fn tool_sandbox_proxy_credential_env_vars(
 /// a warning rather than failing because TLS interception is opt-in: a
 /// missing directory just means CONNECTs to L7-bearing routes will get the
 /// usual 403, which is a coherent fallback rather than a hard error.
-fn prepare_intercept_ca_dir() -> Result<Option<PathBuf>> {
+pub(crate) fn prepare_intercept_ca_dir() -> Result<Option<PathBuf>> {
     let dir = match crate::session::ensure_sessions_dir() {
         Ok(base) => base,
         Err(e) => {

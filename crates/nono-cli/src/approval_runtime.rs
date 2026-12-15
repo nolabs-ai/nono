@@ -60,6 +60,21 @@ pub(crate) fn build_approval_registry(
     )
 }
 
+/// A registry with an entry for each backend the policy configures, built by
+/// `route`: with `nono run --host`, each sends its approvals to the host under
+/// its own name, so the host runs the backend the policy named.
+pub(crate) fn host_routed_registry(
+    backends: &BTreeMap<String, ApprovalBackendConfig>,
+    default_backend: Option<String>,
+    route: impl Fn(&str) -> std::sync::Arc<dyn nono::ApprovalBackend>,
+) -> nono_proxy::approval::ApprovalBackendRegistry {
+    let routed = backends
+        .keys()
+        .map(|name| (name.clone(), route(name)))
+        .collect();
+    nono_proxy::approval::ApprovalBackendRegistry::new(default_backend, routed)
+}
+
 /// Build an approval registry from a raw backend map and an optional default
 /// backend name. Shared by the `command_policies` path and the profile
 /// `security.approval_backends` path so both surfaces resolve backends through
@@ -1409,6 +1424,36 @@ mod tests {
             backends: Vec::new(),
             auth: None,
         }
+    }
+
+    #[test]
+    fn host_routed_registry_sends_every_named_backend_to_the_host() {
+        let backends = BTreeMap::from([
+            ("console".to_string(), webhook("https://console.example")),
+            ("slack".to_string(), webhook("https://slack.example")),
+        ]);
+        let registry = host_routed_registry(&backends, Some("console".to_string()), |name| {
+            let name: &'static str = if name == "console" {
+                "console"
+            } else {
+                "slack"
+            };
+            Arc::new(StaticBackend {
+                name,
+                decision: ApprovalDecision::Granted,
+            })
+        });
+
+        for (asked, routed) in [
+            (None, "console"),
+            (Some("console"), "console"),
+            (Some("slack"), "slack"),
+        ] {
+            let (_, backend) = registry.resolve(asked).unwrap();
+            assert_eq!(backend.backend_name(), routed);
+            assert!(backend.request_approval(&request()).unwrap().is_granted());
+        }
+        assert!(registry.resolve(Some("unconfigured")).is_err());
     }
 
     #[test]

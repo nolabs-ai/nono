@@ -1443,11 +1443,13 @@ pub async fn start_with_network_approval(
     } else {
         ProxyFilter::new(&config.allowed_hosts)
     }
-    .with_denied_hosts(&config.denied_hosts);
+    .with_denied_hosts(&config.denied_hosts)
+    .with_loopback_denied(config.deny_loopback_destinations);
     let mut route_allowed_hosts: Vec<String> = route_hosts.iter().cloned().collect();
     route_allowed_hosts.extend(oauth_capture_store.host_ports());
-    let route_filter =
-        ProxyFilter::new_strict(&route_allowed_hosts).with_denied_hosts(&config.denied_hosts);
+    let route_filter = ProxyFilter::new_strict(&route_allowed_hosts)
+        .with_denied_hosts(&config.denied_hosts)
+        .with_loopback_denied(config.deny_loopback_destinations);
 
     // Build bypass matcher from external proxy config (once, not per-request)
     let bypass_matcher = config

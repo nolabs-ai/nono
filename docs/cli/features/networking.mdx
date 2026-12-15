@@ -437,6 +437,7 @@ Static network and credential settings are loaded from `--profile` and extended/
 | `--trust-proxy-ca` | Add the proxy CA to the macOS user trust store (macOS only). |
 | `--proxy-ca-cert <PEM_FILE>` | Sign intercepted TLS with this existing CA certificate (PEM) instead of a fresh per-session CA. Requires `--proxy-ca-key`. Reads `NONO_PROXY_CA_CERT`. |
 | `--proxy-ca-key <PEM_FILE>` | PKCS#8 private key (PEM) for `--proxy-ca-cert`. Reads `NONO_PROXY_CA_KEY`. |
+| `--connection-info <FILE>` | Once listening, write the connection details a client needs to this file as JSON (mode 0600): `port`; `env`, holding proxy URLs, base URLs and placeholder credentials; `ca_pem`, the TLS-intercept CA certificate when interception is on; and `ca_env`, the variables that should point at a copy of that certificate. `env` leaves out the `ca_env` variables, because their values are paths on this host. For a host process that runs the proxy on behalf of a workload elsewhere. |
 
 ### Reusing a CA across runs
 

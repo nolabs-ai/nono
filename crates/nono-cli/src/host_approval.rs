@@ -115,13 +115,20 @@ impl HostApproval {
     }
 }
 
-impl ApprovalBackend for HostApproval {
-    fn request_approval(&self, request: &ApprovalRequest) -> Result<ApprovalDecision> {
+impl HostApproval {
+    /// Ask the host to decide `request` with the policy's backend `backend`,
+    /// or with the backend the host's policy picks when `None`.
+    pub(crate) fn request_with_backend(
+        &self,
+        backend: Option<&str>,
+        request: &ApprovalRequest,
+    ) -> Result<ApprovalDecision> {
         let request_id = request.request_id().to_string();
         let message = GuestMessage::ApprovalRequest(Box::new(RemoteApprovalRequest {
             version: REMOTE_PROTOCOL_VERSION,
             session: self.session.clone(),
             policy_version: Some(self.policy_version.clone()),
+            backend: backend.map(str::to_owned),
             request: request.clone(),
         }));
         let deadline = Instant::now() + self.timeout;
@@ -183,6 +190,12 @@ impl ApprovalBackend for HostApproval {
             }
         }
     }
+}
+
+impl ApprovalBackend for HostApproval {
+    fn request_approval(&self, request: &ApprovalRequest) -> Result<ApprovalDecision> {
+        self.request_with_backend(None, request)
+    }
 
     fn backend_name(&self) -> &str {
         "host"
@@ -190,6 +203,36 @@ impl ApprovalBackend for HostApproval {
 
     fn approval_timeout(&self) -> Option<Duration> {
         Some(self.timeout)
+    }
+}
+
+/// The host's backend under the name of one of the policy's backends, so the
+/// host runs the backend the policy names.
+pub(crate) struct NamedHostApproval {
+    host: std::sync::Arc<HostApproval>,
+    name: String,
+}
+
+impl NamedHostApproval {
+    pub(crate) fn new(host: std::sync::Arc<HostApproval>, name: &str) -> Self {
+        Self {
+            host,
+            name: name.to_owned(),
+        }
+    }
+}
+
+impl ApprovalBackend for NamedHostApproval {
+    fn request_approval(&self, request: &ApprovalRequest) -> Result<ApprovalDecision> {
+        self.host.request_with_backend(Some(&self.name), request)
+    }
+
+    fn backend_name(&self) -> &str {
+        &self.name
+    }
+
+    fn approval_timeout(&self) -> Option<Duration> {
+        self.host.approval_timeout()
     }
 }
 
@@ -210,6 +253,7 @@ mod tests {
             address: HostAddress { cid: 2, port: 1 },
             session: Some("s1".to_string()),
             policy_version: "sha256:abc".to_string(),
+            egress: None,
         }
     }
 

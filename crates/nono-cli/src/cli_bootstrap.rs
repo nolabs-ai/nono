@@ -132,6 +132,9 @@ fn cli_verbosity(cli: &Cli) -> u8 {
         Commands::Wrap(args) => args.sandbox.verbose,
         Commands::Setup(args) => args.verbose,
         Commands::Proxy(args) => args.verbose,
+        Commands::Host(args) => match &args.command {
+            crate::cli::HostCommands::Serve(args) => args.verbose,
+        },
         Commands::Why(_)
         | Commands::Rollback(_)
         | Commands::Trust(_)

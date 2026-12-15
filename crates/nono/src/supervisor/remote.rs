@@ -106,6 +106,10 @@ pub struct RemoteApprovalRequest {
     /// (version 3 and later).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_version: Option<String>,
+    /// The approval backend the session's policy names for this request, if
+    /// it names one. The host runs that backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
     /// The approval request, exactly as the guest supervisor built it.
     pub request: ApprovalRequest,
 }
@@ -245,6 +249,51 @@ pub struct RemotePolicyResponse {
     /// The bundle, or absent when the guest already holds it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle: Option<RemoteBundleHeader>,
+    /// A credential proxy the host runs for this session. When present the
+    /// guest starts no proxy of its own: it bridges the sandboxed process's
+    /// proxy traffic to the host, which holds the credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress: Option<RemoteEgress>,
+}
+
+/// A credential proxy the host runs for one session.
+///
+/// The host's proxy listens on its own loopback. The guest listens on a local
+/// port of its own and forwards each connection to the host's vsock `port`,
+/// opening it with a [`RemoteEgressHello`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteEgress {
+    /// The host vsock port that accepts bridged connections.
+    pub port: u32,
+    /// The loopback port the host's proxy listens on. Every
+    /// `127.0.0.1:<proxy_port>` in `env` names the proxy; the guest replaces
+    /// it with its own bridge address.
+    pub proxy_port: u16,
+    /// Environment for the sandboxed process: proxy URLs, base URLs and
+    /// placeholder credentials. Never a real credential.
+    pub env: BTreeMap<String, String>,
+    /// The CA certificate, as PEM, the host's proxy signs intercepted TLS
+    /// with. The guest gives it to the sandboxed process as its trust bundle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_pem: Option<String>,
+    /// Variables the proxy points at its CA file, beyond the common trust
+    /// variables, such as a client's own CA setting. Their values would be
+    /// host paths, so `env` leaves them out and the guest points them at its
+    /// copy of `ca_pem`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ca_env: Vec<String>,
+}
+
+/// The first frame on a bridged egress connection, before the proxied bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteEgressHello {
+    /// Protocol version the guest speaks.
+    pub version: u32,
+    /// The session the connection belongs to, as in [`RemotePolicyRequest`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
 }
 
 impl RemotePolicyResponse {
@@ -504,7 +553,7 @@ pub enum GuestMessage {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HostMessage {
     /// The policy to enforce.
-    PolicyResponse(RemotePolicyResponse),
+    PolicyResponse(Box<RemotePolicyResponse>),
     /// Part of a bundle file, after a [`RemotePolicyResponse`] with a bundle.
     BundleChunk(RemoteBundleChunk),
     /// A decision.
@@ -560,7 +609,12 @@ pub fn decode_guest_message(payload: &[u8]) -> Result<IncomingGuestMessage> {
     Ok(IncomingGuestMessage::Legacy(Box::new(request)))
 }
 
-fn check_tagged_version(version: u32) -> Result<()> {
+/// Check that a tagged message's `version` is one this build speaks.
+///
+/// # Errors
+///
+/// Returns an error if the version is outside the supported range.
+pub fn check_tagged_version(version: u32) -> Result<()> {
     if (TAGGED_PROTOCOL_VERSION..=REMOTE_PROTOCOL_VERSION).contains(&version) {
         Ok(())
     } else {
@@ -675,6 +729,7 @@ mod tests {
             version,
             session: None,
             policy_version: None,
+            backend: None,
             request: capability_request("seccomp-1"),
         }
     }
@@ -745,6 +800,7 @@ mod tests {
                 version: 3,
                 session: Some("s1".to_string()),
                 policy_version: Some(content_digest_of(b"{}")),
+                backend: None,
                 request: capability_request("seccomp-2"),
             })),
             GuestMessage::Ack(RemoteApprovalAck {
@@ -850,10 +906,11 @@ mod tests {
         let files = sample_files();
         let (assignment, header) = bundle(&files);
         let mut buf = Vec::new();
-        let response = HostMessage::PolicyResponse(RemotePolicyResponse {
+        let response = HostMessage::PolicyResponse(Box::new(RemotePolicyResponse {
             assignment: assignment.clone(),
             bundle: Some(header),
-        });
+            egress: None,
+        }));
         write_message(&mut buf, &response, MAX_POLICY_MESSAGE_SIZE).expect("encode");
         for chunk in bundle_chunks(&files) {
             write_message(
@@ -970,6 +1027,7 @@ mod tests {
         let response = RemotePolicyResponse {
             assignment: assignment.clone(),
             bundle: None,
+            egress: None,
         };
         assert!(
             response

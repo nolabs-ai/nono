@@ -47,6 +47,9 @@ async fn lookup(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
 #[derive(Debug, Clone)]
 pub struct ProxyFilter {
     inner: HostFilter,
+    /// Refuse loopback and unspecified destinations, for a proxy that runs on
+    /// a different machine from its client.
+    deny_loopback: bool,
 }
 
 impl ProxyFilter {
@@ -55,6 +58,7 @@ impl ProxyFilter {
     pub fn new(allowed_hosts: &[String]) -> Self {
         Self {
             inner: HostFilter::new(allowed_hosts),
+            deny_loopback: false,
         }
     }
 
@@ -63,6 +67,7 @@ impl ProxyFilter {
     pub fn new_strict(allowed_hosts: &[String]) -> Self {
         Self {
             inner: HostFilter::new_strict(allowed_hosts),
+            deny_loopback: false,
         }
     }
 
@@ -71,6 +76,7 @@ impl ProxyFilter {
     pub fn allow_all() -> Self {
         Self {
             inner: HostFilter::allow_all(),
+            deny_loopback: false,
         }
     }
 
@@ -84,6 +90,19 @@ impl ProxyFilter {
         }
         Self {
             inner: self.inner.with_denied_hosts(denied),
+            ..self
+        }
+    }
+
+    /// Also refuse loopback and unspecified destinations, by IP literal and
+    /// by resolved address. For a proxy that serves a client on another
+    /// machine, such as a microVM guest, where this machine's loopback
+    /// services are not the client's own.
+    #[must_use]
+    pub fn with_loopback_denied(self, deny: bool) -> Self {
+        Self {
+            deny_loopback: deny,
+            ..self
         }
     }
 
@@ -101,7 +120,8 @@ impl ProxyFilter {
     /// instead of re-resolving the hostname, eliminating the DNS rebinding
     /// TOCTOU window.
     pub async fn check_host(&self, host: &str, port: u16) -> Result<CheckResult> {
-        let pre_check = proxy_metadata_filter_result(host, &[])
+        let pre_check = self
+            .guard(host, &[])
             .unwrap_or_else(|| self.check_host_result(host, port, &[]));
 
         if !pre_check.is_allowed() {
@@ -120,7 +140,8 @@ impl ProxyFilter {
         };
 
         let resolved_ips: Vec<IpAddr> = resolved.iter().map(|a| a.ip()).collect();
-        let result = proxy_metadata_filter_result(host, &resolved_ips)
+        let result = self
+            .guard(host, &resolved_ips)
             .unwrap_or_else(|| self.check_host_result(host, port, &resolved_ips));
 
         // Only return resolved addrs on allow to prevent misuse
@@ -154,7 +175,7 @@ impl ProxyFilter {
     pub async fn resolve_approved_host(&self, host: &str, port: u16) -> Result<CheckResult> {
         // Guard the hostname literal itself before any lookup (defense in depth;
         // the CONNECT pre-check already did this, but keep the method total).
-        if let Some(deny) = proxy_metadata_filter_result(host, &[]) {
+        if let Some(deny) = self.guard(host, &[]) {
             return Ok(CheckResult {
                 result: deny,
                 resolved_addrs: Vec::new(),
@@ -193,7 +214,7 @@ impl ProxyFilter {
     /// Check a host with pre-resolved IPs (no DNS lookup).
     #[must_use]
     pub fn check_host_with_ips(&self, host: &str, resolved_ips: &[IpAddr]) -> FilterResult {
-        proxy_metadata_filter_result(host, resolved_ips)
+        self.guard(host, resolved_ips)
             .unwrap_or_else(|| self.inner.check_host(host, resolved_ips))
     }
 
@@ -224,6 +245,24 @@ impl ProxyFilter {
         }
 
         self.inner.check_host(&host_port, resolved_ips)
+    }
+
+    /// The denials no allowlist entry or approval overrides: cloud metadata
+    /// and, when enabled, loopback.
+    fn guard(&self, host: &str, resolved_ips: &[IpAddr]) -> Option<FilterResult> {
+        proxy_metadata_filter_result(host, resolved_ips).or_else(|| {
+            let local = |ip: &IpAddr| {
+                let ip = ip.to_canonical();
+                ip.is_loopback() || ip.is_unspecified()
+            };
+            let host_local = parse_host_ip_literal(host).is_some_and(|ip| local(&ip))
+                || HostFilter::normalize_authority_host(host).eq_ignore_ascii_case("localhost");
+            (self.deny_loopback && (host_local || resolved_ips.iter().any(local))).then(|| {
+                FilterResult::DenyHost {
+                    host: host.to_string(),
+                }
+            })
+        })
     }
 
     /// Number of allowed hosts configured.
@@ -282,6 +321,53 @@ mod tests {
         let result = filter.check_host_result("metadata.google.internal", 443, &public_ip);
         assert!(!result.is_allowed());
         assert!(matches!(result, FilterResult::DenyHost { .. }));
+    }
+
+    #[test]
+    fn loopback_is_refused_only_when_denied() {
+        let loopback = [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        ];
+        let open = ProxyFilter::allow_all();
+        let remote = ProxyFilter::allow_all().with_loopback_denied(true);
+        for ip in loopback {
+            assert!(
+                open.check_host_with_ips("app.example.com", &[ip])
+                    .is_allowed()
+            );
+            assert!(
+                !remote
+                    .check_host_with_ips("app.example.com", &[ip])
+                    .is_allowed(),
+                "{ip} resolved from an allowed name"
+            );
+        }
+        for literal in ["127.0.0.1", "[::1]", "localhost", "LOCALHOST."] {
+            assert!(
+                !remote.check_host_with_ips(literal, &[]).is_allowed(),
+                "{literal}"
+            );
+        }
+        let public = [IpAddr::V4(Ipv4Addr::new(104, 18, 7, 96))];
+        assert!(
+            remote
+                .check_host_with_ips("app.example.com", &public)
+                .is_allowed()
+        );
+    }
+
+    #[tokio::test]
+    async fn approval_cannot_reach_a_denied_loopback() {
+        let remote = ProxyFilter::new_strict(&[]).with_loopback_denied(true);
+        let check = remote
+            .resolve_approved_host("localhost", 8080)
+            .await
+            .expect("check");
+        assert!(!check.result.is_allowed());
+        assert!(check.resolved_addrs.is_empty());
     }
 
     #[test]

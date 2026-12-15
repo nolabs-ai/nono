@@ -14,7 +14,7 @@ use crate::profile::bundle::ManagedProfile;
 use nono::supervisor::remote::{
     BundleReceiver, GuestMessage, HostMessage, LaunchInputSource, MAX_DECISION_MESSAGE_SIZE,
     MAX_POLICY_MESSAGE_SIZE, REMOTE_PROTOCOL_VERSION, ReceivedBundle, RemoteAssignment,
-    RemotePolicyRequest, read_message, write_message,
+    RemoteEgress, RemotePolicyRequest, read_message, write_message,
 };
 use nono::{NonoError, Result};
 use std::io::{Read, Write};
@@ -44,6 +44,8 @@ pub(crate) struct HostSession {
     pub session: Option<String>,
     /// The content digest of the bundle the host served.
     pub policy_version: String,
+    /// The credential proxy the host runs for this session, if it offered one.
+    pub egress: Option<RemoteEgress>,
 }
 
 /// Parse `vsock://<cid>:<port>`.
@@ -108,6 +110,7 @@ fn prepare_from_host(
         address,
         session,
         policy_version: served.assignment.content_digest.clone(),
+        egress: served.egress.clone(),
     });
     args.managed_profile = Some(managed);
     args.policy_session = Some(policy_session);
@@ -119,6 +122,7 @@ fn prepare_from_host(
 pub(crate) struct ServedPolicy {
     pub assignment: RemoteAssignment,
     pub bundle: ReceivedBundle,
+    pub egress: Option<RemoteEgress>,
 }
 
 /// Ask the host for this session's policy and receive its bundle.
@@ -164,6 +168,7 @@ pub(crate) fn fetch_policy<S: Read + Write>(
     Ok(ServedPolicy {
         assignment: response.assignment,
         bundle: receiver.finish()?,
+        egress: response.egress,
     })
 }
 
@@ -218,22 +223,21 @@ pub(crate) fn load_served(
     Ok((managed, session))
 }
 
-/// Refuse approvals a `--host` session cannot send to the host yet.
+/// Refuse approvals a `--host` session cannot send to the host.
 ///
-/// File and capability approvals go to the host. Network, endpoint and command
-/// approvals would still run in the guest, so a served policy that configures
-/// them refuses the session rather than deciding anything locally.
+/// File, capability and command approvals go to the host. Network and
+/// endpoint approvals run in the host's credential proxy when the host offers
+/// one. Without a host proxy they would run in the guest, so a served policy
+/// that configures them refuses the session rather than deciding anything
+/// locally.
 pub(crate) fn validate_host_approvals(
     prepared: &crate::sandbox_prepare::PreparedSandbox,
+    host: &HostSession,
 ) -> Result<()> {
-    let command_approvals = prepared
-        .command_policies
-        .as_ref()
-        .is_some_and(|policies| !policies.approval_backends.is_empty());
-    if command_approvals || !prepared.network_approval_backends.is_empty() {
+    if host.egress.is_none() && !prepared.network_approval_backends.is_empty() {
         return Err(NonoError::ConfigParse(
-            "the host's policy configures network or command approval backends, \
-             which --host does not support yet; only file approvals can be sent to the host"
+            "the host's policy configures network approval backends but the host runs \
+             no credential proxy to evaluate them"
                 .to_string(),
         ));
     }
@@ -324,7 +328,7 @@ mod tests {
             let header_sent = served.response.bundle.is_some();
             write_message(
                 &mut host,
-                &HostMessage::PolicyResponse(served.response),
+                &HostMessage::PolicyResponse(Box::new(served.response)),
                 MAX_POLICY_MESSAGE_SIZE,
             )
             .expect("response");
@@ -377,6 +381,7 @@ mod tests {
                     manifest: STANDARD.encode(&manifest),
                     signature: None,
                 }),
+                egress: None,
             },
             files,
         }
@@ -427,6 +432,7 @@ mod tests {
                         },
                     }),
                 }),
+                egress: None,
             },
             files,
         }

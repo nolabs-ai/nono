@@ -419,8 +419,8 @@ pub(crate) fn prepare_run_launch_plan(
     }
 
     let mut prepared = prepare_sandbox(&args, silent)?;
-    if args.host.is_some() {
-        crate::host_client::validate_host_approvals(&prepared)?;
+    if let Some(host) = &args.host {
+        crate::host_client::validate_host_approvals(&prepared, host)?;
     }
     validate_proxy_conflicts(&args, &prepared)?;
     validate_rollback_destination(run_args.rollback_dest.as_ref(), &prepared)?;

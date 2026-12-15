@@ -24,8 +24,60 @@ use colored::Colorize;
 use nono::{NonoError, Result};
 use tracing::info;
 
+/// A standalone proxy that is listening.
+pub(crate) struct StartedProxy {
+    /// Drives the proxy; dropping it stops the proxy.
+    pub(crate) runtime: tokio::runtime::Runtime,
+    pub(crate) handle: nono_proxy::server::ProxyHandle,
+    pub(crate) config: nono_proxy::config::ProxyConfig,
+    pub(crate) launch: ProxyLaunchOptions,
+    network_approval_name: Option<String>,
+}
+
 /// Run the standalone proxy server until Ctrl-C.
 pub(crate) fn run_proxy(args: ProxyArgs, silent: bool) -> Result<()> {
+    let started = start_proxy(&args)?;
+    if let Some(path) = &args.connection_info {
+        write_connection_info(path, &connection_info(&started)?)?;
+    }
+
+    print_connection_info(
+        &started.handle,
+        &started.config,
+        args.no_auth,
+        started.network_approval_name.as_deref(),
+        silent,
+    );
+
+    // Block the foreground until the user interrupts, then shut down cleanly.
+    started.runtime.block_on(async {
+        if let Err(e) = tokio::signal::ctrl_c().await {
+            tracing::warn!("failed to listen for Ctrl-C: {}; shutting down", e);
+        }
+    });
+
+    if !silent {
+        eprintln!("\n  [nono] Shutting down proxy...");
+    }
+    started.handle.shutdown();
+    info!("Proxy server stopped");
+    Ok(())
+}
+
+/// Build and start the standalone proxy `args` describe.
+pub(crate) fn start_proxy(args: &ProxyArgs) -> Result<StartedProxy> {
+    start_proxy_for(args, false)
+}
+
+/// Start the proxy for a client on another machine, such as a microVM guest
+/// whose host runs it. It refuses loopback destinations, which are this
+/// machine's and not the client's, and keeps its network audit events for the
+/// caller to record through an audit sink.
+pub(crate) fn start_remote_client_proxy(args: &ProxyArgs) -> Result<StartedProxy> {
+    start_proxy_for(args, true)
+}
+
+fn start_proxy_for(args: &ProxyArgs, remote_client: bool) -> Result<StartedProxy> {
     // Fail secure: an open proxy (`--no-auth`) must stay on loopback so other
     // hosts can't reach it. Refuse a non-loopback bind without auth.
     if args.no_auth && !args.listen.is_loopback() {
@@ -36,7 +88,7 @@ pub(crate) fn run_proxy(args: ProxyArgs, silent: bool) -> Result<()> {
         )));
     }
 
-    let proxy = build_launch_options(&args)?;
+    let proxy = build_launch_options(args)?;
     let mut proxy_config = build_proxy_config_from_flags(&proxy)?;
     crate::proxy_runtime::oauth_store::configure(
         &mut proxy_config,
@@ -59,10 +111,11 @@ pub(crate) fn run_proxy(args: ProxyArgs, silent: bool) -> Result<()> {
     // The sandboxed paths keep the built-in default.
     proxy_config.max_connections = args.max_connections;
 
-    // Standalone mode has no rollback consumer for audit events, so disable
-    // the audit buffer entirely. Without this, the 4096-event buffer fills up
-    // and logs "audit buffer full" on every request.
-    proxy_config.enable_network_audit = false;
+    // Standalone mode has no rollback consumer for audit events, so the audit
+    // buffer stays off unless a caller records them. Without a consumer the
+    // 4096-event buffer fills up and logs "audit buffer full" on every request.
+    proxy_config.enable_network_audit = remote_client;
+    proxy_config.deny_loopback_destinations = remote_client;
 
     // An explicit `--pass` pins the proxy credential to a caller-chosen value
     // instead of a random per-session token. Reject a blank password so it
@@ -170,27 +223,94 @@ pub(crate) fn run_proxy(args: ProxyArgs, silent: bool) -> Result<()> {
         })
         .map_err(|e| NonoError::SandboxInit(format!("Failed to start proxy: {}", e)))?;
 
-    print_connection_info(
-        &handle,
-        &proxy_config,
-        args.no_auth,
-        network_approval_name.as_deref(),
-        silent,
-    );
+    Ok(StartedProxy {
+        runtime: rt,
+        handle,
+        config: proxy_config,
+        launch: proxy,
+        network_approval_name,
+    })
+}
 
-    // Block the foreground until the user interrupts, then shut down cleanly.
-    rt.block_on(async {
-        if let Err(e) = tokio::signal::ctrl_c().await {
-            tracing::warn!("failed to listen for Ctrl-C: {}; shutting down", e);
-        }
-    });
+/// What a client of a standalone proxy needs: `--connection-info` writes it.
+#[derive(serde::Serialize)]
+pub(crate) struct ConnectionInfo {
+    pub(crate) port: u16,
+    /// Proxy URLs, base URLs and placeholder credentials for a client.
+    pub(crate) env: std::collections::BTreeMap<String, String>,
+    /// The CA certificate intercepted TLS is signed with, as PEM.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) ca_pem: Option<String>,
+    /// Variables the proxy points at its trust bundle file, left out of `env`
+    /// so a client elsewhere can point them at its own copy of `ca_pem`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) ca_env: Vec<String>,
+}
 
-    if !silent {
-        eprintln!("\n  [nono] Shutting down proxy...");
-    }
-    handle.shutdown();
-    info!("Proxy server stopped");
-    Ok(())
+/// The connection details of a started proxy.
+pub(crate) fn connection_info(started: &StartedProxy) -> Result<ConnectionInfo> {
+    let (handle, config, proxy) = (&started.handle, &started.config, &started.launch);
+    let mut env: Vec<(String, String)> = handle.env_vars();
+    env.extend(handle.credential_env_vars(config));
+    crate::proxy_runtime::extend_provider_base_url_env_vars(proxy, handle.port, &mut env);
+    let ca_pem = handle
+        .intercept_ca_path()
+        .map(|bundle| {
+            std::fs::read_to_string(bundle)
+                .map_err(|e| {
+                    NonoError::SandboxInit(format!(
+                        "cannot read the proxy's trust bundle {}: {e}",
+                        bundle.display()
+                    ))
+                })
+                .and_then(|pem| session_ca(&pem))
+        })
+        .transpose()?;
+    let bundle = handle
+        .intercept_ca_path()
+        .map(|path| path.display().to_string());
+    let (ca_env, env): (Vec<_>, Vec<_>) = env
+        .into_iter()
+        .partition(|(_, value)| bundle.as_deref() == Some(value.as_str()));
+    Ok(ConnectionInfo {
+        port: handle.port,
+        env: env.into_iter().collect(),
+        ca_pem,
+        ca_env: ca_env.into_iter().map(|(name, _)| name).collect(),
+    })
+}
+
+/// Write the proxy's connection details for the process that started it.
+fn write_connection_info(path: &std::path::Path, info: &ConnectionInfo) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let json = serde_json::to_vec(info)
+        .map_err(|e| NonoError::SandboxInit(format!("cannot encode connection info: {e}")))?;
+    // Write beside the target and rename, so a reader never sees a partial file.
+    let partial = path.with_extension("partial");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&partial)
+        .and_then(|mut file| file.write_all(&json).map(|()| file))
+        .map_err(|e| NonoError::SandboxInit(format!("cannot write {}: {e}", partial.display())))?;
+    file.flush()
+        .and_then(|()| file.sync_all())
+        .and_then(|()| std::fs::rename(&partial, path))
+        .map_err(|e| NonoError::SandboxInit(format!("cannot write {}: {e}", path.display())))
+}
+
+/// The session CA from a trust bundle, which the proxy writes last, after
+/// any inherited and system roots.
+fn session_ca(bundle: &str) -> Result<String> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    let start = bundle
+        .rfind(BEGIN)
+        .ok_or_else(|| NonoError::SandboxInit("the proxy's trust bundle has no CA".to_string()))?;
+    Ok(bundle[start..].trim_end().to_string() + "\n")
 }
 
 /// Load a caller-supplied CA from a cert PEM file and a PKCS#8 key PEM file
@@ -527,6 +647,16 @@ fn print_connection_info(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn session_ca_is_the_last_certificate_in_the_bundle() {
+        let bundle = "-----BEGIN CERTIFICATE-----\nROOT\n-----END CERTIFICATE-----\n\
+                      -----BEGIN CERTIFICATE-----\nSESSION\n-----END CERTIFICATE-----\n";
+        assert_eq!(
+            super::session_ca(bundle).expect("ca"),
+            "-----BEGIN CERTIFICATE-----\nSESSION\n-----END CERTIFICATE-----\n"
+        );
+    }
+
     use super::*;
     use crate::test_env::{ENV_LOCK, EnvVarGuard};
     use clap::Parser;

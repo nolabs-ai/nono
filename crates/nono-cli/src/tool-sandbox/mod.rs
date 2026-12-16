@@ -122,6 +122,10 @@ pub(crate) struct ToolSandboxPrepare<'a> {
     /// the agent (`nono run --host`).
     #[cfg(target_os = "linux")]
     pub(crate) deny_vsock: bool,
+    /// The host's approval backend (`nono run --host`). When set, every
+    /// command approval goes to the host, whichever backend the policy names.
+    #[cfg(target_os = "linux")]
+    pub(crate) host_approval: Option<std::sync::Arc<crate::host_approval::HostApproval>>,
 }
 
 /// Stable identity for the proxy enforcing one effective command sandbox.

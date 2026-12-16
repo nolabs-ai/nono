@@ -53,6 +53,9 @@ fn dispatch_command(
         Commands::Proxy(args) => run_command_with_update(update_handle, silent, || {
             proxy_command::run_proxy(*args, silent)
         }),
+        Commands::Host(args) => match args.command {
+            crate::cli::HostCommands::Serve(args) => run_host_serve(*args),
+        },
         Commands::Setup(args) => {
             run_command_with_banner_and_update(update_handle, silent, || run_setup(args))
         }
@@ -182,4 +185,16 @@ fn run_or_detach(mut args: RunArgs, silent: bool) -> Result<()> {
 fn run_setup(args: SetupArgs) -> Result<()> {
     let runner = setup::SetupRunner::new(&args);
     runner.run()
+}
+
+#[cfg(target_os = "linux")]
+fn run_host_serve(args: crate::cli::HostServeArgs) -> Result<()> {
+    crate::host_serve::run_host_serve(args)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_host_serve(_args: crate::cli::HostServeArgs) -> Result<()> {
+    Err(nono::NonoError::UnsupportedPlatform(
+        "nono host serve is only supported on Linux".to_string(),
+    ))
 }

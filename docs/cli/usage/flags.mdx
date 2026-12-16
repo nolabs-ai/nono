@@ -931,6 +931,28 @@ Without this flag, the proxy uses HTTP/1.1 with keep-alive connection pooling. T
 
 See [Networking — HTTP/2 Support](/cli/features/networking#http2-support---allow-http2) for details on connection pooling and profile configuration.
 
+### Host Supervisor Options
+
+These flags run a session under a host supervisor ([NEP-0007](https://github.com/nolabs-ai/nono/blob/main/neps/0007-remote-supervisor-decisions-over-vsock.md)), for an agent inside a microVM. The guest still enforces the sandbox. The host serves the policy and decides the approvals, and when its policy proxies network access it also runs the credential proxy. The guest then routes the session's proxied traffic to that proxy over vsock, so credentials stay on the host and the session holds only placeholders. Linux only.
+
+#### `--host`
+
+Get this session's policy and decisions from a host supervisor at a vsock URL. Because the host serves the profile, `--profile` and `--config` cannot be used with it. Reads `NONO_HOST`.
+
+```bash
+nono run --host vsock://2:10243 -- my-agent
+```
+
+The guest checks the policy bundle the host serves before using it. File, command and network approvals all go to the host, which decides them with the approval backends in that policy. When the host offers a credential proxy, the guest starts a local bridge in place of its own proxy. It points the session's proxy and base-URL variables at that bridge, and gives the session a copy of the host proxy's CA certificate for intercepted TLS.
+
+#### `--host-session`
+
+The session identifier the host assigned to this launch, for a VM that runs more than one session. The host serves each session its own policy and credential proxy. Requires `--host`. Reads `NONO_HOST_SESSION`.
+
+```bash
+nono run --host vsock://2:10243 --host-session 3f1c2a8e -- my-agent
+```
+
 ### Execution Mode Flags
 
 #### `--detached`

@@ -33,6 +33,9 @@ mod execution_runtime;
 mod hook_runtime;
 mod host_approval;
 mod host_client;
+mod host_egress;
+#[cfg(target_os = "linux")]
+mod host_serve;
 mod instruction_deny;
 #[cfg(target_os = "linux")]
 mod isolation;

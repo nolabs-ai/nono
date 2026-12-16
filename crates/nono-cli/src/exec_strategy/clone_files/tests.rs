@@ -981,6 +981,7 @@ fn tool_gate_with_combined_notifications() -> Result<()> {
                 proxy_trust_bundle_paths: &[],
                 shared_broker: None,
                 deny_vsock: false,
+                host_approval: None,
             },
         )?;
         let outcome = (|| -> Result<()> {

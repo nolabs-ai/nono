@@ -51,6 +51,13 @@ pub struct ProxyConfig {
     #[serde(default)]
     pub strict_filter: bool,
 
+    /// When `true`, refuse loopback and unspecified destinations whatever the
+    /// allowlist, routes or approvals say. For a proxy whose clients run on
+    /// another machine, such as a microVM guest, which must not reach the
+    /// services that listen only on this machine's loopback.
+    #[serde(default)]
+    pub deny_loopback_destinations: bool,
+
     /// When `true` (the default), the proxy enforces the per-session token
     /// on incoming requests via the `Proxy-Authorization` header. When
     /// `false`, token enforcement is skipped entirely — an open proxy on the
@@ -276,6 +283,7 @@ impl Default for ProxyConfig {
             allowed_hosts: Vec::new(),
             denied_hosts: Vec::new(),
             strict_filter: false,
+            deny_loopback_destinations: false,
             require_auth: default_require_auth(),
             strict_connect_auth: false,
             session_token: None,

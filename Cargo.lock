@@ -2804,6 +2804,7 @@ dependencies = [
  "landlock",
  "nix",
  "nono",
+ "nono-host",
  "nono-proxy",
  "nono-test-support",
  "proptest",

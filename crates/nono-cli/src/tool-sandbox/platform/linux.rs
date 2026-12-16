@@ -286,6 +286,7 @@ impl PreparedToolSandboxRuntime {
             proxy_trust_bundle_paths,
             shared_broker,
             deny_vsock,
+            host_approval,
         } = input;
 
         let start_total = std::time::Instant::now();
@@ -393,7 +394,19 @@ impl PreparedToolSandboxRuntime {
             baseline_cache.closures.len()
         );
 
-        let approval_backends = crate::approval_runtime::build_approval_registry(&plan.config)?;
+        let approval_backends = match host_approval {
+            Some(host) => crate::approval_runtime::host_routed_registry(
+                &plan.config.approval_backends,
+                plan.config.approval_defaults.backend.clone(),
+                |name| {
+                    std::sync::Arc::new(crate::host_approval::NamedHostApproval::new(
+                        std::sync::Arc::clone(&host),
+                        name,
+                    ))
+                },
+            ),
+            None => crate::approval_runtime::build_approval_registry(&plan.config)?,
+        };
         // Deferred: the cgroup marker builds itself on first use (post-fork), never
         // now — eager cgroup I/O here would perturb the supervised fork. See
         // `LineageMarker`'s security note.

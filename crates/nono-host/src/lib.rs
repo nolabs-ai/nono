@@ -12,6 +12,8 @@
 //!   anything the guest sends;
 //! - a [`PolicySource`] that returns the bundle a session must enforce;
 //! - a [`Decider`] that answers approval requests;
+//! - optionally, an [`EgressProvider`] that runs a credential proxy on the
+//!   host for each session, so credentials never enter the guest;
 //! - a directory for the VM's audit log.
 //!
 //! The crate contains no platform-specific code.
@@ -23,14 +25,15 @@ use nono::supervisor::remote::{
     GuestMessage, HostMessage, IncomingGuestMessage, MAX_DECISION_MESSAGE_SIZE,
     MAX_POLICY_MESSAGE_SIZE, RemoteApprovalAck, RemoteApprovalOutcome, RemoteApprovalRequest,
     RemoteApprovalResponse, RemoteAssignment, RemoteBundleHeader, RemoteBundleSignature,
-    RemotePolicyRequest, RemotePolicyResponse, bundle_chunks, content_digest_of,
-    decode_guest_message, read_frame, read_message, write_message,
+    RemoteEgress, RemoteEgressHello, RemotePolicyRequest, RemotePolicyResponse, bundle_chunks,
+    content_digest_of, decode_guest_message, read_frame, read_message, write_message,
 };
 use nono::supervisor::{ApprovalDecision, ApprovalRequest, AuditEntry};
 use nono::{NonoError, Result};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
-use std::os::unix::net::UnixListener;
+use std::net::{SocketAddr, TcpStream};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -41,6 +44,14 @@ pub const MAX_CONNECTIONS_PER_VM: usize = 64;
 
 /// Audit extension event recording each bundle served to a session.
 const POLICY_SERVED_EVENT: &str = "host_policy_served";
+
+/// Audit extension event recording a credential proxy offered to a session.
+const EGRESS_OFFERED_EVENT: &str = "host_egress_offered";
+/// Audit event for a decision a session's credential proxy made.
+const NETWORK_DECISION_EVENT: &str = "host_network_decision";
+
+/// Longest wait for the first frame of a bridged egress connection.
+const EGRESS_HELLO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Who is asking: the VM, established by the platform from the socket the
 /// connection arrived on, and the session the guest claims within that VM.
@@ -125,15 +136,46 @@ pub trait PolicySource: Send + Sync {
 /// Who answers a VM's approval requests.
 pub trait Decider: Send + Sync {
     /// Decide `request` for `identity`, whose session enforces `policy`.
+    /// `backend` is the approval backend the policy names for the request,
+    /// when it names one.
     fn decide(
         &self,
         identity: &Identity,
         policy: &RemoteAssignment,
+        backend: Option<&str>,
         request: &ApprovalRequest,
     ) -> ApprovalDecision;
 
     /// Name recorded in the audit log.
     fn name(&self) -> &str;
+}
+
+/// A credential proxy running on the host for one session.
+#[derive(Debug, Clone)]
+pub struct HostEgress {
+    /// Where the proxy listens. It must be a loopback address on this host.
+    pub proxy: SocketAddr,
+    /// Environment for the session's sandboxed process, naming the proxy at
+    /// `127.0.0.1:<proxy port>`: proxy URLs, base URLs and placeholder
+    /// credentials. It must not contain a real credential.
+    pub env: BTreeMap<String, String>,
+    /// The CA certificate, as PEM, the proxy signs intercepted TLS with.
+    pub ca_pem: Option<String>,
+    /// Variables the proxy points at its CA file. They are not sent in `env`;
+    /// the guest points them at its copy of `ca_pem`.
+    pub ca_env: Vec<String>,
+}
+
+/// Who runs the credential proxy for a VM's sessions.
+pub trait EgressProvider: Send + Sync {
+    /// The proxy for `identity`'s session, which enforces `policy`, started if
+    /// it is not already running. `None` offers no host proxy: the guest then
+    /// runs its own, as it does without a host.
+    ///
+    /// # Errors
+    ///
+    /// An error refuses the session: the guest does not start.
+    fn egress(&self, identity: &Identity, policy: &RemoteAssignment) -> Result<Option<HostEgress>>;
 }
 
 /// Serves one VM: its policy, its decisions and its audit log.
@@ -144,6 +186,10 @@ pub struct VmHost {
     audit: Mutex<AuditRecorder>,
     /// The assignment served to each session of this VM.
     sessions: Mutex<HashMap<Option<String>, RemoteAssignment>>,
+    /// The credential proxy provider, and the vsock port guests bridge to.
+    egress: Option<(Arc<dyn EgressProvider>, u32)>,
+    /// The credential proxy offered to each session of this VM.
+    proxies: Mutex<HashMap<Option<String>, SocketAddr>>,
     connections: AtomicUsize,
 }
 
@@ -171,8 +217,74 @@ impl VmHost {
             decider,
             audit: Mutex::new(AuditRecorder::open_shared(audit_dir)?),
             sessions: Mutex::new(HashMap::new()),
+            egress: None,
+            proxies: Mutex::new(HashMap::new()),
             connections: AtomicUsize::new(0),
         })
+    }
+
+    /// Offer each session a credential proxy on the host. Guests bridge to it
+    /// on vsock `port`, which the platform serves with
+    /// [`serve_egress`](Self::serve_egress).
+    #[must_use]
+    pub fn with_egress(mut self, provider: Arc<dyn EgressProvider>, port: u32) -> Self {
+        self.egress = Some((provider, port));
+        self
+    }
+
+    /// Accept bridged egress connections on `listener` until it fails, each on
+    /// its own thread. Each is forwarded to the proxy offered to the session
+    /// it names; a session that was offered none is refused.
+    pub fn serve_egress(self: Arc<Self>, listener: UnixListener) {
+        for stream in listener.incoming() {
+            let stream = match stream {
+                Ok(stream) => stream,
+                Err(e) => {
+                    tracing::warn!(vm = %self.vm, "egress accept failed: {e}");
+                    break;
+                }
+            };
+            let host = Arc::clone(&self);
+            std::thread::spawn(move || {
+                if let Err(e) = host.handle_egress(stream) {
+                    tracing::debug!(vm = %host.vm, "egress connection ended: {e}");
+                }
+            });
+        }
+    }
+
+    /// Forward one bridged connection to its session's proxy until either
+    /// side closes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the guest does not open with a valid
+    /// [`RemoteEgressHello`], names a session that was offered no proxy, or
+    /// the proxy cannot be reached.
+    pub fn handle_egress(&self, mut stream: UnixStream) -> Result<()> {
+        stream
+            .set_read_timeout(Some(EGRESS_HELLO_TIMEOUT))
+            .map_err(|e| egress_error(format!("cannot set timeout: {e}")))?;
+        let hello: RemoteEgressHello = read_message(&mut stream, MAX_DECISION_MESSAGE_SIZE)?;
+        nono::supervisor::remote::check_tagged_version(hello.version)?;
+        stream
+            .set_read_timeout(None)
+            .map_err(|e| egress_error(format!("cannot clear timeout: {e}")))?;
+        let proxy = self
+            .proxies
+            .lock()
+            .map_err(|_| egress_error("proxy table poisoned".to_string()))?
+            .get(&hello.session)
+            .copied()
+            .ok_or_else(|| {
+                egress_error(format!(
+                    "no credential proxy was offered to session {}",
+                    hello.session.as_deref().unwrap_or("-")
+                ))
+            })?;
+        let upstream = TcpStream::connect(proxy)
+            .map_err(|e| egress_error(format!("cannot reach credential proxy {proxy}: {e}")))?;
+        splice(stream, upstream)
     }
 
     /// Accept connections on `listener` until it fails, each on its own
@@ -272,6 +384,57 @@ impl VmHost {
         }
     }
 
+    /// Ask the provider for `identity`'s credential proxy and remember it, so
+    /// bridged connections for the session reach it.
+    fn offer_egress(
+        &self,
+        identity: &Identity,
+        policy: &RemoteAssignment,
+    ) -> Result<Option<RemoteEgress>> {
+        let Some((provider, port)) = &self.egress else {
+            return Ok(None);
+        };
+        let offered = provider.egress(identity, policy)?;
+        let mut proxies = self
+            .proxies
+            .lock()
+            .map_err(|_| egress_error("proxy table poisoned".to_string()))?;
+        let Some(egress) = offered else {
+            proxies.remove(&identity.session);
+            return Ok(None);
+        };
+        if !egress.proxy.ip().is_loopback() {
+            return Err(config_error(format!(
+                "credential proxy {} is not on loopback",
+                egress.proxy
+            )));
+        }
+        proxies.insert(identity.session.clone(), egress.proxy);
+        drop(proxies);
+        self.audit(|audit| {
+            audit.record_extension_event(
+                EGRESS_OFFERED_EVENT,
+                &serde_json::json!({
+                    "session": identity.session,
+                    "content_digest": policy.content_digest,
+                    "env": egress.env.keys().collect::<Vec<_>>(),
+                    "tls_intercept": egress.ca_pem.is_some(),
+                }),
+            )
+        });
+        let mut env = egress.env;
+        for name in &egress.ca_env {
+            env.remove(name);
+        }
+        Ok(Some(RemoteEgress {
+            port: *port,
+            proxy_port: egress.proxy.port(),
+            env,
+            ca_pem: egress.ca_pem,
+            ca_env: egress.ca_env,
+        }))
+    }
+
     fn serve_policy<S: Write>(&self, stream: &mut S, request: &RemotePolicyRequest) -> Result<()> {
         let identity = Identity {
             vm: self.vm.clone(),
@@ -302,16 +465,18 @@ impl VmHost {
         if let Ok(mut sessions) = self.sessions.lock() {
             sessions.insert(identity.session.clone(), bundle.assignment.clone());
         }
+        let egress = self.offer_egress(&identity, &bundle.assignment)?;
         let header = (!unchanged).then(|| RemoteBundleHeader {
             manifest: nono::trust::base64::base64_encode(&bundle.manifest),
             signature: bundle.signature.clone(),
         });
         write_message(
             stream,
-            &HostMessage::PolicyResponse(RemotePolicyResponse {
+            &HostMessage::PolicyResponse(Box::new(RemotePolicyResponse {
                 assignment: bundle.assignment.clone(),
                 bundle: header,
-            }),
+                egress,
+            })),
             MAX_POLICY_MESSAGE_SIZE,
         )?;
         if !unchanged {
@@ -375,9 +540,12 @@ impl VmHost {
         };
         let claimed = request.policy_version.as_deref();
         let mut decision = match self.session_policy(&identity, claimed) {
-            Some(policy) if Some(policy.content_digest.as_str()) == claimed => {
-                self.decider.decide(&identity, &policy, &request.request)
-            }
+            Some(policy) if Some(policy.content_digest.as_str()) == claimed => self.decider.decide(
+                &identity,
+                &policy,
+                request.backend.as_deref(),
+                &request.request,
+            ),
             Some(_) => ApprovalDecision::Denied {
                 reason: "request carries a policy version this session was not given".to_string(),
             },
@@ -452,6 +620,32 @@ impl VmHost {
 
     /// Append to the VM's audit log. Returns `false`, after logging, if the
     /// append failed.
+    /// Record a network decision a session's credential proxy made, in this
+    /// VM's audit log.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the audit log could not record it.
+    pub fn record_network_event(
+        &self,
+        session: Option<&str>,
+        event: &nono::undo::NetworkAuditEvent,
+    ) -> Result<()> {
+        let recorded = self.audit(|audit| {
+            audit.record_extension_event(
+                NETWORK_DECISION_EVENT,
+                &serde_json::json!({ "session": session, "decision": event }),
+            )
+        });
+        if recorded {
+            Ok(())
+        } else {
+            Err(egress_error(
+                "the network decision was not audited".to_string(),
+            ))
+        }
+    }
+
     fn audit(&self, record: impl FnOnce(&mut AuditRecorder) -> Result<()>) -> bool {
         let result = self
             .audit
@@ -463,6 +657,36 @@ impl VmHost {
         }
         result.is_ok()
     }
+}
+
+fn egress_error(reason: String) -> NonoError {
+    NonoError::SandboxInit(format!("nono-host egress: {reason}"))
+}
+
+/// Copy bytes both ways between a bridged guest connection and the proxy,
+/// until both directions have closed.
+fn splice(guest: UnixStream, proxy: TcpStream) -> Result<()> {
+    use std::net::Shutdown;
+    let mut guest_reader = guest
+        .try_clone()
+        .map_err(|e| egress_error(format!("cannot clone guest stream: {e}")))?;
+    let mut proxy_writer = proxy
+        .try_clone()
+        .map_err(|e| egress_error(format!("cannot clone proxy stream: {e}")))?;
+    let upstream = std::thread::spawn(move || {
+        let copied = std::io::copy(&mut guest_reader, &mut proxy_writer);
+        let _ = proxy_writer.shutdown(Shutdown::Write);
+        copied
+    });
+    let (mut proxy_reader, mut guest_writer) = (proxy, guest);
+    let downstream = std::io::copy(&mut proxy_reader, &mut guest_writer);
+    let _ = guest_writer.shutdown(Shutdown::Write);
+    let upstream = upstream
+        .join()
+        .map_err(|_| egress_error("upstream copy panicked".to_string()))?;
+    upstream.map_err(|e| egress_error(format!("guest to proxy: {e}")))?;
+    downstream.map_err(|e| egress_error(format!("proxy to guest: {e}")))?;
+    Ok(())
 }
 
 fn config_error(reason: String) -> NonoError {
@@ -534,6 +758,7 @@ mod tests {
             &self,
             _: &Identity,
             _: &RemoteAssignment,
+            _: Option<&str>,
             request: &ApprovalRequest,
         ) -> ApprovalDecision {
             self.0.fetch_add(1, Ordering::SeqCst);
@@ -621,7 +846,7 @@ mod tests {
             }
             receiver.finish().expect("complete");
         }
-        response
+        *response
     }
 
     fn ask(
@@ -636,6 +861,7 @@ mod tests {
                 version: REMOTE_PROTOCOL_VERSION,
                 session: Some("s1".into()),
                 policy_version: Some(policy_version.into()),
+                backend: None,
                 request: ApprovalRequest::Capability {
                     request_id: id.into(),
                     path: path.into(),
@@ -680,6 +906,138 @@ mod tests {
                     .to_string()
             })
             .collect()
+    }
+
+    /// Offers a credential proxy at a fixed loopback address.
+    struct Proxy(SocketAddr);
+
+    impl EgressProvider for Proxy {
+        fn egress(&self, _: &Identity, _: &RemoteAssignment) -> Result<Option<HostEgress>> {
+            Ok(Some(HostEgress {
+                proxy: self.0,
+                env: BTreeMap::from([
+                    (
+                        "HTTPS_PROXY".to_string(),
+                        format!("http://127.0.0.1:{}", self.0.port()),
+                    ),
+                    (
+                        "CODEX_CA_CERTIFICATE".to_string(),
+                        "/host/state/intercept-ca.pem".to_string(),
+                    ),
+                ]),
+                ca_pem: Some("-----BEGIN CERTIFICATE-----".to_string()),
+                ca_env: vec!["CODEX_CA_CERTIFICATE".to_string()],
+            }))
+        }
+    }
+
+    fn egress_fixture(proxy: SocketAddr) -> Host {
+        let mut fixture = fixture();
+        let host = VmHost::new(
+            "vm-1".into(),
+            fixture.audit_dir.path().to_path_buf(),
+            Arc::clone(&fixture.policy) as Arc<dyn PolicySource>,
+            Arc::clone(&fixture.decider) as Arc<dyn Decider>,
+        )
+        .expect("host")
+        .with_egress(Arc::new(Proxy(proxy)), 10244);
+        fixture.host = Arc::new(host);
+        fixture
+    }
+
+    fn open_bridge(host: &Arc<VmHost>, session: Option<&str>) -> UnixStream {
+        let (mut guest, theirs) = UnixStream::pair().expect("socket pair");
+        let host = Arc::clone(host);
+        std::thread::spawn(move || host.handle_egress(theirs));
+        write_message(
+            &mut guest,
+            &RemoteEgressHello {
+                version: REMOTE_PROTOCOL_VERSION,
+                session: session.map(str::to_string),
+            },
+            MAX_DECISION_MESSAGE_SIZE,
+        )
+        .expect("hello");
+        guest
+    }
+
+    #[test]
+    fn offered_proxy_is_reached_through_the_bridge() {
+        let upstream = std::net::TcpListener::bind("127.0.0.1:0").expect("proxy");
+        let proxy = upstream.local_addr().expect("addr");
+        let fixture = egress_fixture(proxy);
+        let (mut stream, _) = connect(&fixture.host);
+        let egress = fetch(&mut stream, None).egress.expect("egress offered");
+        assert_eq!(egress.port, 10244);
+        assert_eq!(egress.proxy_port, proxy.port());
+        // A variable naming the host's CA file is named, not sent: its value
+        // is a host path the guest cannot open.
+        assert_eq!(egress.ca_env, vec!["CODEX_CA_CERTIFICATE".to_string()]);
+        assert!(!egress.env.contains_key("CODEX_CA_CERTIFICATE"));
+        assert!(egress.env.contains_key("HTTPS_PROXY"));
+
+        let mut bridge = open_bridge(&fixture.host, Some("s1"));
+        let (mut accepted, _) = upstream.accept().expect("bridged connection");
+        bridge.write_all(b"CONNECT example.com:443").expect("write");
+        let mut received = [0u8; 23];
+        accepted.read_exact(&mut received).expect("read");
+        assert_eq!(&received, b"CONNECT example.com:443");
+        accepted.write_all(b"200").expect("reply");
+        let mut reply = [0u8; 3];
+        bridge.read_exact(&mut reply).expect("reply");
+        assert_eq!(&reply, b"200");
+
+        let events = audit_events(fixture.audit_dir.path());
+        assert!(events.iter().any(|event| event == EGRESS_OFFERED_EVENT));
+    }
+
+    #[test]
+    fn proxy_network_decisions_are_audited_with_their_session() {
+        let fixture = fixture();
+        let event: nono::undo::NetworkAuditEvent = serde_json::from_value(serde_json::json!({
+            "timestamp_unix_ms": 1,
+            "mode": "connect",
+            "decision": "allow",
+            "target": "example.com",
+            "port": 443
+        }))
+        .expect("network event");
+        fixture
+            .host
+            .record_network_event(Some("s1"), &event)
+            .expect("recorded");
+        let events = audit_events(fixture.audit_dir.path());
+        assert!(events.iter().any(|event| event == NETWORK_DECISION_EVENT));
+    }
+
+    #[test]
+    fn bridge_for_a_session_without_a_proxy_is_refused() {
+        let upstream = std::net::TcpListener::bind("127.0.0.1:0").expect("proxy");
+        let fixture = egress_fixture(upstream.local_addr().expect("addr"));
+        // No policy was fetched, so no proxy was offered to any session.
+        let mut bridge = open_bridge(&fixture.host, Some("s1"));
+        let mut buf = [0u8; 1];
+        // The host closes the connection without reaching the proxy.
+        assert_eq!(bridge.read(&mut buf).expect("read"), 0);
+        upstream.set_nonblocking(true).expect("nonblocking");
+        assert!(upstream.accept().is_err());
+    }
+
+    #[test]
+    fn proxy_off_loopback_refuses_the_session() {
+        let fixture = egress_fixture("192.0.2.1:3128".parse().expect("addr"));
+        let (mut stream, server) = connect(&fixture.host);
+        send(
+            &mut stream,
+            &GuestMessage::PolicyRequest(RemotePolicyRequest {
+                version: REMOTE_PROTOCOL_VERSION,
+                session: Some("s1".into()),
+                policy_inputs: BTreeMap::new(),
+                held_digest: None,
+            }),
+        );
+        assert!(read_frame(&mut stream, MAX_POLICY_MESSAGE_SIZE).is_err());
+        assert!(server.join().expect("join").is_err());
     }
 
     #[test]
@@ -795,6 +1153,7 @@ mod tests {
             version: TAGGED_PROTOCOL_VERSION - 1,
             session: None,
             policy_version: None,
+            backend: None,
             request: ApprovalRequest::Capability {
                 request_id: "old-1".into(),
                 path: "/srv/allowed/a.txt".into(),

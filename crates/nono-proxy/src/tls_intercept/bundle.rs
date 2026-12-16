@@ -22,10 +22,12 @@
 //!
 //! ## Deduplication
 //!
-//! A corporate `SSL_CERT_FILE` usually already contains the system roots, so
-//! the layers overlap. Some TLS stacks (curl on macOS 27.3) reject a bundle
-//! that repeats a certificate, so each certificate is written once, at its
-//! first occurrence. Non-certificate lines in the parent file are kept.
+//! The layers overlap. When `SSL_CERT_FILE` is set, `rustls-native-certs`
+//! loads that file instead of the platform store, so layer 2 repeats layer 1.
+//! Some TLS stacks (curl on macOS 27.3) reject a bundle that repeats a
+//! certificate, so each certificate is written once. The session CA is always
+//! the last certificate in the file; earlier copies of it are dropped.
+//! Non-certificate lines in the parent file are kept.
 //!
 //! ## File permissions
 //!
@@ -47,8 +49,8 @@ pub struct BundleInputs<'a> {
     /// Filename inside `dir`. Conventionally `intercept-ca.pem`.
     pub filename: &'a str,
     /// Optional contents of the parent process's `SSL_CERT_FILE`. When
-    /// `Some`, prepended verbatim to the bundle so that any corporate CA
-    /// trust the host had configured is preserved.
+    /// `Some`, prepended to the bundle (repeated certificates dropped) so that
+    /// any corporate CA trust the host had configured is preserved.
     pub parent_ssl_cert_file: Option<&'a [u8]>,
     /// PEM-encoded ephemeral session CA cert (from
     /// [`super::ca::EphemeralCa::cert_pem`]).
@@ -62,8 +64,19 @@ pub struct BundleInputs<'a> {
 /// * unable to create the file with restrictive permissions
 /// * unable to write
 pub fn write_bundle(inputs: BundleInputs<'_>) -> Result<PathBuf> {
-    let mut pem = String::new();
+    if !inputs.ephemeral_ca_pem.contains("BEGIN CERTIFICATE") {
+        return Err(ProxyError::Config(
+            "tls_intercept: ephemeral CA PEM is not in the expected format".to_string(),
+        ));
+    }
+    // Seed `seen` with the session CA so any earlier copy (a keychain-trusted
+    // CA, or an outer session's bundle as the parent) is dropped and the CA
+    // stays last.
     let mut seen = HashSet::new();
+    let mut ca_pem = String::new();
+    append_unique_certs(&mut ca_pem, inputs.ephemeral_ca_pem, &mut seen);
+
+    let mut pem = String::new();
     let mut skipped = 0usize;
 
     if let Some(parent_pem) = inputs.parent_ssl_cert_file {
@@ -131,13 +144,7 @@ pub fn write_bundle(inputs: BundleInputs<'_>) -> Result<PathBuf> {
         pem.push('\n');
     }
 
-    // Ephemeral CA cert.
-    if !inputs.ephemeral_ca_pem.contains("BEGIN CERTIFICATE") {
-        return Err(ProxyError::Config(
-            "tls_intercept: ephemeral CA PEM is not in the expected format".to_string(),
-        ));
-    }
-    skipped += append_unique_certs(&mut pem, inputs.ephemeral_ca_pem, &mut seen);
+    pem.push_str(&ca_pem);
     if !pem.ends_with('\n') {
         pem.push('\n');
     }
@@ -363,7 +370,9 @@ mod tests {
             .collect()
     }
 
-    // A corporate SSL_CERT_FILE that already holds the system roots (nono#2471).
+    // A parent SSL_CERT_FILE overlapping the host trust source (nono#2471).
+    // Host-dependent; bundle_keeps_session_ca_last_and_once is the
+    // deterministic case.
     #[test]
     fn bundle_dedupes_parent_overlapping_system_store() {
         let system = rustls_native_certs::load_native_certs().certs;
@@ -393,6 +402,35 @@ mod tests {
         assert_eq!(bodies.len(), distinct.len(), "bundle repeats a certificate");
         assert!(contents.starts_with("# corporate bundle\n"));
         assert!(contents.contains(ca.cert_pem().trim()));
+    }
+
+    #[test]
+    fn bundle_keeps_session_ca_last_and_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = EphemeralCa::generate().unwrap();
+        let other = EphemeralCa::generate().unwrap();
+        let parent = format!(
+            "# corporate bundle\n{}{}{}",
+            ca.cert_pem(),
+            other.cert_pem(),
+            other.cert_pem()
+        );
+        let path = write_bundle(BundleInputs {
+            dir: dir.path(),
+            filename: "intercept-ca.pem",
+            parent_ssl_cert_file: Some(parent.as_bytes()),
+            ephemeral_ca_pem: ca.cert_pem(),
+        })
+        .unwrap();
+
+        let contents = std::fs::read_to_string(&path).unwrap();
+        let bodies = cert_bodies(&contents);
+        let ca_body = cert_bodies(ca.cert_pem()).remove(0);
+        let other_body = cert_bodies(other.cert_pem()).remove(0);
+        assert!(contents.starts_with("# corporate bundle\n"));
+        assert_eq!(bodies.iter().filter(|b| **b == ca_body).count(), 1);
+        assert_eq!(bodies.iter().filter(|b| **b == other_body).count(), 1);
+        assert_eq!(bodies.last(), Some(&ca_body), "session CA must be last");
     }
 
     #[test]

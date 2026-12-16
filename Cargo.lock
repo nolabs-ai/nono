@@ -2422,6 +2422,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "json-serde"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2a197f774ab93d7059d54a020f441682e0ae7449301e970e841638f194c98a4"
+dependencies = [
+ "serde_core",
+]
+
+[[package]]
 name = "jsonc-parser"
 version = "0.34.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2756,6 +2765,7 @@ dependencies = [
  "globset",
  "idna",
  "ignore",
+ "json-serde",
  "jsonschema 0.65.0",
  "keyring",
  "landlock",

@@ -47,9 +47,9 @@
     # Auto-updated by the `update-nix-hashes` job in release.yml
     # after each release — no manual maintenance needed.
     prebuiltHashes = {
-      "x86_64-linux" = "sha256-4+ZZWJqM/HZ20ijH4GVyiPhsjO6D3OOUfH3r7MzkWqs=";
-      "aarch64-linux" = "sha256-MpFjVqTDpNc6Dr5JWG/dqw6L2dCWUq3TWXheoC2lvtI=";
-      "aarch64-darwin" = "sha256-ep8J6ThPqMuzz1V9PQhXkfl+boMnH8cfkjYbFr9QB1o=";
+      "x86_64-linux" = "sha256-LRE8pQ2DyvjIzj4Ep8xWPFp+JwVvWR6vRNwNVVuve4U=";
+      "aarch64-linux" = "sha256-U3Nhv31tRC45P3h5x90IZ6RRFBoPdSOFfF2gaP56XRE=";
+      "aarch64-darwin" = "sha256-eXmz7rPTwTM45V3esFoqkgjNY3VnxLwWvijDd83FUno=";
     };
 
     prebuiltFor = system: let pkgs = nixpkgs.legacyPackages.${system}; in pkgs.stdenv.mkDerivation {

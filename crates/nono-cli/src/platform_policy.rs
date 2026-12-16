@@ -149,6 +149,10 @@ fn state_path(state: &PlatformState) -> Result<PathBuf> {
         .join(format!("{}.json", platform_client::sha256_hex(&scope))))
 }
 
+pub(crate) fn forget(state: &PlatformState) -> Result<()> {
+    platform_client::remove_file_if_exists(&state_path(state)?)
+}
+
 fn load_record(state: &PlatformState) -> Result<CachedPolicy> {
     match std::fs::read(state_path(state)?) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| {

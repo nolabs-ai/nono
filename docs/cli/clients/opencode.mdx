@@ -86,11 +86,7 @@ For OpenCode 1, extend `nolabs-ai/opencode-v1` and omit `--standalone`.
 Load provider keys from the system keystore instead of exporting them into the whole shell:
 
 ```bash
-# macOS
-security add-generic-password -s "nono" -a "openai_api_key" -w
-
-# Linux
-secret-tool store --label="nono: openai_api_key" service nono username openai_api_key
+nono credential set --account openai_api_key
 ```
 
 Then inject the credential for the session:

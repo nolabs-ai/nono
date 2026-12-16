@@ -2768,6 +2768,7 @@ dependencies = [
  "ignore",
  "jsonschema 0.65.0",
  "keyring",
+ "keyring-core",
  "landlock",
  "libc",
  "nix",

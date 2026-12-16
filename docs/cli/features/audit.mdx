@@ -311,6 +311,18 @@ nono audit verify 20260214-143022-12345 --public-key-file ./audit-signing-key.pu
 nono audit verify 20260214-143022-12345 --json
 ```
 
+Use `--live` to check the complete records currently on disk while a session is still running. For a supervised job, use the `rollback_session` value from `nono inspect <session> --json` for the audit session ID.
+
+With `--json`, the response includes the event count and chain head, with status `prefix_consistent` or `awaiting_records`.
+
+```bash
+nono audit verify 20260214-143022-12345 --live --json
+```
+
+Live verification checks chain consistency. Ledger inclusion, the optional signer attestation, and recording integrity are checked by the completed-session command.
+
+`--live` and `--public-key-file` are mutually exclusive.
+
 When an attestation is present, verification checks:
 
 - the keyed DSSE signature

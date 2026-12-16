@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use sigstore_verify::types::bundle::SignatureContent;
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -1619,28 +1619,79 @@ pub fn verify_audit_log(
         ))
     })?;
 
-    let reader = BufReader::new(file);
+    verify_audit_records(BufReader::new(file), &path, stored, false)
+}
+
+/// Check the complete records present when an append-only audit log is opened
+/// for verification. The caller supplies a regular file positioned at byte zero.
+/// The result describes chain consistency without a final integrity summary.
+pub fn verify_audit_log_prefix(file: &File, path: &Path) -> Result<AuditVerificationResult> {
+    let metadata = file.metadata().map_err(|e| {
+        NonoError::Snapshot(format!(
+            "Failed to read audit event log {}: {e}",
+            path.display()
+        ))
+    })?;
+    if !metadata.is_file() {
+        return Err(NonoError::Snapshot(format!(
+            "Audit event log is not a regular file: {}",
+            path.display()
+        )));
+    }
+    let mut reader = BufReader::new(file.take(metadata.len()));
+    let result = verify_audit_records(&mut reader, path, None, true)?;
+    if reader.get_ref().limit() != 0 {
+        return Err(NonoError::Snapshot(format!(
+            "Audit event log was truncated during verification: {}",
+            path.display()
+        )));
+    }
+    Ok(result)
+}
+
+fn verify_audit_records(
+    mut reader: impl BufRead,
+    path: &Path,
+    stored: Option<&AuditIntegritySummary>,
+    allow_partial_tail: bool,
+) -> Result<AuditVerificationResult> {
     let mut previous_chain: Option<ContentHash> = None;
     let mut leaf_hashes = Vec::new();
     let mut computed_chain_head: Option<ContentHash> = None;
     let mut missing_canonical_event_json = false;
 
-    for (index, line) in reader.lines().enumerate() {
-        let line = line.map_err(|e| {
+    let mut bytes = Vec::new();
+    let mut index = 0usize;
+    loop {
+        bytes.clear();
+        let bytes_read = reader.read_until(b'\n', &mut bytes).map_err(|e| {
             NonoError::Snapshot(format!(
                 "Failed to read audit event log {}: {e}",
                 path.display()
             ))
         })?;
+        if bytes_read == 0 || (allow_partial_tail && !bytes.ends_with(b"\n")) {
+            break;
+        }
+        index = index.saturating_add(1);
+        let line = std::str::from_utf8(&bytes).map_err(|_| {
+            NonoError::Snapshot(format!(
+                "Audit event log {} line {index} is not UTF-8",
+                path.display()
+            ))
+        })?;
+        let line = line
+            .strip_suffix('\n')
+            .map_or(line, |line| line.strip_suffix('\r').unwrap_or(line));
         if line.trim().is_empty() {
             continue;
         }
 
-        let record: AuditEventRecord = serde_json::from_str(&line).map_err(|e| {
+        let record: AuditEventRecord = serde_json::from_str(line).map_err(|e| {
             NonoError::Snapshot(format!(
                 "Failed to parse audit event record {} line {}: {e}",
                 path.display(),
-                index.saturating_add(1)
+                index
             ))
         })?;
 
@@ -1648,38 +1699,36 @@ pub fn verify_audit_log(
         if record.sequence != expected_sequence {
             return Err(NonoError::Snapshot(format!(
                 "Audit event record sequence mismatch at line {}: expected {}, got {}",
-                index.saturating_add(1),
-                expected_sequence,
-                record.sequence
+                index, expected_sequence, record.sequence
             )));
         }
 
         if record.prev_chain != previous_chain {
             return Err(NonoError::Snapshot(format!(
                 "Audit event record prev_chain mismatch at line {}",
-                index.saturating_add(1)
+                index
             )));
         }
 
         let event_bytes = if record.event.is_unrecognized() {
-            unrecognized_event_bytes(&line, record.event_json.as_deref(), index)?
+            unrecognized_event_bytes(line, record.event_json.as_deref(), index.saturating_sub(1))?
         } else if let Some(raw) = record.event_json.as_ref() {
             serde_json::from_str::<AuditEventPayload>(raw).map_err(|e| {
                 NonoError::Snapshot(format!(
                     "Failed to parse canonical audit event JSON at line {}: {e}",
-                    index.saturating_add(1)
+                    index
                 ))
             })?;
             let canonical_event_bytes = serde_json::to_vec(&record.event).map_err(|e| {
                 NonoError::Snapshot(format!(
                     "Failed to serialize audit event payload at line {}: {e}",
-                    index.saturating_add(1)
+                    index
                 ))
             })?;
             if raw.as_bytes() != canonical_event_bytes.as_slice() {
                 return Err(NonoError::Snapshot(format!(
                     "Audit event JSON mismatch at line {}",
-                    index.saturating_add(1)
+                    index
                 )));
             }
             raw.as_bytes().to_vec()
@@ -1696,7 +1745,7 @@ pub fn verify_audit_log(
         if record.leaf_hash != leaf_hash {
             return Err(NonoError::Snapshot(format!(
                 "Audit event leaf hash mismatch at line {}",
-                index.saturating_add(1)
+                index
             )));
         }
 
@@ -1704,7 +1753,7 @@ pub fn verify_audit_log(
         if record.chain_hash != chain_hash {
             return Err(NonoError::Snapshot(format!(
                 "Audit event chain hash mismatch at line {}",
-                index.saturating_add(1)
+                index
             )));
         }
 

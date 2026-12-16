@@ -3022,6 +3022,10 @@ pub struct AuditVerifyArgs {
     /// Session ID (e.g., 20260214-143022-12345)
     pub session_id: String,
 
+    /// Check complete records in the current audit log before session finalization
+    #[arg(long, conflicts_with = "public_key_file")]
+    pub live: bool,
+
     /// Public key file to match against the attested signer key (PEM or base64 DER)
     #[arg(long, value_name = "FILE")]
     pub public_key_file: Option<PathBuf>,

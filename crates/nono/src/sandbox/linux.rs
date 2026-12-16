@@ -2613,12 +2613,19 @@ fn install_static_network_filter_program_raw<T: AsRef<[SockFilterInsn]>>(
     Ok(())
 }
 
-/// Install a seccomp filter that blocks non-Unix socket creation.
+/// Install the static BlockAll seccomp filter without creating a Landlock ruleset.
 ///
-/// This is a compatibility fallback for kernels whose Landlock ABI lacks
-/// `AccessNet`. It enforces a fail-closed `--block-net` policy by allowing
-/// only Unix-domain sockets and denying `socket()`, `socketpair()`, and
-/// `io_uring_setup()` attempts that could drive network I/O.
+/// [`SeccompOpts::network_baseline`] selects this filter for
+/// [`NetworkMode::Blocked`] when there are no TCP connect ports, bind ports,
+/// localhost ports, or localhost port ranges. It allows only Unix-domain
+/// sockets and denies `socket()`, `socketpair()`, and `io_uring_setup()`
+/// attempts that could drive network I/O.
+///
+/// Call this after `restrict_self`, including on Landlock ABI 4 and newer.
+/// The function installs that filter and does not create a Landlock ruleset,
+/// so the caller's filesystem layer stays the only one. Kernels whose
+/// Landlock ABI lacks `AccessNet` also use this filter as the compatibility
+/// fallback for a full network block.
 pub fn install_seccomp_block_network() -> Result<()> {
     install_static_network_filter(StaticNetworkFilter::BlockAll, "network block")
 }
@@ -5340,6 +5347,178 @@ mod tests {
             ),
             denied
         );
+    }
+
+    fn errno_byte(errno: Option<i32>) -> u8 {
+        errno
+            .and_then(|value| u8::try_from(value).ok())
+            .unwrap_or(0)
+    }
+
+    fn install_read_file_ruleset(path: &Path) -> Result<()> {
+        let ruleset = Ruleset::default()
+            .set_compatibility(CompatLevel::HardRequirement)
+            .handle_access(AccessFs::ReadFile)
+            .map_err(|error| NonoError::SandboxInit(format!("handle ReadFile access: {error}")))?
+            .create()
+            .map_err(|error| NonoError::SandboxInit(format!("create ruleset: {error}")))?;
+        let path_fd = PathFd::new(path).map_err(|error| {
+            NonoError::SandboxInit(format!(
+                "open {} for a Landlock rule: {error}",
+                path.display()
+            ))
+        })?;
+        let ruleset = ruleset
+            .add_rule(PathBeneath::new(path_fd, AccessFs::ReadFile))
+            .map_err(|error| NonoError::SandboxInit(format!("add ReadFile rule: {error}")))?;
+        let status = ruleset
+            .restrict_self()
+            .map_err(|error| NonoError::SandboxInit(format!("restrict_self: {error}")))?;
+        match status.ruleset {
+            landlock::RulesetStatus::FullyEnforced => Ok(()),
+            landlock::RulesetStatus::PartiallyEnforced => Err(NonoError::SandboxInit(
+                "one-file ruleset was only partially enforced".to_string(),
+            )),
+            landlock::RulesetStatus::NotEnforced => Err(NonoError::SandboxInit(
+                "one-file ruleset was not enforced".to_string(),
+            )),
+        }
+    }
+
+    /// Run in the forked child. Returns `(status, errno)`.
+    ///
+    /// Status 0 is success. 1 is a Landlock failure, 2 is an installer
+    /// failure, 3 is a UDP socket that was not `EPERM`, 4 is an `AF_UNIX`
+    /// socket that did not open, and 5 is the granted file failing to open.
+    fn block_network_after_one_file_grant(path: &Path) -> (u8, u8) {
+        if install_read_file_ruleset(path).is_err() {
+            return (1, 0);
+        }
+        if crate::sandbox::install_seccomp_block_network().is_err() {
+            return (2, 0);
+        }
+
+        // SAFETY: socket() is the probe. A negative return leaves no fd to close.
+        let udp = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+        if udp >= 0 {
+            // SAFETY: udp is a socket fd this child just created.
+            unsafe { libc::close(udp) };
+            return (3, 0);
+        }
+        let udp_errno = std::io::Error::last_os_error().raw_os_error();
+        if udp_errno != Some(libc::EPERM) {
+            return (3, errno_byte(udp_errno));
+        }
+
+        // SAFETY: socket() is the probe. A negative return leaves no fd to close.
+        let unix_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+        if unix_fd < 0 {
+            return (
+                4,
+                errno_byte(std::io::Error::last_os_error().raw_os_error()),
+            );
+        }
+        // SAFETY: unix_fd is a socket fd this child just created.
+        unsafe { libc::close(unix_fd) };
+
+        let mut file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) => return (5, errno_byte(error.raw_os_error())),
+        };
+        let mut buf = [0u8; 7];
+        match std::io::Read::read_exact(&mut file, &mut buf) {
+            Ok(()) if &buf == b"granted" => (0, 0),
+            Ok(()) => (5, 0),
+            Err(error) => (5, errno_byte(error.raw_os_error())),
+        }
+    }
+
+    /// One Landlock filesystem layer, then the exported BlockAll installer.
+    ///
+    /// The child grants read of one regular file, installs the filter, and
+    /// checks the sockets. The file still opening is the check that the
+    /// installer did not add a second filesystem layer.
+    #[test]
+    fn test_install_seccomp_block_network_keeps_one_file_grant() {
+        if detect_abi().is_err() {
+            return;
+        }
+
+        let temp = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(error) => panic!("tempdir failed: {error}"),
+        };
+        let file_path = temp.path().join("granted.txt");
+        if let Err(error) = std::fs::write(&file_path, b"granted") {
+            panic!("create granted file: {error}");
+        }
+
+        let mut report_pipe = [0i32; 2];
+        // SAFETY: report_pipe is a two-int buffer owned by this test.
+        let pipe_result = unsafe { libc::pipe(report_pipe.as_mut_ptr()) };
+        assert_eq!(
+            pipe_result,
+            0,
+            "pipe() failed: {}",
+            std::io::Error::last_os_error()
+        );
+
+        // SAFETY: fork isolates irreversible Landlock and seccomp from this
+        // test process. The child writes two status bytes and _exit's.
+        let pid = unsafe { libc::fork() };
+        assert!(
+            pid >= 0,
+            "fork() failed: {}",
+            std::io::Error::last_os_error()
+        );
+
+        if pid == 0 {
+            // SAFETY: the read end is not used in the child.
+            unsafe { libc::close(report_pipe[0]) };
+            let (status_byte, errno) = block_network_after_one_file_grant(&file_path);
+            let payload = [status_byte, errno];
+            // SAFETY: payload is two bytes and the write end is still open.
+            unsafe {
+                libc::write(report_pipe[1], payload.as_ptr().cast(), payload.len());
+                libc::close(report_pipe[1]);
+                libc::_exit(0);
+            }
+        }
+
+        // SAFETY: the parent keeps the read end and must drop its write end
+        // so a dead child cannot leave the later read blocked.
+        unsafe { libc::close(report_pipe[1]) };
+        let mut status = 0;
+        // SAFETY: pid is the child returned by fork above, and status is writable.
+        let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+        assert_eq!(
+            waited,
+            pid,
+            "waitpid() failed: {}",
+            std::io::Error::last_os_error()
+        );
+        assert!(
+            libc::WIFEXITED(status),
+            "child status {status:#x} was not a normal exit"
+        );
+
+        let mut payload = [0u8; 2];
+        // SAFETY: the child has exited, so this read cannot block on the write end.
+        let read_len =
+            unsafe { libc::read(report_pipe[0], payload.as_mut_ptr().cast(), payload.len()) };
+        unsafe { libc::close(report_pipe[0]) };
+        assert_eq!(read_len, 2_isize, "child wrote {read_len} status bytes");
+
+        let child_errno = payload[1];
+        match payload[0] {
+            0 => {}
+            1 => panic!("Landlock one-file ruleset was not enforced"),
+            2 => panic!("install_seccomp_block_network failed in the child"),
+            3 => panic!("AF_INET SOCK_DGRAM was not EPERM (errno {child_errno})"),
+            4 => panic!("AF_UNIX SOCK_STREAM failed (errno {child_errno})"),
+            5 => panic!("granted file did not open after the installer (errno {child_errno})"),
+            other => panic!("unexpected child status {other} (errno {child_errno})"),
+        }
     }
 
     #[test]

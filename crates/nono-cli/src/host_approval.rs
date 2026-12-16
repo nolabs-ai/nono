@@ -208,11 +208,13 @@ impl ApprovalBackend for HostApproval {
 
 /// The host's backend under the name of one of the policy's backends, so the
 /// host runs the backend the policy names.
+#[cfg(target_os = "linux")]
 pub(crate) struct NamedHostApproval {
     host: std::sync::Arc<HostApproval>,
     name: String,
 }
 
+#[cfg(target_os = "linux")]
 impl NamedHostApproval {
     pub(crate) fn new(host: std::sync::Arc<HostApproval>, name: &str) -> Self {
         Self {
@@ -222,6 +224,7 @@ impl NamedHostApproval {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl ApprovalBackend for NamedHostApproval {
     fn request_approval(&self, request: &ApprovalRequest) -> Result<ApprovalDecision> {
         self.host.request_with_backend(Some(&self.name), request)

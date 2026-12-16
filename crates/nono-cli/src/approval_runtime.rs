@@ -63,6 +63,7 @@ pub(crate) fn build_approval_registry(
 /// A registry with an entry for each backend the policy configures, built by
 /// `route`: with `nono run --host`, each sends its approvals to the host under
 /// its own name, so the host runs the backend the policy named.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn host_routed_registry(
     backends: &BTreeMap<String, ApprovalBackendConfig>,
     default_backend: Option<String>,

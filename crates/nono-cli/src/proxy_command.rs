@@ -73,6 +73,7 @@ pub(crate) fn start_proxy(args: &ProxyArgs) -> Result<StartedProxy> {
 /// whose host runs it. It refuses loopback destinations, which are this
 /// machine's and not the client's, and keeps its network audit events for the
 /// caller to record through an audit sink.
+#[cfg(target_os = "linux")]
 pub(crate) fn start_remote_client_proxy(args: &ProxyArgs) -> Result<StartedProxy> {
     start_proxy_for(args, true)
 }

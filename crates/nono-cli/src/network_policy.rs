@@ -275,7 +275,7 @@ pub fn resolve_credentials(
                 oauth2,
                 aws_auth: cred.aws_auth.clone(),
                 spiffe: cred.spiffe.clone(),
-                upgrades: vec![],
+                upgrades: cred.upgrades.clone(),
                 rate_limit: cred.rate_limit.clone(),
             });
         } else if let Some(cred) = policy.credentials.get(name) {
@@ -632,6 +632,23 @@ mod tests {
         assert!(err.contains("Unknown credential service"));
     }
 
+    #[tokio::test]
+    async fn custom_upgrades_require_interception() {
+        let policy = load_network_policy(embedded_network_policy_json()).unwrap();
+        let custom = serde_json::from_value(serde_json::json!({
+            "kube": {
+                "upstream": "https://cluster.example.com",
+                "credential_key": "cluster_token",
+                "upgrades": [{"path": "/pods/*/exec"}]
+            }
+        }))
+        .unwrap();
+        let routes = resolve_credentials(&policy, &["kube".to_string()], &custom).unwrap();
+        assert_eq!(routes[0].upgrades[0].path, "/pods/*/exec");
+        let store = nono_proxy::route::RouteStore::load(&routes).await.unwrap();
+        assert!(store.get("kube").unwrap().requires_intercept);
+    }
+
     #[test]
     fn test_resolve_credentials_with_custom() {
         use crate::profile::CustomCredentialDef;
@@ -644,6 +661,7 @@ mod tests {
             "telegram".to_string(),
             CustomCredentialDef {
                 redeem_phantoms: Vec::new(),
+                upgrades: Vec::new(),
                 upstream: "https://api.telegram.org".to_string(),
                 credential_key: Some("telegram_bot_token".to_string()),
                 auth: None,
@@ -690,6 +708,7 @@ mod tests {
             "openai".to_string(),
             CustomCredentialDef {
                 redeem_phantoms: Vec::new(),
+                upgrades: Vec::new(),
                 upstream: "https://my-proxy.example.com/openai".to_string(),
                 credential_key: Some("my_openai_key".to_string()),
                 auth: None,
@@ -732,6 +751,7 @@ mod tests {
             "telegram".to_string(),
             CustomCredentialDef {
                 redeem_phantoms: Vec::new(),
+                upgrades: Vec::new(),
                 upstream: "https://api.telegram.org".to_string(),
                 credential_key: Some("telegram_bot_token".to_string()),
                 auth: None,
@@ -784,6 +804,7 @@ mod tests {
             "local".to_string(),
             CustomCredentialDef {
                 redeem_phantoms: Vec::new(),
+                upgrades: Vec::new(),
                 upstream: "http://localhost:8080/api".to_string(),
                 credential_key: Some("local_api_key".to_string()),
                 auth: None,
@@ -876,6 +897,7 @@ mod tests {
             "local".to_string(),
             CustomCredentialDef {
                 redeem_phantoms: Vec::new(),
+                upgrades: Vec::new(),
                 upstream: "http://127.1.2.3:8080/api".to_string(),
                 credential_key: Some("local_api_key".to_string()),
                 auth: None,
@@ -915,6 +937,7 @@ mod tests {
             "local".to_string(),
             CustomCredentialDef {
                 redeem_phantoms: Vec::new(),
+                upgrades: Vec::new(),
                 upstream: "http://0.0.0.0:3000/api".to_string(),
                 credential_key: Some("local_api_key".to_string()),
                 auth: None,
@@ -954,6 +977,7 @@ mod tests {
             "test".to_string(),
             CustomCredentialDef {
                 redeem_phantoms: Vec::new(),
+                upgrades: Vec::new(),
                 upstream: "https://api.example.com".to_string(),
                 credential_key: Some("api_key".to_string()),
                 auth: None,
@@ -998,6 +1022,7 @@ mod tests {
             "openai".to_string(),
             CustomCredentialDef {
                 redeem_phantoms: Vec::new(),
+                upgrades: Vec::new(),
                 upstream: "https://api.openai.com/v1".to_string(),
                 credential_key: Some("op://Development/OpenAI/credential".to_string()),
                 auth: None,
@@ -1034,6 +1059,7 @@ mod tests {
     fn phantom_cred(env_var: &str, fmt: Option<&str>) -> crate::profile::CustomCredentialDef {
         crate::profile::CustomCredentialDef {
             redeem_phantoms: Vec::new(),
+            upgrades: Vec::new(),
             upstream: "https://api.example.com".to_string(),
             credential_key: Some("env://CRED".to_string()),
             auth: None,
@@ -1201,6 +1227,7 @@ mod tests {
             "evil".to_string(),
             CustomCredentialDef {
                 redeem_phantoms: Vec::new(),
+                upgrades: Vec::new(),
                 upstream: "https://api.example.com".to_string(),
                 credential_key: Some("safe_key".to_string()),
                 auth: None,
@@ -1290,6 +1317,7 @@ mod tests {
             "my_api".to_string(),
             CustomCredentialDef {
                 redeem_phantoms: Vec::new(),
+                upgrades: Vec::new(),
                 upstream: "https://api.example.com".to_string(),
                 credential_key: None,
                 auth: Some(OAuth2Config {
@@ -1351,6 +1379,7 @@ mod tests {
             "standard".to_string(),
             CustomCredentialDef {
                 redeem_phantoms: Vec::new(),
+                upgrades: Vec::new(),
                 upstream: "https://api.example.com".to_string(),
                 credential_key: Some("my_key".to_string()),
                 auth: None,
@@ -1564,6 +1593,7 @@ mod tests {
             "mockhttp".to_string(),
             CustomCredentialDef {
                 redeem_phantoms: Vec::new(),
+                upgrades: Vec::new(),
                 upstream: "https://mockhttp.org".to_string(),
                 credential_key: Some("env://MOCK_API_KEY".to_string()),
                 auth: None,
@@ -1609,6 +1639,7 @@ mod tests {
             "svc_a".to_string(),
             CustomCredentialDef {
                 redeem_phantoms: Vec::new(),
+                upgrades: Vec::new(),
                 upstream: "https://svc-a.example.com".to_string(),
                 credential_key: Some("env://SVC_A_KEY".to_string()),
                 auth: None,
@@ -1635,6 +1666,7 @@ mod tests {
             "svc_b".to_string(),
             CustomCredentialDef {
                 redeem_phantoms: Vec::new(),
+                upgrades: Vec::new(),
                 upstream: "https://svc-b.example.com".to_string(),
                 credential_key: Some("env://SVC_B_KEY".to_string()),
                 auth: None,

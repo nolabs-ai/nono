@@ -1206,12 +1206,15 @@ where
     };
     let service = selected.map(|selected| selected.id);
     let route = selected.map(|selected| selected.route);
+    let oauth2_route = service.and_then(|s| ctx.credential_store.get_oauth2(s));
+    let spiffe_assertion_route = service.and_then(|s| ctx.credential_store.get_spiffe_assertion(s));
+    let aws_route = service.and_then(|s| ctx.credential_store.get_aws(s));
 
     if is_websocket_upgrade
         && (route.is_some_and(|rt| rt.has_spiffe_source())
-            || service
-                .and_then(|s| ctx.credential_store.get_aws(s))
-                .is_some())
+            || oauth2_route.is_some()
+            || spiffe_assertion_route.is_some()
+            || aws_route.is_some())
     {
         audit::log_denied(
             ctx.audit_log,
@@ -1238,14 +1241,8 @@ where
             .await;
     }
 
-    // OAuth2 presence only affects the audit `managed_credential_active` flag
-    // on this path; injection is not performed for intercepted requests.
-    let oauth2_route = service.and_then(|s| ctx.credential_store.get_oauth2(s));
-    let spiffe_assertion_route = service.and_then(|s| ctx.credential_store.get_spiffe_assertion(s));
-
     // Early branch: AWS SigV4 path is completely self-contained and runs
     // before resolve_managed_credential.
-    let aws_route = service.and_then(|s| ctx.credential_store.get_aws(s));
     if let Some(aws) = aws_route {
         // `has_aws_route` guarantees the pre-read for any host with an AWS route.
         let (Some(headers), Some(operation)) = (aws_headers, resolved_operation.as_ref()) else {
@@ -2450,12 +2447,18 @@ fn build_websocket_upstream_request(
     redeem_phantoms: &[String],
     nonce_resolver: Option<&dyn crate::token::NonceResolver>,
 ) -> Result<Zeroizing<String>> {
-    let injected_header_names = reverse::injected_credential_header_names(cred);
-    let filtered_headers =
-        reverse::filter_headers_for_upgrade(&req.header_bytes, &injected_header_names)?;
+    let transformed_path = Zeroizing::new(reverse::transform_path_for_credential(cred, &req.path)?);
+    let mut strip_headers = reverse::injected_credential_header_names(cred);
+    if let Some(cred) = cred.filter(|c| !c.proxy_header_name.is_empty()) {
+        strip_headers.push(cred.proxy_header_name.clone());
+    }
+    let filtered_headers = reverse::filter_headers_for_upgrade(&req.header_bytes, &strip_headers)?;
     let mut request = Zeroizing::new(format!(
         "{} {} {}\r\nHost: {}\r\n",
-        req.method, req.path, req.version, upstream_authority
+        req.method,
+        transformed_path.as_str(),
+        req.version,
+        upstream_authority
     ));
     if let Some(cred) = cred {
         reverse::inject_credential_for_mode(cred, &mut request);
@@ -4887,6 +4890,46 @@ mod tests {
     }
 
     #[test]
+    fn websocket_request_transforms_target_and_strips_proxy_credentials() {
+        use crate::config::InjectMode;
+
+        let mut cred = crate::credential::LoadedCredential {
+            inject_mode: InjectMode::QueryParam,
+            proxy_inject_mode: InjectMode::Header,
+            raw_credential: Zeroizing::new("managed".into()),
+            header_name: String::new(),
+            proxy_header_name: "Authorization".into(),
+            header_value: Zeroizing::new(String::new()),
+            extra_headers: vec![],
+            path_pattern: None,
+            proxy_path_pattern: None,
+            path_replacement: None,
+            query_param_name: Some("key".into()),
+            proxy_query_param_name: None,
+        };
+        let mut req = templated_ws_request("client");
+        req.path = "/socket?key=client&v=1".into();
+        let build = |req: &ParsedRequest, cred: &crate::credential::LoadedCredential| {
+            build_websocket_upstream_request(req, "chat.example", Some(cred), None, &[], None)
+        };
+        let outbound = build(&req, &cred).unwrap();
+        assert!(outbound.starts_with("GET /socket?key=managed&v=1 HTTP/1.1\r\n"));
+        assert!(!outbound.contains("client"));
+
+        cred.inject_mode = InjectMode::UrlPath;
+        cred.path_pattern = Some("/bot{}/".into());
+        cred.query_param_name = None;
+        cred.proxy_inject_mode = InjectMode::QueryParam;
+        cred.proxy_query_param_name = Some("key".into());
+        cred.proxy_header_name.clear();
+        req.header_bytes = b"Connection: Upgrade\r\nUpgrade: websocket\r\n".to_vec();
+        assert!(build(&req, &cred).is_err());
+        req.path = "/botclient/socket?key=client&v=1".into();
+        let outbound = build(&req, &cred).unwrap();
+        assert!(outbound.starts_with("GET /botmanaged/socket?v=1 HTTP/1.1\r\n"));
+    }
+
+    #[test]
     fn websocket_request_resolves_templated_phantom() {
         let phantom = format!("sk-ant-oat01-{}", "a".repeat(64));
         let resolver = TemplatedTestResolver {
@@ -4925,6 +4968,44 @@ mod tests {
                 Some(&resolver),
             )
             .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn websocket_upgrade_requires_endpoint_approval() {
+        let pattern = "/api/v1/namespaces/*/pods/*/exec";
+        let mut route = credential_route_with(crate::config::EndpointPolicyConfig {
+            approve: vec![policy_rule("GET", pattern, None)],
+            ..Default::default()
+        });
+        route.upgrades.push(crate::config::WebSocketRuleConfig {
+            path: pattern.into(),
+        });
+        let store = RouteStore::load(&[route]).await.unwrap();
+        let backend = RecordingBackend::new(nono::ApprovalDecision::Granted);
+        let registry = crate::approval::ApprovalBackendRegistry::singleton(backend.clone());
+        let target = "/api/v1/namespaces/dev/pods/web/exec";
+        let selection = select_intercept_route(
+            &store,
+            "example.com",
+            443,
+            InterceptRouteRequest {
+                method: "GET",
+                path: target,
+                websocket_path: Some(target),
+                operation: None,
+            },
+            None,
+            Some(&registry),
+        )
+        .await;
+        assert!(
+            matches!(selection, RouteSelection::Selected(Some(route)) if route.id == "example_https")
+        );
+        assert_eq!(backend.calls(), 1);
+        assert!(
+            matches!(backend.last(), nono::ApprovalRequest::Endpoint { method, path, .. }
+            if method == "GET" && path == target)
         );
     }
 
@@ -5046,17 +5127,39 @@ mod tests {
         let (mut client_test_side, mut proxy_client_side) = tokio::io::duplex(4096);
         let (mut proxy_upstream_side, mut upstream_test_side) = tokio::io::duplex(4096);
 
-        let request = Zeroizing::new(format!(
-            "GET /socket HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: {RFC6455_CLIENT_KEY}\r\nSec-WebSocket-Version: 13\r\n\r\n"
-        ));
+        let cred = crate::credential::LoadedCredential {
+            inject_mode: crate::config::InjectMode::Header,
+            proxy_inject_mode: crate::config::InjectMode::Header,
+            raw_credential: Zeroizing::new("managed".into()),
+            header_name: "Authorization".into(),
+            proxy_header_name: "X-Proxy-Token".into(),
+            header_value: Zeroizing::new("Bearer managed".into()),
+            extra_headers: vec![],
+            path_pattern: None,
+            proxy_path_pattern: None,
+            path_replacement: None,
+            query_param_name: None,
+            proxy_query_param_name: None,
+        };
         let req = ParsedRequest {
             method: "GET".to_string(),
             path: "/socket".to_string(),
             version: "HTTP/1.1".to_string(),
-            header_bytes: Vec::new(),
+            header_bytes: format!(
+                "Authorization: Bearer client\r\nx-proxy-token: client\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: {RFC6455_CLIENT_KEY}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: v5.channel.k8s.io\r\n"
+            ).into_bytes(),
             buffered: b"early-client-frame".to_vec(),
             body: None,
         };
+        let request = build_websocket_upstream_request(
+            &req,
+            "example.com",
+            Some(&cred),
+            Some("cluster"),
+            &[],
+            None,
+        )
+        .unwrap();
 
         let tunnel_result = tokio::time::timeout(Duration::from_secs(5), async {
             let (tunnel, _driver) = tokio::join!(
@@ -5076,7 +5179,7 @@ mod tests {
                     // bytes, in order (regression test for the
                     // buffered-bytes drop).
                     let expected_upstream = format!(
-                        "GET /socket HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: {RFC6455_CLIENT_KEY}\r\nSec-WebSocket-Version: 13\r\n\r\nearly-client-frame"
+                        "GET /socket HTTP/1.1\r\nHost: example.com\r\nAuthorization: Bearer managed\r\nconnection: Upgrade\r\nupgrade: websocket\r\nsec-websocket-key: {RFC6455_CLIENT_KEY}\r\nsec-websocket-version: 13\r\nsec-websocket-protocol: v5.channel.k8s.io\r\n\r\nearly-client-frame"
                     );
                     let mut received = vec![0u8; expected_upstream.len()];
                     upstream_test_side.read_exact(&mut received).await.unwrap();

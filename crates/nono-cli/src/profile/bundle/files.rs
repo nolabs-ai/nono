@@ -425,6 +425,49 @@ pub(crate) fn export(source: &std::path::Path) -> Result<UnsignedBundle> {
     Ok(UnsignedBundle { statement, files })
 }
 
+/// Verify a bundle a host served over its supervisor connection.
+///
+/// A signed bundle is verified exactly as a platform bundle, against the key
+/// the host relayed with it. An unsigned one must match `digest` and the
+/// inventory. Either way the caller trusts the bundle because of the
+/// connection it came over; the signature only records who published it.
+pub(crate) fn verify_served(
+    manifest: &[u8],
+    signature: Option<(&Value, &PolicyTrustRoot)>,
+    files: &BTreeMap<String, Vec<u8>>,
+    digest: &str,
+    revision: i64,
+) -> Result<PolicySources> {
+    let encoded: BTreeMap<String, String> = files
+        .iter()
+        .map(|(path, bytes)| (path.clone(), STANDARD.encode(bytes)))
+        .collect();
+    if let Some((signature, root)) = signature {
+        let bundle = SignedBundle {
+            signature: signature.clone(),
+            files: encoded,
+        };
+        return verify(&bundle, root, digest, revision);
+    }
+    if manifest.len() > MAX_MANIFEST_BYTES {
+        return Err(invalid("manifest is too large"));
+    }
+    if digest != format!("sha256:{}", crate::platform_client::sha256_hex(manifest)) {
+        return Err(invalid(
+            "inventory does not match the bundle the host assigned",
+        ));
+    }
+    let statement: Value = serde_json::from_slice(manifest).map_err(|e| invalid(e.to_string()))?;
+    if let Some(signed_revision) = statement["predicate"]["revision"].as_i64()
+        && signed_revision != revision
+    {
+        return Err(invalid(format!(
+            "inventory revision does not match assigned revision {revision}"
+        )));
+    }
+    validate(&statement, &encoded)
+}
+
 fn validate(statement: &Value, files: &BTreeMap<String, String>) -> Result<PolicySources> {
     let parsed: InTotoStatement =
         serde_json::from_value(statement.clone()).map_err(|e| invalid(e.to_string()))?;

@@ -298,6 +298,9 @@ pub(crate) struct ExecutionFlags {
         std::collections::BTreeMap<String, crate::command_policy::ApprovalBackendConfig>,
     /// Default routing for `approval_backends`.
     pub(crate) approval_defaults: Option<crate::command_policy::ApprovalDefaultsConfig>,
+    /// The host that decides this session's approvals (`nono run --host`).
+    /// When set, `approval_backends` are the host's to run, not the guest's.
+    pub(crate) host: Option<crate::host_client::HostSession>,
 }
 
 impl ExecutionFlags {
@@ -371,6 +374,7 @@ impl ExecutionFlags {
             resolved_command_binaries: prepared.resolved_command_binaries.clone(),
             approval_backends: prepared.approval_backends.clone(),
             approval_defaults: prepared.approval_defaults.clone(),
+            host: None,
         })
     }
 }
@@ -415,6 +419,9 @@ pub(crate) fn prepare_run_launch_plan(
     }
 
     let mut prepared = prepare_sandbox(&args, silent)?;
+    if args.host.is_some() {
+        crate::host_client::validate_host_approvals(&prepared)?;
+    }
     validate_proxy_conflicts(&args, &prepared)?;
     validate_rollback_destination(run_args.rollback_dest.as_ref(), &prepared)?;
 
@@ -527,6 +534,7 @@ pub(crate) fn prepare_run_launch_plan(
             run_args.network_denial_audit_burst,
         )?,
         session_recording,
+        host: args.host.clone(),
         ..ExecutionFlags::from_prepared(&prepared, silent)?
     };
     Ok(LaunchPlan {
@@ -790,6 +798,8 @@ mod tests {
         RunArgs {
             sandbox,
             detached: false,
+            host: None,
+            host_session: None,
             detach_timeout_secs: None,
             rollback: false,
             no_rollback_prompt: false,

@@ -171,7 +171,7 @@ fn run_command_with_banner_and_update<T>(
 
 fn run_or_detach(mut args: RunArgs, silent: bool) -> Result<()> {
     if args.detached && std::env::var_os(DETACHED_LAUNCH_ENV).is_none() {
-        crate::platform_policy::prepare_start(&mut args.sandbox, silent)?;
+        crate::host_client::prepare_run_policy(&mut args, silent)?;
         run_detached_launch(args, silent)
     } else {
         output::print_banner(silent);

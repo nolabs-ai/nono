@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/nono",
     "crates/nono-cli",
+    "crates/nono-host",
     "crates/nono-proxy",
     "crates/nono-test-support",
     "bindings/c",

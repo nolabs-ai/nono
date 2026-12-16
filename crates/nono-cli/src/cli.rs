@@ -1071,6 +1071,9 @@ pub struct SandboxArgs {
     pub(crate) managed_profile: Option<crate::profile::bundle::ManagedProfile>,
     #[arg(skip)]
     pub(crate) policy_session: Option<crate::platform_policy::PolicySession>,
+    /// Set when the session's policy came from a host (`nono run --host`).
+    #[arg(skip)]
+    pub(crate) host: Option<crate::host_client::HostSession>,
     // ── Filesystem ───────────────────────────────────────────────────────
     /// Allow read+write access to a directory (recursive)
     #[arg(
@@ -1932,6 +1935,7 @@ impl From<WrapSandboxArgs> for SandboxArgs {
             policy_inputs: args.policy_inputs,
             managed_profile: None,
             policy_session: None,
+            host: None,
             allow: args.allow,
             read: args.read,
             write: args.write,
@@ -2004,6 +2008,29 @@ pub struct RunArgs {
     /// ALIAS(canonical="--detached", introduced="unreleased", remove_by="indefinite", issue="N/A")
     #[arg(long, alias = "detach", help_heading = "OPTIONS")]
     pub detached: bool,
+
+    /// Get this session's policy and decisions from a host supervisor, such as
+    /// vsock://2:10243 from inside a microVM (Linux only). The host serves the
+    /// profile, so --profile and --config cannot be used with it.
+    #[arg(
+        long,
+        value_name = "URL",
+        env = "NONO_HOST",
+        conflicts_with_all = ["profile", "config"],
+        help_heading = "OPTIONS"
+    )]
+    pub host: Option<String>,
+
+    /// Session identifier the host assigned to this launch, when a VM runs
+    /// more than one session
+    #[arg(
+        long,
+        value_name = "ID",
+        env = "NONO_HOST_SESSION",
+        requires = "host",
+        help_heading = "OPTIONS"
+    )]
+    pub host_session: Option<String>,
 
     /// Keep the agent terminal visible while waiting for remote approval
     #[arg(

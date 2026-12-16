@@ -22,6 +22,7 @@ fn apply_pre_fork_sandbox(
     caps: &CapabilitySet,
     silent: bool,
     #[cfg(target_os = "linux")] sandbox_policy: crate::profile::LinuxSandboxPolicy,
+    #[cfg(target_os = "linux")] deny_vsock: bool,
 ) -> Result<()> {
     if matches!(strategy, exec_strategy::ExecStrategy::Direct) {
         output::print_applying_sandbox(silent);
@@ -50,6 +51,9 @@ fn apply_pre_fork_sandbox(
                     )?;
                     Sandbox::apply_external()?;
                 }
+            }
+            if deny_vsock {
+                nono::sandbox::install_seccomp_deny_vsock()?;
             }
         }
 
@@ -483,6 +487,7 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
                 scoped_proxy_env_vars: &scoped_proxy_env_vars,
                 proxy_trust_bundle_paths: &tool_sandbox_trust_bundle_paths,
                 shared_broker: Some(shared_broker.clone()),
+                deny_vsock: flags.host.is_some(),
             },
         )?;
         runtime.grant_outer_caps(&mut caps)?;
@@ -568,6 +573,8 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
         flags.silent,
         #[cfg(target_os = "linux")]
         flags.sandbox_policy,
+        #[cfg(target_os = "linux")]
+        flags.host.is_some(),
     )?;
 
     // Session id shared across before- and after-hook so paired setup/teardown
@@ -825,6 +832,8 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
         #[cfg(target_os = "linux")]
         sandbox_policy: flags.sandbox_policy,
         #[cfg(target_os = "linux")]
+        deny_vsock: flags.host.is_some(),
+        #[cfg(target_os = "linux")]
         namespaces,
         #[cfg(target_os = "linux")]
         mount_mask: mount_mask.as_ref(),
@@ -861,14 +870,28 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
                 .approval_defaults
                 .as_ref()
                 .and_then(|d| d.backend.clone());
-            let concurrent_approvals = crate::approval_runtime::supervised_backend_is_concurrent(
-                &flags.approval_backends,
-                default_approval_backend.as_deref(),
-            );
-            let approval_backend = crate::approval_runtime::resolve_supervised_approval_backend(
-                &flags.approval_backends,
-                default_approval_backend,
-            )?;
+            // With a host, every decision is the host's: the profile's
+            // backends run there, and the host connection answers
+            // concurrently.
+            let (approval_backend, concurrent_approvals) = match &flags.host {
+                Some(host) => (
+                    Some(
+                        std::sync::Arc::new(crate::host_approval::HostApproval::new(host))
+                            as std::sync::Arc<dyn nono::ApprovalBackend>,
+                    ),
+                    true,
+                ),
+                None => (
+                    crate::approval_runtime::resolve_supervised_approval_backend(
+                        &flags.approval_backends,
+                        default_approval_backend.clone(),
+                    )?,
+                    crate::approval_runtime::supervised_backend_is_concurrent(
+                        &flags.approval_backends,
+                        default_approval_backend.as_deref(),
+                    ),
+                ),
+            };
             let exit_result = execute_supervised_runtime(SupervisedRuntimeContext {
                 session_socket_auth: flags.session_socket_auth,
                 config: &config,

@@ -1403,6 +1403,10 @@ fn enroll(client: &Client, args: &[&str]) -> std::process::Output {
         serde_json::from_slice(&fs::read(&path).expect("enrollment")).expect("JSON");
     fs::remove_file(path).expect("clear fixture enrollment");
     fs::remove_file(&client.cache).expect("clear fixture pin");
+    token_enroll(client, &state, args)
+}
+
+fn token_enroll(client: &Client, state: &serde_json::Value, args: &[&str]) -> std::process::Output {
     client
         .test
         .command()
@@ -2233,6 +2237,128 @@ fn confirmed_unenrollment_disables_startup_and_retains_identity_for_reactivation
         assert!(!String::from_utf8_lossy(&output.stdout).contains("MUST_NOT_RUN"));
         assert!(String::from_utf8_lossy(&output.stderr).contains("device is unenrolled"));
     }
+}
+
+#[test]
+fn purge_local_works_offline_after_confirmed_unenrollment_and_can_run_again() {
+    let mut client = Client::new(None);
+    let enrollment = client.test.home().join(".config/nono/platform.json");
+    let policy = client.test.state().join("nono/platform-policy");
+    let policy_records = || fs::read_dir(&policy).map_or(0, |entries| entries.count());
+    let unenroll = |extra: &[&str]| {
+        let output = client
+            .test
+            .command()
+            .args(["platform", "unenroll"])
+            .args(extra)
+            .output()
+            .expect("unenroll");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    assert!(unenroll(&[]).contains("platform access disabled"));
+    assert_eq!(policy_records(), 1);
+    client.platform.stop();
+    let purged = unenroll(&["--purge-local"]);
+    assert!(purged.contains("Local records"));
+    assert!(purged.contains("not created by nono"));
+    assert!(unenroll(&["--purge-local"]).contains("Not enrolled with a platform."));
+    assert!(!enrollment.exists());
+    assert!(
+        client.test.root().join("device-key").exists(),
+        "a key file the user supplied to enroll is not nono's to delete"
+    );
+    assert_eq!(policy_records(), 0);
+}
+
+#[test]
+fn token_enrollment_after_purge_needs_no_manual_cleanup() {
+    let client = Client::new(None);
+    let state: serde_json::Value = serde_json::from_slice(
+        &fs::read(client.test.home().join(".config/nono/platform.json")).expect("enrollment"),
+    )
+    .expect("JSON");
+    let blocked = token_enroll(&client, &state, &[]);
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("unenroll --purge-local"));
+    let purged = client
+        .test
+        .command()
+        .args(["platform", "unenroll", "--purge-local"])
+        .output()
+        .expect("purge");
+    assert!(
+        purged.status.success(),
+        "{}",
+        String::from_utf8_lossy(&purged.stderr)
+    );
+    let enrolled = token_enroll(&client, &state, &[]);
+    assert!(
+        enrolled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&enrolled.stderr)
+    );
+    assert!(String::from_utf8_lossy(&enrolled.stdout).contains("Device enrolled"));
+}
+
+#[test]
+fn blocked_enrollment_names_the_purge_while_its_platform_is_offline() {
+    let mut client = Client::new(None);
+    let state: serde_json::Value = serde_json::from_slice(
+        &fs::read(client.test.home().join(".config/nono/platform.json")).expect("enrollment"),
+    )
+    .expect("JSON");
+    client.platform.stop();
+    let blocked = token_enroll(&client, &state, &[]);
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("unenroll --purge-local"));
+}
+
+#[test]
+fn deleting_a_key_with_queued_audit_requires_local_only() {
+    let client = Client::new(None);
+    let enrollment = client.test.home().join(".config/nono/platform.json");
+    let key = client.test.root().join("device-key");
+    let output = client
+        .test
+        .command()
+        .args(["run", "--profile", "default", "--", "/bin/echo", "QUEUED"])
+        .output()
+        .expect("run");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let refused = client
+        .test
+        .command()
+        .args(["platform", "unenroll", "--delete-key"])
+        .output()
+        .expect("unenroll");
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("1 queued audit sessions"));
+    assert!(key.exists());
+    let stored: serde_json::Value =
+        serde_json::from_slice(&fs::read(&enrollment).expect("state")).expect("JSON");
+    assert_ne!(stored["unenrolled"], true, "a refusal changes nothing");
+    let abandoned = client
+        .test
+        .command()
+        .args(["platform", "unenroll", "--delete-key", "--local-only"])
+        .output()
+        .expect("unenroll");
+    assert!(
+        abandoned.status.success(),
+        "{}",
+        String::from_utf8_lossy(&abandoned.stderr)
+    );
+    assert!(String::from_utf8_lossy(&abandoned.stdout).contains("Pending uploads"));
+    assert!(!key.exists());
 }
 
 #[test]

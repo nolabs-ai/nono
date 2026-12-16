@@ -168,6 +168,12 @@ start sessions or supply an active platform identity. `--delete-key` requires
 explicit replacement authorization to enroll again; normal login never silently
 mints a new installation key to bypass a revoked registration.
 
+Once the platform has confirmed unenrollment, later unenroll runs do not
+contact it again. `--purge-local` removes the local records and any key nono
+created, so a later login or token enrollment creates a new installation
+identity. It refuses a revoked registration, whose local record is what lets
+login report the revocation.
+
 Only a human operator with `enrollment_token:create` and applicable fresh MFA
 can call `POST /api/v1/tenants/{tenant}/enrollment/subjects/{subject}/restore`.
 It returns 204 and changes a revoked device to `unenrolled`, preserving policy

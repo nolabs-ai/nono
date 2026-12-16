@@ -2798,7 +2798,7 @@ pub enum PlatformCommands {
     /// Unenroll this device on the platform and disable its local enrollment
     #[command(help_template = COMMAND_HELP, next_help_heading = "OPTIONS")]
     #[command(
-        after_help = "EXAMPLES:\n  nono platform unenroll\n  nono platform unenroll --delete-key\n  nono platform unenroll --local-only"
+        after_help = "EXAMPLES:\n  nono platform unenroll\n  nono platform unenroll --delete-key\n  nono platform unenroll --local-only\n  nono platform unenroll --purge-local"
     )]
     Unenroll(PlatformUnenrollArgs),
 }
@@ -2955,6 +2955,10 @@ pub struct PlatformUnenrollArgs {
     /// Also delete the local signing key (the next enrollment mints a new one)
     #[arg(long)]
     pub delete_key: bool,
+
+    /// Remove this enrollment's local records and signing key, ready to enroll with another platform
+    #[arg(long)]
+    pub purge_local: bool,
 
     /// Print help
     #[arg(long, short = 'h', action = clap::ArgAction::Help, help_heading = "OPTIONS")]

@@ -202,6 +202,12 @@ pub(crate) fn guard_command(command: &Commands, silent: bool) -> Result<()> {
     if !restricted {
         return Ok(());
     }
+    // This refusal does not depend on policy, so give it even when the old
+    // platform cannot be reached for the check below.
+    if matches!(command, Commands::Platform(args) if matches!(args.command, PlatformCommands::Enroll(_)))
+    {
+        platform_client::refuse_existing_enrollment()?;
+    }
     let Some(state) = platform_client::load_state()? else {
         return Ok(());
     };

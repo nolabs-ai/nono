@@ -446,6 +446,8 @@ fn build_launch_options(args: &ProxyArgs) -> Result<ProxyLaunchOptions> {
         // prompts for every host instead of allowing all of them.
         network_approval_backends,
         network_approval_defaults: network.and_then(|n| n.approval_defaults.clone()),
+        // Validated with the routes and capture hosts like `nono run`.
+        no_proxy: network.map(|n| n.no_proxy.clone()).unwrap_or_default(),
         ..ProxyLaunchOptions::default()
     })
 }
@@ -896,6 +898,58 @@ mod tests {
         assert_eq!(config.routes.len(), 1);
         assert_eq!(config.routes[0].prefix, "example");
         assert_eq!(config.routes[0].upstream, "https://api.example.com");
+        Ok(())
+    }
+
+    #[test]
+    fn profile_no_proxy_cannot_bypass_a_capture_only_provider()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let _lock = ENV_LOCK
+            .lock()
+            .map_err(|_| std::io::Error::other("env lock poisoned"))?;
+        let _env = cleared_env();
+        let dir = tempfile::tempdir()?;
+        let profile_path = dir.path().join("capture-only.json");
+        // A provider with token endpoints and no credential route, on an
+        // otherwise open network.
+        std::fs::write(
+            &profile_path,
+            r#"{
+                "meta": { "name": "capture-only" },
+                "network": { "no_proxy": [".example.com"] },
+                "credential_providers": {
+                    "example": {
+                        "type": "oauth_capture",
+                        "token_endpoints": [{
+                            "host": "https://auth.example.com",
+                            "path": "/oauth/token",
+                            "response_fields": [{ "path": "access_token" }]
+                        }],
+                        "api_hosts": ["https://api.example.com"]
+                    }
+                }
+            }"#,
+        )?;
+
+        let profile_path_arg = profile_path.to_string_lossy();
+        let args = parse_args(&["--profile", profile_path_arg.as_ref()]);
+        let opts = build_launch_options(&args)?;
+        assert!(opts.is_active(), "capture alone must start the proxy");
+        assert_eq!(opts.no_proxy, vec![".example.com".to_string()]);
+
+        let config = build_proxy_config_from_flags(&opts)?;
+        assert_eq!(config.oauth_capture.len(), 1);
+        let started = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(nono_proxy::server::start(config));
+        let error = match started {
+            Ok(_) => {
+                return Err("a NO_PROXY entry covering the token host must refuse startup".into());
+            }
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("auth.example.com"), "{error}");
         Ok(())
     }
 

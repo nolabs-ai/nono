@@ -401,6 +401,11 @@
             { "type": "null" }
           ],
           "description": "Optional human-invoked lifecycle helper commands. Commands are executed without a shell."
+        },
+        "narrow_network": {
+          "type": "boolean",
+          "default": true,
+          "description": "Whether the provider puts the session on a domain allowlist of its hosts. Set false only when sign-in happens outside the sandbox; a sign-in started inside an open sandbox is then not protected."
         }
       }
     },

@@ -27,6 +27,8 @@ use std::{
     time::Duration,
 };
 
+const ENROLLMENT_TOKEN: &str = "test-token";
+
 fn digest(bytes: &[u8]) -> String {
     format!(
         "sha256:{}",
@@ -99,6 +101,24 @@ impl Client {
         include_pack: bool,
         groups: serde_json::Value,
         alternatives: Vec<(&'static str, serde_json::Value)>,
+    ) -> Self {
+        Self::with_assignment(
+            profile,
+            include_pack,
+            groups,
+            alternatives,
+            "device",
+            "device",
+        )
+    }
+
+    fn with_assignment(
+        profile: Option<serde_json::Value>,
+        include_pack: bool,
+        groups: serde_json::Value,
+        alternatives: Vec<(&'static str, serde_json::Value)>,
+        subject_kind: &'static str,
+        subject_id: &'static str,
     ) -> Self {
         let test = nono_test!("managed-policy");
         let allowed = test.root().join("allowed.txt");
@@ -186,11 +206,11 @@ impl Client {
         let config = test.home().join(".config/nono");
         fs::create_dir_all(&config).expect("config");
         fs::write(config.join("platform.json"), json!({
-            "protocol_version":"1", "platform_url":origin, "tenant_id":"tenant", "subject_id":"device",
-            "subject_kind":"device", "management_mode":"audit_only", "last_policy_mode":mode,
+            "protocol_version":"1", "platform_url":origin, "tenant_id":"tenant", "subject_id":subject_id,
+            "subject_kind":subject_kind, "management_mode":"audit_only", "last_policy_mode":mode,
             "key_algorithm":trust.algorithm, "key_ref":format!("file://{}",key_file.display()), "enrolled_at":"2026-01-01T00:00:00Z"
         }).to_string()).expect("enrollment");
-        let scope = serde_json::to_vec(&(&origin, "tenant", "device")).expect("scope");
+        let scope = serde_json::to_vec(&(&origin, "tenant", subject_id)).expect("scope");
         let cache = test.state().join("nono/platform-policy").join(format!(
             "{}.json",
             digest(&scope).trim_start_matches("sha256:")
@@ -217,7 +237,7 @@ impl Client {
             while !stop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let (path, request_id, select) = read_request(&mut stream);
+                        let (path, request_id, select, body) = read_request(&mut stream);
                         if matches!(path.as_str(), REFRESH_PATH | "/api/v1/enrollment/unenroll")
                             && status.load(Ordering::SeqCst) != 200
                         {
@@ -233,14 +253,18 @@ impl Client {
                             continue;
                         }
                         let response = if path == "/api/v1/enrollment/exchange" {
+                            let request: serde_json::Value =
+                                serde_json::from_slice(&body).expect("enrollment request");
+                            assert_eq!(request["subject_kind"], subject_kind);
+                            assert_eq!(request["token"], ENROLLMENT_TOKEN);
                             serde_json::to_vec(&json!({
-                                "protocol_version":"1","tenant_id":"tenant","subject_id":"device",
-                                "subject_kind":"device","management_mode":"audit_only",
+                                "protocol_version":"1","tenant_id":"tenant","subject_id":subject_id,
+                                "subject_kind":subject_kind,"management_mode":"audit_only",
                                 "enrolled_at":"2026-01-01T00:00:00Z","policy_trust_root":trust
                             }))
                             .expect("enrollment response")
                         } else if path == "/api/v1/enrollment/unenroll" {
-                            serde_json::to_vec(&json!({"protocol_version":"1","tenant_id":"tenant","subject_id":"device","unenrolled_at":chrono::Utc::now()})).expect("unenrollment confirmation")
+                            serde_json::to_vec(&json!({"protocol_version":"1","tenant_id":"tenant","subject_id":subject_id,"unenrolled_at":chrono::Utc::now()})).expect("unenrollment confirmation")
                         } else if path == TRUST_PATH {
                             serde_json::to_vec(&trust).expect("trust response")
                         } else {
@@ -294,7 +318,7 @@ impl Client {
                             let claims = AssignmentClaims {
                                 protocol_version: PROTOCOL.into(),
                                 tenant_id: "tenant".into(),
-                                subject_id: "device".into(),
+                                subject_id: subject_id.into(),
                                 request_id,
                                 issued_at: chrono::Utc::now(),
                                 management_mode: match response_mode.load(Ordering::SeqCst) {
@@ -354,7 +378,7 @@ impl Client {
     }
 }
 
-fn read_request(stream: &mut TcpStream) -> (String, String, Vec<String>) {
+fn read_request(stream: &mut TcpStream) -> (String, String, Vec<String>, Vec<u8>) {
     stream.set_nonblocking(false).expect("blocking stream");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -406,7 +430,7 @@ fn read_request(stream: &mut TcpStream) -> (String, String, Vec<String>) {
         );
         select = context.select;
     }
-    (path, request_id, select)
+    (path, request_id, select, body)
 }
 
 /// Export a profile document through the real CLI and sign it as the platform
@@ -1373,7 +1397,7 @@ fn explicit_refresh_repairs_cache_only_after_fresh_verification_and_preserves_pi
     }
 }
 
-fn enroll(client: &Client) -> std::process::Output {
+fn enroll(client: &Client, args: &[&str]) -> std::process::Output {
     let path = client.test.home().join(".config/nono/platform.json");
     let state: serde_json::Value =
         serde_json::from_slice(&fs::read(&path).expect("enrollment")).expect("JSON");
@@ -1388,21 +1412,46 @@ fn enroll(client: &Client) -> std::process::Output {
             "--url",
             state["platform_url"].as_str().expect("URL"),
             "--token",
-            "test-token",
+            ENROLLMENT_TOKEN,
             "--keyref",
             state["key_ref"].as_str().expect("key"),
-            "--name",
-            "Test laptop",
         ])
+        .args(args)
         .output()
         .expect("enroll")
+}
+
+#[test]
+fn workload_enrollment_with_a_one_time_token() {
+    let client = Client::with_assignment(
+        None,
+        false,
+        json!({}),
+        Vec::new(),
+        "workload",
+        "ci-workload",
+    );
+    let output = enroll(&client, &["--workload", "--name", "CI workload"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("Workload enrolled"), "{text}");
+    let state: serde_json::Value = serde_json::from_slice(
+        &fs::read(client.test.home().join(".config/nono/platform.json")).expect("saved enrollment"),
+    )
+    .expect("JSON");
+    assert_eq!(state["subject_kind"], "workload");
+    assert_eq!(state["subject_id"], "ci-workload");
 }
 
 #[test]
 fn enrollment_immediately_verifies_and_reports_the_effective_assignment() {
     for advisory in [false, true] {
         let client = Client::new(advisory.then(static_profile));
-        let output = enroll(&client);
+        let output = enroll(&client, &["--name", "Test laptop"]);
         assert!(
             output.status.success(),
             "{}",
@@ -1456,7 +1505,7 @@ fn failed_enrollment_policy_check_keeps_identity_and_can_be_retried() {
         } else {
             client.platform.refresh_status.store(503, Ordering::SeqCst);
         }
-        let output = enroll(&client);
+        let output = enroll(&client, &["--name", "Test laptop"]);
         assert!(!output.status.success());
         let text = String::from_utf8_lossy(&output.stdout);
         assert!(
@@ -2628,6 +2677,199 @@ fn advisory_selection_fails_closed_without_a_fresh_offer() {
 }
 
 #[test]
+fn an_unavailable_selection_says_what_to_do_before_any_summary() {
+    // The revision belongs to the assignment, not the local profile, so a
+    // revision suffix is refused before the platform is asked for anything
+    // and before a policy summary suggests the launch is going ahead.
+    let client = client_with_agent_profiles();
+    client
+        .test
+        .write_profile("pinned", r#"{"extends":["@platform/codex:r2"]}"#);
+    let before = client.platform.requests.load(Ordering::SeqCst);
+    let pinned = local_layer_command(&client.test, "pinned")
+        .args(["--", "/bin/echo", "MUST_NOT_RUN"])
+        .output()
+        .expect("run");
+    assert!(!pinned.status.success());
+    assert!(!String::from_utf8_lossy(&pinned.stdout).contains("MUST_NOT_RUN"));
+    let stderr = String::from_utf8_lossy(&pinned.stderr);
+    assert!(stderr.contains("pins a revision"), "{stderr}");
+    assert!(stderr.contains("\"@platform/codex\""), "{stderr}");
+    assert!(!stderr.contains("Local profile override"), "{stderr}");
+    assert_eq!(client.platform.requests.load(Ordering::SeqCst), before);
+
+    // With nothing offered, the refusal says how a profile becomes offered and
+    // where to check, and status says the same plainly.
+    let bare = Client::new(Some(static_profile()));
+    bare.test
+        .write_profile("thin", r#"{"extends":"@platform/codex"}"#);
+    let refused = local_layer_command(&bare.test, "thin")
+        .args(["--", "/bin/echo", "MUST_NOT_RUN"])
+        .output()
+        .expect("run");
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("offers no alternatives"), "{stderr}");
+    assert!(stderr.contains("an administrator adds it"), "{stderr}");
+    assert!(
+        stderr.contains("nono platform status --refresh"),
+        "{stderr}"
+    );
+    let status = bare
+        .test
+        .command()
+        .args(["platform", "status", "--refresh"])
+        .output()
+        .expect("status");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&status.stdout),
+        String::from_utf8_lossy(&status.stderr)
+    );
+    assert!(text.contains("none offered by this assignment"), "{text}");
+}
+
+fn direct_platform_command(test: &NonoTest, base: &str) -> std::process::Command {
+    let mut command = test.command();
+    command.args([
+        "run",
+        "--no-rollback",
+        "--no-diagnostics",
+        "--profile",
+        base,
+    ]);
+    command
+}
+
+#[test]
+fn advisory_device_runs_an_assigned_profile_directly() {
+    // `--profile @platform/<selector>` runs the offered profile with no local
+    // file, and `--profile @platform` runs the assignment's own profile.
+    let client = client_with_agent_profiles();
+    let selected = client.test.home().join("selected.txt");
+    fs::write(&selected, "SELECTED_ACCESS").expect("selected file");
+    let output = direct_platform_command(&client.test, "@platform/codex")
+        .args(["--", "/bin/cat"])
+        .arg(&selected)
+        .output()
+        .expect("run");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("SELECTED_ACCESS"));
+    assert!(stderr.contains("codex · revision 3"), "{stderr}");
+    assert!(stderr.contains("@platform/codex"), "{stderr}");
+    assert!(!stderr.contains("Platform + local layer"), "{stderr}");
+    assert!(!stderr.contains("Overrides"), "{stderr}");
+    let records = sessions(&client);
+    assert_eq!(records.len(), 1);
+    let policy = &records[0]["policy"];
+    assert_eq!(policy["policy_source"], "platform");
+    assert_eq!(policy["selected_selector"], "codex");
+    assert_eq!(policy["assigned_profile"], "assigned-codex");
+    assert_eq!(policy["assigned_revision"], 3);
+    assert_eq!(policy["overrides"], json!([]));
+
+    let default = direct_platform_command(&client.test, "@platform")
+        .args(["--", "/bin/cat"])
+        .arg(&client.allowed)
+        .output()
+        .expect("run");
+    assert!(
+        default.status.success(),
+        "{}",
+        String::from_utf8_lossy(&default.stderr)
+    );
+    assert!(String::from_utf8_lossy(&default.stdout).contains("ASSIGNED_ACCESS"));
+    let record = sessions(&client)
+        .into_iter()
+        .find(|record| record["policy"]["selected_selector"].is_null())
+        .expect("a session on the assignment's own profile");
+    assert_eq!(record["policy"]["policy_source"], "platform");
+    assert_eq!(record["policy"]["assigned_profile"], "assigned");
+
+    // Inspection reads the same name the same way, through the verified offer.
+    let inspect = |args: &[&str]| client.test.command().args(args).output().expect("inspect");
+    let shown = inspect(&["profile", "show", "@platform/codex"]);
+    assert!(
+        shown.status.success(),
+        "{}",
+        String::from_utf8_lossy(&shown.stderr)
+    );
+    let selected_path = selected.to_string_lossy().into_owned();
+    let allowed_path = client.allowed.to_string_lossy().into_owned();
+    let why = |path: &str| {
+        let output = inspect(&["why", "--profile", "@platform/codex", "--path", path]);
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    assert!(why(&selected_path).contains("ALLOWED"));
+    assert!(why(&allowed_path).contains("DENIED"));
+    let unoffered = inspect(&["profile", "show", "@platform/claude-code"]);
+    assert!(!unoffered.status.success());
+    assert!(String::from_utf8_lossy(&unoffered.stderr).contains("does not offer"));
+    let before = client.platform.requests.load(Ordering::SeqCst);
+    let bundle = inspect(&["profile", "show", "@platform/codex", "--format", "bundle"]);
+    assert!(!bundle.status.success());
+    assert!(String::from_utf8_lossy(&bundle.stderr).contains("depends on a device assignment"));
+    assert_eq!(client.platform.requests.load(Ordering::SeqCst), before);
+}
+
+#[test]
+fn a_direct_platform_profile_fails_closed() {
+    let mut client = client_with_agent_profiles();
+    let refused = |client: &Client, args: &[&str]| {
+        let output = direct_platform_command(&client.test, args[0])
+            .args(&args[1..])
+            .args(["--", "/bin/echo", "MUST_NOT_RUN"])
+            .output()
+            .expect("run");
+        assert!(!output.status.success());
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("MUST_NOT_RUN"));
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+
+    let unoffered = refused(&client, &["@platform/claude-code"]);
+    assert!(unoffered.contains("does not offer"), "{unoffered}");
+    assert!(unoffered.contains("@platform/codex"), "{unoffered}");
+
+    // A revision suffix and an added layer are refused before any request.
+    let before = client.platform.requests.load(Ordering::SeqCst);
+    let pinned = refused(&client, &["@platform/codex:r2"]);
+    assert!(pinned.contains("pins a revision"), "{pinned}");
+    assert!(pinned.contains("\"@platform/codex\""), "{pinned}");
+    let layered = refused(&client, &["@platform/codex", "--extends", "default"]);
+    assert!(
+        layered.contains("runs the assigned profile as delivered"),
+        "{layered}"
+    );
+    assert_eq!(client.platform.requests.load(Ordering::SeqCst), before);
+
+    // Enforced mode still refuses `--profile`, platform or not.
+    client.platform.mode.store(2, Ordering::SeqCst);
+    let enforced = refused(&client, &["@platform"]);
+    assert!(
+        enforced.contains("--profile is not permitted"),
+        "{enforced}"
+    );
+
+    // Never a cached or local fallback.
+    client.platform.mode.store(1, Ordering::SeqCst);
+    assert!(
+        direct_platform_command(&client.test, "@platform/codex")
+            .args(["--", "/bin/echo", "DIRECT"])
+            .output()
+            .expect("run")
+            .status
+            .success()
+    );
+    client.platform.stop();
+    let offline = refused(&client, &["@platform/codex"]);
+    assert!(
+        offline.contains("platform policy startup failed"),
+        "{offline}"
+    );
+}
+
+#[test]
 fn a_tampered_alternative_fails_verification_before_the_command_runs() {
     let client = client_with_agent_profiles();
     client
@@ -2788,6 +3030,15 @@ fn platform_base_requires_enrollment_and_advisory_assignment() {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+        // Naming the base directly fails for the same reason, never as a file.
+        let direct = direct_platform_command(test, "@platform/codex")
+            .args(["--", "/bin/echo", "MUST_NOT_RUN"])
+            .output()
+            .expect("run");
+        assert!(!direct.status.success());
+        let stderr = String::from_utf8_lossy(&direct.stderr);
+        assert!(stderr.contains(reason), "{stderr}");
+        assert!(!stderr.contains("No such file"), "{stderr}");
         let validation = test
             .command()
             .args(["profile", "validate", "--json"])

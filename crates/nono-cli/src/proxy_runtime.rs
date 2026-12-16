@@ -42,6 +42,8 @@ pub(crate) struct ActiveProxyRuntime {
     pub(crate) tool_sandbox_trust_bundle_paths: Vec<std::path::PathBuf>,
     pub(crate) handle: Option<nono_proxy::server::ProxyHandle>,
     pub(crate) scoped_handles: Vec<nono_proxy::server::ProxyHandle>,
+    /// What credential providers did to the session's domain allowlist.
+    pub(crate) provider_network_effect: Option<ProviderNetworkEffect>,
 }
 
 type ScopedProxyRuntimes = (
@@ -2431,6 +2433,17 @@ pub(crate) fn parse_allow_endpoint_arg(
 pub(crate) fn build_proxy_config_from_flags(
     proxy: &ProxyLaunchOptions,
 ) -> Result<nono_proxy::config::ProxyConfig> {
+    build_proxy_config_with_provider_effect(proxy).map(|(config, _)| config)
+}
+
+/// Build the proxy configuration and report what credential providers did to
+/// the session's domain allowlist, so the launch can tell the user.
+pub(crate) fn build_proxy_config_with_provider_effect(
+    proxy: &ProxyLaunchOptions,
+) -> Result<(
+    nono_proxy::config::ProxyConfig,
+    Option<ProviderNetworkEffect>,
+)> {
     validate_proxy_launch_no_proxy_conflicts(proxy)?;
 
     let net_policy_json = crate::config::embedded::embedded_network_policy_json();
@@ -2614,7 +2627,7 @@ pub(crate) fn build_proxy_config_from_flags(
     proxy_config.enable_h2 = proxy.enable_h2;
     proxy_config.no_proxy = proxy.no_proxy.clone();
     proxy_config.enable_network_audit = !proxy.audit_disabled;
-    synthesize_credential_provider_proxy_config(proxy, &mut proxy_config)?;
+    let provider_effect = synthesize_credential_provider_proxy_config(proxy, &mut proxy_config)?;
     if !proxy_config.oauth_capture.is_empty() {
         proxy_config.oauth_capture_store_path = Some(
             crate::state_paths::user_state_dir()?
@@ -2623,7 +2636,7 @@ pub(crate) fn build_proxy_config_from_flags(
         );
     }
 
-    Ok(proxy_config)
+    Ok((proxy_config, provider_effect))
 }
 
 /// Build the credential-capture backend for a set of `credential_capture`
@@ -2670,13 +2683,26 @@ fn build_credential_capture_backend_with_registry(
     Ok(Some(Arc::new(backend)))
 }
 
+/// Hosts credential providers added to the session's domain allowlist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProviderNetworkEffect {
+    /// Providers whose hosts were added, sorted.
+    pub providers: Vec<String>,
+    /// True when the session would otherwise have had an open network.
+    pub narrowed: bool,
+    /// The session's whole allowlist after the providers' hosts were added.
+    pub allowlist: Vec<String>,
+}
+
 fn synthesize_credential_provider_proxy_config(
     proxy: &ProxyLaunchOptions,
     proxy_config: &mut nono_proxy::config::ProxyConfig,
-) -> Result<()> {
+) -> Result<Option<ProviderNetworkEffect>> {
     if proxy.credential_providers.is_empty() && proxy.credential_routes.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
+    let was_open = proxy_config.allowed_hosts.is_empty() && !proxy_config.strict_filter;
+    let mut narrowing_providers = BTreeSet::new();
 
     let mut consumers_by_provider: HashMap<String, Vec<String>> = HashMap::new();
     for route in &proxy.credential_routes {
@@ -2744,8 +2770,11 @@ fn synthesize_credential_provider_proxy_config(
                 .entry(route.provider.clone())
                 .or_default()
                 .push(format!("proxy.{prefix}"));
-            if let Some(host_port) = origin_host_port(api_host)? {
+            if provider.narrow_network
+                && let Some(host_port) = origin_host_port(api_host)?
+            {
                 push_unique(&mut proxy_config.allowed_hosts, host_port);
+                narrowing_providers.insert(route.provider.clone());
             }
         }
     }
@@ -2787,8 +2816,11 @@ fn synthesize_credential_provider_proxy_config(
                 request_nonce_fields: endpoint.request_nonce_fields.clone(),
                 passthrough_paths: endpoint.passthrough_paths.clone(),
             });
-            if let Some(host_port) = origin_host_port(&endpoint.host)? {
+            if provider.narrow_network
+                && let Some(host_port) = origin_host_port(&endpoint.host)?
+            {
                 push_unique(&mut proxy_config.allowed_hosts, host_port);
+                narrowing_providers.insert(name.clone());
             }
         }
         proxy_config
@@ -2800,7 +2832,14 @@ fn synthesize_credential_provider_proxy_config(
             });
     }
 
-    Ok(())
+    if narrowing_providers.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(ProviderNetworkEffect {
+        providers: narrowing_providers.into_iter().collect(),
+        narrowed: was_open,
+        allowlist: proxy_config.allowed_hosts.clone(),
+    }))
 }
 
 fn provider_route_prefix(route_name: &str, index: usize, total: usize) -> String {
@@ -2828,6 +2867,137 @@ fn origin_host_port(origin: &str) -> Result<Option<String>> {
         return Ok(None);
     };
     Ok(Some(format!("{}:{}", host.to_lowercase(), port)))
+}
+
+/// `host:port` of every token endpoint whose provider narrows the network:
+/// the hosts the sandbox must reach only through OAuth capture.
+fn narrowing_capture_hosts(
+    proxy: &ProxyLaunchOptions,
+    config: &nono_proxy::config::ProxyConfig,
+) -> Result<Vec<String>> {
+    let mut hosts = Vec::new();
+    for capture in &config.oauth_capture {
+        let narrows = proxy
+            .credential_providers
+            .get(&capture.provider)
+            .is_none_or(|provider| provider.narrow_network);
+        if !narrows {
+            continue;
+        }
+        for endpoint in &capture.token_endpoints {
+            if let Some(host_port) = origin_host_port(&endpoint.host)? {
+                push_unique(&mut hosts, host_port);
+            }
+        }
+    }
+    Ok(hosts)
+}
+
+fn split_host_port(host_port: &str) -> (&str, Option<u16>) {
+    match host_port.rsplit_once(':') {
+        Some((host, port)) => (host, port.parse().ok()),
+        None => (host_port, None),
+    }
+}
+
+/// Whether direct grants reach `host_port` outside the proxy: a TCP connect
+/// grant reaches every host on its port, and a loopback port grant reaches a
+/// token endpoint on loopback. Loopback port 0 grants every localhost port
+/// (Seatbelt's wildcard).
+fn direct_grant_reaches(
+    host_port: &str,
+    connect_ports: &[u16],
+    loopback_ports: &[u16],
+    loopback_ranges: &[(u16, u16)],
+) -> bool {
+    let (_, Some(port)) = split_host_port(host_port) else {
+        return false;
+    };
+    connect_ports.contains(&port)
+        || (nono_proxy::route::is_loopback_host_port(host_port)
+            && (loopback_ports.contains(&port)
+                || loopback_ports.contains(&0)
+                || loopback_ranges
+                    .iter()
+                    .any(|&(start, end)| (start..=end).contains(&port))))
+}
+
+/// Refuse a session whose direct grants reach a token endpoint, since the
+/// sandbox could then complete the exchange outside capture.
+fn reject_direct_grants_to_capture_hosts(
+    proxy: &ProxyLaunchOptions,
+    config: &nono_proxy::config::ProxyConfig,
+    caps: &CapabilitySet,
+) -> Result<()> {
+    for host_port in narrowing_capture_hosts(proxy, config)? {
+        if direct_grant_reaches(
+            &host_port,
+            caps.tcp_connect_ports(),
+            caps.localhost_ports(),
+            caps.localhost_port_ranges(),
+        ) {
+            return Err(NonoError::ConfigParse(format!(
+                "a direct network grant (tcp_connect_ports, open_port or open_port_range) \
+                 would let the sandbox reach OAuth token endpoint {host_port} without capture; \
+                 remove the grant or set narrow_network: false on a provider whose sign-in \
+                 happens outside the sandbox"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// A command sandbox never captures OAuth logins: it reaches the network
+/// directly or through its own proxy, which has no capture. Refuse a command
+/// whose network can reach a token endpoint, since it would receive real
+/// tokens.
+fn reject_command_access_to_capture_hosts(
+    capture_hosts: &[String],
+    sandbox: &crate::command_policy::CommandSandboxConfig,
+    routes: &[nono_proxy::config::RouteConfig],
+    scope: &str,
+) -> Result<()> {
+    let network = sandbox.network.as_ref();
+    let filter =
+        network.map(|network| nono_proxy::filter::ProxyFilter::new_strict(&network.allow_domain));
+    let loopback_ranges: Vec<(u16, u16)> = network
+        .map(|network| {
+            network
+                .open_port_range
+                .iter()
+                .map(|&[start, end]| (start, end))
+                .collect()
+        })
+        .unwrap_or_default();
+    for host_port in capture_hosts {
+        let (host, _) = split_host_port(host_port);
+        // Routes are checked even without a network block: a proxy credential
+        // alone gives the command a scoped proxy that serves its routes.
+        let via_route = routes
+            .iter()
+            .any(|route| nono_proxy::route::route_upstream_covers(route, host_port));
+        let via_network = network.is_some_and(|network| {
+            network.allow_all
+                || filter.as_ref().is_some_and(|filter| {
+                    filter.check_host_with_ips(host, &[]).is_allowed()
+                        || filter.check_host_with_ips(host_port, &[]).is_allowed()
+                })
+                || direct_grant_reaches(
+                    host_port,
+                    &network.tcp_connect_ports,
+                    &network.open_port,
+                    &loopback_ranges,
+                )
+        });
+        if via_route || via_network {
+            return Err(NonoError::ConfigParse(format!(
+                "command '{scope}' may reach OAuth token endpoint {host_port}, but command \
+                 sandboxes do not capture OAuth logins; run the login in the session sandbox \
+                 or remove the host from the command's network"
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[must_use = "proxy launch no_proxy conflict validation result must be handled"]
@@ -3108,6 +3278,7 @@ pub(crate) fn start_proxy_runtime(
             tool_sandbox_trust_bundle_paths: Vec::new(),
             handle: None,
             scoped_handles: Vec::new(),
+            provider_network_effect: None,
         });
     };
     if !proxy.is_active() {
@@ -3118,6 +3289,7 @@ pub(crate) fn start_proxy_runtime(
             tool_sandbox_trust_bundle_paths: Vec::new(),
             handle: None,
             scoped_handles: Vec::new(),
+            provider_network_effect: None,
         });
     }
 
@@ -3127,8 +3299,10 @@ pub(crate) fn start_proxy_runtime(
         secret_registry.register(env_var, value);
     }
     let _source_env_guard = ScopedEnvVars::set(&proxy.proxy_source_env_vars);
-    let mut proxy_config = build_proxy_config_from_flags(proxy)?;
+    let (mut proxy_config, provider_network_effect) =
+        build_proxy_config_with_provider_effect(proxy)?;
     proxy_config.direct_connect_ports = caps.tcp_connect_ports().to_vec();
+    reject_direct_grants_to_capture_hosts(proxy, &proxy_config, caps)?;
     proxy_config.outer_caps = Some(caps.clone());
     // Cloned into the session and every command-scoped proxy config, so all
     // listeners share one registry.
@@ -3337,6 +3511,7 @@ pub(crate) fn start_proxy_runtime(
         tool_sandbox_trust_bundle_paths,
         handle: Some(handle),
         scoped_handles,
+        provider_network_effect,
     })
 }
 
@@ -3366,8 +3541,13 @@ fn start_command_scoped_proxies(
         return Ok((envs, handles));
     };
     let scopes = command_proxy_scopes(policies);
+    let capture_hosts = narrowing_capture_hosts(proxy, base)?;
     for (scope_index, (scope, sandbox)) in scopes.into_iter().enumerate() {
         let credential_names = scoped_proxy_credential_names(proxy, sandbox);
+        // Every command policy, proxied or not, before deciding on a proxy.
+        let mut retained = base.clone();
+        retain_scoped_proxy_routes(&mut retained, &credential_names);
+        reject_command_access_to_capture_hosts(&capture_hosts, sandbox, &retained.routes, &scope)?;
         if !requires_command_scoped_proxy(sandbox, &credential_names) {
             continue;
         }
@@ -6633,6 +6813,257 @@ mod tests {
         );
     }
 
+    fn codex_provider_launch(narrow_network: bool) -> ProxyLaunchOptions {
+        let provider: crate::profile::CredentialProviderDef =
+            serde_json::from_value(serde_json::json!({
+                "type": "oauth_capture",
+                "token_endpoints": [{
+                    "host": "https://auth.openai.com",
+                    "path": "/oauth/token",
+                    "response_fields": [{ "path": "access_token", "kind": "opaque" }]
+                }],
+                "api_hosts": ["https://api.openai.com"],
+                "narrow_network": narrow_network
+            }))
+            .expect("provider parses");
+        ProxyLaunchOptions {
+            credential_providers: HashMap::from([("codex".to_string(), provider)]),
+            credential_routes: vec![crate::profile::CredentialRouteDef {
+                name: "openai_oauth".to_string(),
+                provider: "codex".to_string(),
+                env_var: None,
+                base_url_env_var: None,
+                endpoint_policy: None,
+                upgrades: vec![],
+            }],
+            ..ProxyLaunchOptions::default()
+        }
+    }
+
+    #[test]
+    fn capture_hosts_cannot_be_reached_around_the_proxy() {
+        use crate::command_policy::{CommandNetworkConfig, CommandSandboxConfig};
+
+        let command = |network: CommandNetworkConfig| CommandSandboxConfig {
+            network: Some(network),
+            ..CommandSandboxConfig::default()
+        };
+        let domains = |hosts: &[&str]| CommandNetworkConfig {
+            allow_domain: hosts.iter().map(|host| host.to_string()).collect(),
+            ..CommandNetworkConfig::default()
+        };
+        for narrow_network in [true, false] {
+            let launch = codex_provider_launch(narrow_network);
+            let config = build_proxy_config_from_flags(&launch).expect("provider config");
+            let hosts = narrowing_capture_hosts(&launch, &config).expect("capture hosts");
+            let route_to = |upstream: &str| {
+                let mut route = config.routes[0].clone();
+                route.upstream = upstream.to_string();
+                route
+            };
+            let check = |network: CommandNetworkConfig,
+                         routes: &[nono_proxy::config::RouteConfig]| {
+                reject_command_access_to_capture_hosts(&hosts, &command(network), routes, "login")
+            };
+
+            // A session's direct TCP grant on the token port bypasses capture.
+            let direct = reject_direct_grants_to_capture_hosts(
+                &launch,
+                &config,
+                &CapabilitySet::new().allow_tcp_connect(443),
+            );
+            reject_direct_grants_to_capture_hosts(
+                &launch,
+                &config,
+                &CapabilitySet::new().allow_tcp_connect(5432),
+            )
+            .expect("unrelated port");
+            // A loopback port grant does not reach a remote token host.
+            reject_direct_grants_to_capture_hosts(
+                &launch,
+                &config,
+                &CapabilitySet::new().allow_localhost_port(443),
+            )
+            .expect("loopback grant, remote host");
+
+            let reaching = [
+                direct,
+                check(domains(&["*"]), &[]),
+                check(domains(&["auth.openai.com"]), &[]),
+                check(domains(&["*.openai.com"]), &[]),
+                check(
+                    CommandNetworkConfig {
+                        allow_all: true,
+                        ..CommandNetworkConfig::default()
+                    },
+                    &[],
+                ),
+                check(
+                    CommandNetworkConfig {
+                        tcp_connect_ports: vec![443],
+                        ..CommandNetworkConfig::default()
+                    },
+                    &[],
+                ),
+                // A retained credential route to the token host, exact or
+                // wildcard, with or without a command network block.
+                check(domains(&[]), &[route_to("https://auth.openai.com/oauth")]),
+                check(domains(&[]), &[route_to("https://*.openai.com")]),
+                reject_command_access_to_capture_hosts(
+                    &hosts,
+                    &CommandSandboxConfig::default(),
+                    &[route_to("https://auth.openai.com/oauth")],
+                    "login",
+                ),
+            ];
+            for result in reaching {
+                // Opting out of narrowing opts out of these checks too: the
+                // sign-in is then performed outside the sandbox.
+                assert_eq!(result.is_err(), narrow_network, "{result:?}");
+            }
+            check(domains(&["api.github.com"]), &[]).expect("unrelated host");
+            check(domains(&[]), &[route_to("https://api.openai.com/v1")]).expect("api route");
+            check(domains(&[]), &[route_to("https://auth.openai.com:8443")])
+                .expect("route on another port");
+            reject_command_access_to_capture_hosts(
+                &hosts,
+                &CommandSandboxConfig::default(),
+                &[],
+                "login",
+            )
+            .expect("no command network");
+        }
+    }
+
+    #[test]
+    fn loopback_port_grants_cannot_reach_a_local_token_endpoint() {
+        use crate::command_policy::{CommandNetworkConfig, CommandSandboxConfig};
+
+        let hosts = vec!["127.0.0.1:8443".to_string()];
+        assert!(direct_grant_reaches(&hosts[0], &[], &[8443], &[]));
+        assert!(direct_grant_reaches(&hosts[0], &[], &[], &[(8400, 8500)]));
+        assert!(!direct_grant_reaches(
+            &hosts[0],
+            &[],
+            &[8444],
+            &[(8000, 8442)]
+        ));
+        assert!(direct_grant_reaches("localhost:8443", &[], &[8443], &[]));
+        assert!(direct_grant_reaches("[::1]:8443", &[], &[8443], &[]));
+        assert!(direct_grant_reaches(
+            "[::ffff:127.0.0.1]:8443",
+            &[],
+            &[8443],
+            &[]
+        ));
+        // Port 0 grants every localhost port (Seatbelt's wildcard), and only
+        // on loopback.
+        assert!(direct_grant_reaches(&hosts[0], &[], &[0], &[]));
+        assert!(!direct_grant_reaches(
+            "auth.example.com:443",
+            &[],
+            &[0],
+            &[]
+        ));
+
+        for network in [
+            CommandNetworkConfig {
+                open_port: vec![8443],
+                ..CommandNetworkConfig::default()
+            },
+            CommandNetworkConfig {
+                open_port_range: vec![[8440, 8450]],
+                ..CommandNetworkConfig::default()
+            },
+            CommandNetworkConfig {
+                open_port: vec![0],
+                ..CommandNetworkConfig::default()
+            },
+        ] {
+            let sandbox = CommandSandboxConfig {
+                network: Some(network),
+                ..CommandSandboxConfig::default()
+            };
+            assert!(
+                reject_command_access_to_capture_hosts(&hosts, &sandbox, &[], "login").is_err()
+            );
+        }
+
+        // Session grants against a local HTTPS token endpoint, including the
+        // fully qualified `localhost.` and the macOS port-0 wildcard.
+        for origin in ["https://127.0.0.1:8443", "https://localhost.:8443"] {
+            let mut launch = codex_provider_launch(true);
+            for provider in launch.credential_providers.values_mut() {
+                for endpoint in &mut provider.token_endpoints {
+                    endpoint.host = origin.to_string();
+                }
+            }
+            let config = build_proxy_config_from_flags(&launch).expect("provider config");
+            for caps in [
+                CapabilitySet::new().allow_localhost_port(8443),
+                CapabilitySet::new().allow_localhost_port(0),
+            ] {
+                assert!(
+                    reject_direct_grants_to_capture_hosts(&launch, &config, &caps).is_err(),
+                    "{origin}"
+                );
+            }
+            reject_direct_grants_to_capture_hosts(
+                &launch,
+                &config,
+                &CapabilitySet::new().allow_localhost_port(9000),
+            )
+            .expect("unrelated loopback port");
+        }
+    }
+
+    #[test]
+    fn credential_provider_reports_how_it_changed_the_network() {
+        // By default a provider narrows an open session to its own hosts.
+        let (config, effect) =
+            build_proxy_config_with_provider_effect(&codex_provider_launch(true))
+                .expect("narrowing provider");
+        let effect = effect.expect("the provider added hosts");
+        assert!(effect.narrowed);
+        assert_eq!(effect.providers, vec!["codex".to_string()]);
+        assert_eq!(effect.allowlist, config.allowed_hosts);
+        assert!(
+            effect
+                .allowlist
+                .contains(&"auth.openai.com:443".to_string())
+        );
+        assert!(effect.allowlist.contains(&"api.openai.com:443".to_string()));
+
+        // Joining an allowlist the profile already has is not narrowing.
+        let mut filtered = codex_provider_launch(true);
+        filtered.domain_filter = Some(DomainFilterIntent {
+            allow_domain: vec![crate::profile::AllowDomainEntry::Plain(
+                "example.com".to_string(),
+            )],
+            ..Default::default()
+        });
+        let (_, effect) =
+            build_proxy_config_with_provider_effect(&filtered).expect("allowlisted provider");
+        let effect = effect.expect("the provider added hosts");
+        assert!(!effect.narrowed);
+        assert!(effect.allowlist.contains(&"example.com".to_string()));
+
+        // Opted out: the network stays open, while capture and the API
+        // route are still configured.
+        let (config, effect) =
+            build_proxy_config_with_provider_effect(&codex_provider_launch(false))
+                .expect("non-narrowing provider");
+        assert!(effect.is_none());
+        assert!(config.allowed_hosts.is_empty());
+        assert_eq!(config.oauth_capture.len(), 1);
+        assert!(
+            config
+                .routes
+                .iter()
+                .any(|route| route.upstream == "https://api.openai.com")
+        );
+    }
+
     #[test]
     fn test_credential_provider_routes_synthesize_proxy_config() {
         let mut providers = HashMap::new();
@@ -6665,6 +7096,7 @@ mod tests {
                 store: None,
                 credential_store: None,
                 helpers: None,
+                narrow_network: true,
             },
         );
         let proxy = ProxyLaunchOptions {
@@ -6743,6 +7175,7 @@ mod tests {
                 store: None,
                 credential_store: None,
                 helpers: None,
+                narrow_network: true,
             },
         );
         let proxy = ProxyLaunchOptions {

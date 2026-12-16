@@ -1,5 +1,85 @@
 # Changelog
 
+## [0.84.0] - 2026-12-16
+
+### Bug Fixes
+
+- *(platform)* Explain session stops and launch blocks (#2438) ([#2438](https://github.com/nolabs-ai/nono/pull/2438))
+
+- *(platform)* Clearer errors for unavailable selectors (#2437) ([#2437](https://github.com/nolabs-ai/nono/pull/2437))
+
+- *(cli)* Recognise bracketed IPv6 loopback in open_urls gates (#2415) ([#2415](https://github.com/nolabs-ai/nono/pull/2415))
+
+- *(proxy)* Warn once when the network audit buffer overflows (#2416) ([#2416](https://github.com/nolabs-ai/nono/pull/2416))
+
+- *(cli)* Record --profile for nono wrap so the registry hint stays quiet (#2417) ([#2417](https://github.com/nolabs-ai/nono/pull/2417))
+
+- *(cli)* Wait for platform confirmation before showing approval view (#2418) ([#2418](https://github.com/nolabs-ai/nono/pull/2418))
+
+- *(deps)* Update serde_json and pin-project-lite (#2419) ([#2419](https://github.com/nolabs-ai/nono/pull/2419))
+
+
+### CI/CD
+
+- *(release)* Include nono-host in release tooling
+
+
+### Dependencies
+
+- *(deps)* Bump the routine-rust group across 1 directory with 18 updates (#2466) ([#2466](https://github.com/nolabs-ai/nono/pull/2466))
+
+- *(deps)* Bump walkdir from 2.5.1 to 3.1.0 (#2455) ([#2455](https://github.com/nolabs-ai/nono/pull/2455))
+
+- *(deps)* Bump typify from 0.10.2 to 0.11.0 (#2457) ([#2457](https://github.com/nolabs-ai/nono/pull/2457))
+
+- *(deps)* Bump jsonschema from 0.64.1 to 0.65.0 (#2456) ([#2456](https://github.com/nolabs-ai/nono/pull/2456))
+
+- *(deps)* Bump the routine-rust group across 1 directory with 6 updates (#2426) ([#2426](https://github.com/nolabs-ai/nono/pull/2426))
+
+- *(deps)* Bump jsonschema from 0.63.2 to 0.64.1 (#2424) ([#2424](https://github.com/nolabs-ai/nono/pull/2424))
+
+- *(deps)* Bump softprops/action-gh-release (#2422) ([#2422](https://github.com/nolabs-ai/nono/pull/2422))
+
+- *(deps)* Bump the sigstore group with 2 updates (#2421) ([#2421](https://github.com/nolabs-ai/nono/pull/2421))
+
+
+### Documentation
+
+- *(neps)* Update nep-0007 remote supervisor decisions over vsock (#2436) ([#2436](https://github.com/nolabs-ai/nono/pull/2436))
+
+- *(nep)* Add nep-0013 for post-quantum transition (#2409) ([#2409](https://github.com/nolabs-ai/nono/pull/2409))
+
+- *(neps)* Add NEP-0012 for workload federation (#2401) ([#2401](https://github.com/nolabs-ai/nono/pull/2401))
+
+
+### Features
+
+- *(supervisor)* Host-side credential proxy for host-supervised guests (#2464) ([#2464](https://github.com/nolabs-ai/nono/pull/2464))
+
+- *(supervisor)* Guest and host sides of the split supervisor (NEP-0007) (#2458) ([#2458](https://github.com/nolabs-ai/nono/pull/2458))
+
+- *(supervisor)* Add primitives for host-side supervisor decisions (#2439) ([#2439](https://github.com/nolabs-ai/nono/pull/2439))
+
+- *(cli,proxy)* Make provider network narrowing explicit and enforce OAuth capture (#2448) ([#2448](https://github.com/nolabs-ai/nono/pull/2448))
+
+- *(platform)* Run an assigned profile directly with --profile @platform (#2443) ([#2443](https://github.com/nolabs-ai/nono/pull/2443))
+
+- *(platform)* Select an offered profile with @platform/<selector> (#2430) ([#2430](https://github.com/nolabs-ai/nono/pull/2430))
+
+- *(cli)* Support local registry packs in advisory policy layers (#2431) ([#2431](https://github.com/nolabs-ai/nono/pull/2431))
+
+- *(cli)* Support signed remote session stops (#2428) ([#2428](https://github.com/nolabs-ai/nono/pull/2428))
+
+
+### Miscellaneous
+
+- *(nix)* Update prebuilt hashes for v0.83.0 (#2400) ([#2400](https://github.com/nolabs-ai/nono/pull/2400))
+
+
+### Testing
+
+- *(cli)* Cover single-use workload enrolment (#2440) ([#2440](https://github.com/nolabs-ai/nono/pull/2440))
+
 ## [0.83.0] - 2026-12-03
 
 ### Bug Fixes

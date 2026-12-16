@@ -20,6 +20,13 @@
 //! corporate CA the host had configured. Layering all three preserves the
 //! host's existing trust posture and additively adds nono's intercept CA.
 //!
+//! ## Deduplication
+//!
+//! A corporate `SSL_CERT_FILE` usually already contains the system roots, so
+//! the layers overlap. Some TLS stacks (curl on macOS 27.3) reject a bundle
+//! that repeats a certificate, so each certificate is written once, at its
+//! first occurrence. Non-certificate lines in the parent file are kept.
+//!
 //! ## File permissions
 //!
 //! The bundle is written with mode `0o400` (owner read-only). The CA private
@@ -27,6 +34,7 @@
 //! [`super::ca::EphemeralCa`].
 
 use crate::error::{ProxyError, Result};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use tracing::{debug, warn};
 
@@ -55,10 +63,12 @@ pub struct BundleInputs<'a> {
 /// * unable to write
 pub fn write_bundle(inputs: BundleInputs<'_>) -> Result<PathBuf> {
     let mut pem = String::new();
+    let mut seen = HashSet::new();
+    let mut skipped = 0usize;
 
     if let Some(parent_pem) = inputs.parent_ssl_cert_file {
-        // Pass through verbatim; we don't try to parse and re-emit because
-        // any non-cert lines (comments, etc.) would be lost on re-emission.
+        // Scan line by line rather than parse and re-emit, so non-cert lines
+        // (comments, etc.) survive; only repeated cert blocks are dropped.
         match std::str::from_utf8(parent_pem) {
             Ok(s) => {
                 debug!(
@@ -66,7 +76,7 @@ pub fn write_bundle(inputs: BundleInputs<'_>) -> Result<PathBuf> {
                      ({} bytes) into trust bundle",
                     s.len()
                 );
-                pem.push_str(s);
+                skipped += append_unique_certs(&mut pem, s, &mut seen);
                 if !pem.ends_with('\n') {
                     pem.push('\n');
                 }
@@ -109,9 +119,16 @@ pub fn write_bundle(inputs: BundleInputs<'_>) -> Result<PathBuf> {
         system_certs.certs.len()
     );
     for cert in system_certs.certs {
-        pem.push_str("-----BEGIN CERTIFICATE-----\n");
-        pem.push_str(&base64_chunked(cert.as_ref()));
-        pem.push_str("-----END CERTIFICATE-----\n");
+        let body = base64_chunked(cert.as_ref());
+        if !seen.insert(body.split_whitespace().collect::<String>()) {
+            skipped += 1;
+            continue;
+        }
+        pem.push_str(CERT_BEGIN);
+        pem.push('\n');
+        pem.push_str(&body);
+        pem.push_str(CERT_END);
+        pem.push('\n');
     }
 
     // Ephemeral CA cert.
@@ -120,9 +137,15 @@ pub fn write_bundle(inputs: BundleInputs<'_>) -> Result<PathBuf> {
             "tls_intercept: ephemeral CA PEM is not in the expected format".to_string(),
         ));
     }
-    pem.push_str(inputs.ephemeral_ca_pem);
+    skipped += append_unique_certs(&mut pem, inputs.ephemeral_ca_pem, &mut seen);
     if !pem.ends_with('\n') {
         pem.push('\n');
+    }
+    if skipped > 0 {
+        debug!(
+            "tls_intercept: dropped {} duplicate certs from trust bundle",
+            skipped
+        );
     }
 
     // Write atomically with restrictive permissions.
@@ -134,6 +157,50 @@ pub fn write_bundle(inputs: BundleInputs<'_>) -> Result<PathBuf> {
         path.display()
     );
     Ok(path)
+}
+
+const CERT_BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+const CERT_END: &str = "-----END CERTIFICATE-----";
+
+/// Append `src` to `out`, dropping certificate blocks already in `seen`.
+/// Blocks are keyed by their base64 body with whitespace removed, so the same
+/// certificate wrapped at a different width still matches. Everything else,
+/// including an unterminated block, passes through verbatim. Returns the
+/// number of blocks dropped.
+fn append_unique_certs(out: &mut String, src: &str, seen: &mut HashSet<String>) -> usize {
+    let mut dropped = 0;
+    let mut in_block = false;
+    let mut raw = String::new();
+    let mut key = String::new();
+    for line in src.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if !in_block {
+            if trimmed == CERT_BEGIN {
+                in_block = true;
+                raw.clear();
+                key.clear();
+                raw.push_str(line);
+            } else {
+                out.push_str(line);
+            }
+            continue;
+        }
+        raw.push_str(line);
+        if trimmed == CERT_END {
+            in_block = false;
+            if seen.insert(std::mem::take(&mut key)) {
+                out.push_str(&raw);
+            } else {
+                dropped += 1;
+            }
+        } else {
+            key.extend(trimmed.chars().filter(|c| !c.is_whitespace()));
+        }
+    }
+    if in_block {
+        out.push_str(&raw);
+    }
+    dropped
 }
 
 /// Write bytes to `path` with mode `0o400` on Unix. On Windows this falls
@@ -286,5 +353,73 @@ mod tests {
         let metadata = std::fs::metadata(&path).unwrap();
         let mode = metadata.permissions().mode() & 0o777;
         assert_eq!(mode, 0o400, "bundle must be owner-read-only");
+    }
+
+    fn cert_bodies(pem: &str) -> Vec<String> {
+        pem.split(CERT_BEGIN)
+            .skip(1)
+            .filter_map(|rest| rest.split(CERT_END).next())
+            .map(|body| body.split_whitespace().collect())
+            .collect()
+    }
+
+    // A corporate SSL_CERT_FILE that already holds the system roots (nono#2471).
+    #[test]
+    fn bundle_dedupes_parent_overlapping_system_store() {
+        let system = rustls_native_certs::load_native_certs().certs;
+        if system.is_empty() {
+            return;
+        }
+        let mut parent = String::from("# corporate bundle\n");
+        for cert in &system {
+            parent.push_str(&format!(
+                "{CERT_BEGIN}\n{}{CERT_END}\n",
+                base64_chunked(cert.as_ref())
+            ));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ca = EphemeralCa::generate().unwrap();
+        let path = write_bundle(BundleInputs {
+            dir: dir.path(),
+            filename: "intercept-ca.pem",
+            parent_ssl_cert_file: Some(parent.as_bytes()),
+            ephemeral_ca_pem: ca.cert_pem(),
+        })
+        .unwrap();
+
+        let contents = std::fs::read_to_string(&path).unwrap();
+        let bodies = cert_bodies(&contents);
+        let distinct: HashSet<_> = bodies.iter().collect();
+        assert_eq!(bodies.len(), distinct.len(), "bundle repeats a certificate");
+        assert!(contents.starts_with("# corporate bundle\n"));
+        assert!(contents.contains(ca.cert_pem().trim()));
+    }
+
+    #[test]
+    fn append_unique_certs_matches_across_line_widths() {
+        let ca = EphemeralCa::generate().unwrap();
+        let pem = ca.cert_pem();
+        let body: String = cert_bodies(pem).remove(0);
+        let rewrapped = body
+            .as_bytes()
+            .chunks(76)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        let src = format!(
+            "# note\n{pem}{CERT_BEGIN}\r\n{rewrapped}\r\n{CERT_END}\r\n{CERT_BEGIN}\nMIIBtrailing\n"
+        );
+
+        let mut out = String::new();
+        let mut seen = HashSet::new();
+        let dropped = append_unique_certs(&mut out, &src, &mut seen);
+
+        assert_eq!(dropped, 1);
+        assert_eq!(cert_bodies(&out).iter().filter(|b| **b == body).count(), 1);
+        assert!(out.starts_with("# note\n"));
+        assert!(
+            out.ends_with("MIIBtrailing\n"),
+            "unterminated block must pass through"
+        );
     }
 }

@@ -21,6 +21,8 @@ system-keyring = ["dep:keyring"]
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# Runtime helpers used by the Typify-generated capability manifest types.
+json-serde = "1.1"
 tracing.workspace = true
 zeroize.workspace = true
 sha2.workspace = true
@@ -53,7 +55,7 @@ nix = { workspace = true, features = ["fs", "user"] }
 nix = { workspace = true, features = ["fs", "user"] }
 
 [build-dependencies]
-typify = "0.10"
+typify = "0.11"
 serde_json.workspace = true
 syn = "3"
 prettyplease = "0.3"

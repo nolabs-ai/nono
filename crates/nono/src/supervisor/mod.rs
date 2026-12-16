@@ -26,6 +26,7 @@
 //! - Peer authentication via `SO_PEERCRED` (Linux) / `LOCAL_PEERPID` (macOS)
 //! - Path comparison uses [`Path::starts_with()`], never string operations
 
+pub mod remote;
 pub mod socket;
 pub mod types;
 

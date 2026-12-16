@@ -31,6 +31,65 @@ pub use generated::*;
 // Re-export the main type under a shorter name
 pub use NonoCapabilityManifest as CapabilityManifest;
 
+/// A capability manifest version with three dot-separated decimal components.
+#[derive(serde::Serialize, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[serde(transparent)]
+pub struct NonoCapabilityManifestVersion(String);
+
+impl std::ops::Deref for NonoCapabilityManifestVersion {
+    type Target = String;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl From<NonoCapabilityManifestVersion> for String {
+    fn from(version: NonoCapabilityManifestVersion) -> Self {
+        version.0
+    }
+}
+
+impl std::str::FromStr for NonoCapabilityManifestVersion {
+    type Err = error::ConversionError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value)
+    }
+}
+
+impl TryFrom<&str> for NonoCapabilityManifestVersion {
+    type Error = error::ConversionError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::try_from(value.to_owned())
+    }
+}
+
+impl TryFrom<String> for NonoCapabilityManifestVersion {
+    type Error = error::ConversionError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        let mut components = value.split('.');
+        let valid = (0..3).all(|_| {
+            components.next().is_some_and(|part| {
+                !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        }) && components.next().is_none();
+        if !valid {
+            return Err(r#"doesn't match pattern "^[0-9]+\.[0-9]+\.[0-9]+$""#.into());
+        }
+        Ok(Self(value))
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for NonoCapabilityManifestVersion {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = <String as serde::Deserialize>::deserialize(deserializer)?;
+        Self::try_from(value).map_err(serde::de::Error::custom)
+    }
+}
+
 impl CapabilityManifest {
     /// Deserialize a capability manifest from a JSON string.
     pub fn from_json(json: &str) -> crate::Result<Self> {
@@ -131,6 +190,34 @@ impl CapabilityManifest {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn manifest_version_preserves_the_generated_type_validation() {
+    for version in ["0.1.0", "001.42.9999999999999999999999999999999999999"] {
+        let json = serde_json::json!({"version": version});
+        let manifest = CapabilityManifest::from_json(&json.to_string()).expect("valid version");
+        assert_eq!(manifest.version.as_str(), version);
+        assert_eq!(
+            serde_json::to_value(manifest).expect("serialize version"),
+            json
+        );
+        assert!(version.parse::<NonoCapabilityManifestVersion>().is_ok());
+    }
+    for version in [
+        "",
+        "1.2",
+        "1..3",
+        "1.2.3.4",
+        "1.2.٣",
+        "1.2.3\n",
+        "1.2.3-rc.1",
+    ] {
+        let json = serde_json::json!({"version": version});
+        assert!(CapabilityManifest::from_json(&json.to_string()).is_err());
+        assert!(version.parse::<NonoCapabilityManifestVersion>().is_err());
     }
 }
 

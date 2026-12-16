@@ -1386,7 +1386,7 @@ pub async fn start_with_network_approval(
         debug!("added {native_count} native system CA(s) to upstream trust store");
     }
     let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .map_err(|e| ProxyError::Config(format!("TLS config error: {}", e)))?
@@ -3174,7 +3174,7 @@ mod tests {
                 }
 
                 let mut client = rustls::ClientConfig::builder_with_provider(Arc::new(
-                    rustls::crypto::ring::default_provider(),
+                    rustls::crypto::aws_lc_rs::default_provider(),
                 ))
                 .with_safe_default_protocol_versions()
                 .unwrap()
@@ -3404,7 +3404,7 @@ mod tests {
                     roots.add(cert.unwrap()).unwrap();
                 }
                 let mut client = rustls::ClientConfig::builder_with_provider(Arc::new(
-                    rustls::crypto::ring::default_provider(),
+                    rustls::crypto::aws_lc_rs::default_provider(),
                 ))
                 .with_safe_default_protocol_versions()
                 .unwrap()
@@ -3778,7 +3778,7 @@ mod tests {
             roots.add(cert.unwrap()).unwrap();
         }
         let client = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()

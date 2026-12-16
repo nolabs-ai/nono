@@ -16,10 +16,21 @@ fn main() {
     let schema = serde_json::from_str::<serde_json::Value>(schema_str)
         .expect("capability-manifest.schema.json is not valid JSON");
 
-    let mut type_space = typify::TypeSpace::new(
-        typify::TypeSpaceSettings::default()
-            .map_typespace_settings(|settings| settings.with_struct_builder(true)),
+    let version = &schema["properties"]["version"];
+    assert_eq!(
+        version["pattern"], r"^[0-9]+\.[0-9]+\.[0-9]+$",
+        "update NonoCapabilityManifestVersion when changing the version pattern"
     );
+    let mut settings = typify::TypeSpaceSettings::default();
+    settings
+        .map_typespace_settings(|settings| settings.with_struct_builder(true))
+        .with_conversion(
+            serde_json::from_value(version.clone())
+                .expect("manifest version is not a schema object"),
+            "crate::manifest::NonoCapabilityManifestVersion",
+            [typify::TypeSpaceImpl::FromStr].into_iter(),
+        );
+    let mut type_space = typify::TypeSpace::new(&settings);
 
     type_space
         .add_root_schema(serde_json::from_value(schema).expect("schema is not valid JSON Schema"))

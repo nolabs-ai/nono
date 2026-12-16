@@ -72,13 +72,12 @@ keyring = { version = "4", features = ["v1"], optional = true, default-features 
 sigstore-sign.workspace = true
 tokio = { version = "1", features = ["io-std", "macros", "process", "rt-multi-thread", "signal"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
-# Explicit provider for the terminal WebSocket: both rustls providers are in
-# the graph, so rustls has no process default (see connect_client.rs).
+# Explicit AWS-LC provider for the process default and terminal WebSockets.
 rustls.workspace = true
 rustls-native-certs = "0.8.5"
 futures-util = "0.3"
 
-ureq = { version = "~3.5", features = ["platform-verifier", "socks-proxy"] }
+ureq = { version = "~3.5", default-features = false, features = ["gzip", "platform-verifier", "rustls-no-provider", "rustls-webpki-roots", "socks-proxy"] }
 socket2 = "0.6"
 semver = "1"
 

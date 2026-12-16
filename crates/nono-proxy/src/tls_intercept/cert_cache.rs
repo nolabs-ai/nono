@@ -191,7 +191,9 @@ fn mint_leaf_at(
     let ca_der = CertificateDer::from(ca.cert_der().to_vec());
 
     let private_key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key_der));
-    let signing_key = rustls::crypto::ring::sign::any_supported_type(&private_key_der)
+    let signing_key = rustls::crypto::aws_lc_rs::default_provider()
+        .key_provider
+        .load_private_key(private_key_der)
         .map_err(|e| ProxyError::Config(format!("rustls rejected minted leaf key: {}", e)))?;
 
     Ok(Arc::new(CertifiedKey::new(
@@ -276,7 +278,7 @@ mod tests {
             .unwrap();
         let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
             Arc::new(roots),
-            Arc::new(rustls::crypto::ring::default_provider()),
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
         )
         .build()
         .unwrap();

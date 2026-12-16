@@ -34,12 +34,13 @@ pub fn build_server_config(
     cert_cache: Arc<CertCache>,
     enable_h2: bool,
 ) -> Result<Arc<ServerConfig>> {
-    let mut config =
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(|e| ProxyError::Config(format!("tls_intercept TLS config error: {}", e)))?
-            .with_no_client_auth()
-            .with_cert_resolver(cert_cache);
+    let mut config = ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| ProxyError::Config(format!("tls_intercept TLS config error: {}", e)))?
+    .with_no_client_auth()
+    .with_cert_resolver(cert_cache);
     config.alpn_protocols = if enable_h2 {
         vec![b"h2".to_vec(), b"http/1.1".to_vec()]
     } else {
@@ -77,7 +78,7 @@ mod tests {
         roots.add(cert).unwrap();
         Arc::new(
             rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
+                rustls::crypto::aws_lc_rs::default_provider(),
             ))
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -91,7 +92,7 @@ mod tests {
     fn client_config_empty_trust() -> Arc<rustls::ClientConfig> {
         Arc::new(
             rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
+                rustls::crypto::aws_lc_rs::default_provider(),
             ))
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -174,7 +175,7 @@ mod tests {
         let cert = CertificateDer::from_pem_slice(ca_pem.as_bytes()).unwrap();
         roots.add(cert).unwrap();
         let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()

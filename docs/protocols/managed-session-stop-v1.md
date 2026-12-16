@@ -34,6 +34,14 @@ with these claims.
 | `request_id` | The signed request this reply answers |
 | `action_id` | Durable stop request identifier |
 | `issued_at` | UTC issuance time |
+| `details` | Optional reason and policy deployment metadata |
+
+Clients advertise `x-nono-session-control-details: 1` on check-in, signed
+approval submit and poll, and policy refresh. Servers omit the signed
+`details` claim for clients that omit the header. Each field within
+`details` can be null. `reason` is the recorded stop reason and
+`deployment` has the `profile_id` and integer `revision` of a deployed
+policy that triggered the stop.
 
 The supervisor verifies the signature, identity, session, request and a
 one-minute freshness window. It stops only the process it owns and the
@@ -50,3 +58,14 @@ denial for both Advisory and Enforced launches. Advisory's explicit local
 fallback still applies when Platform is unreachable. Enforced launches
 require a successful refresh. A launch block leaves running sessions alone
 unless an administrator also requests stops.
+
+With the details header, a blocked refresh also returns
+`code: platform_launch_blocked` and the reason for the most recent active
+block that applies to the enrolled subject. Without the header, the error
+body retains its original shape.
+
+The CLI emits a single notice on stderr for the blocked launch or verified
+stop. Workflows can match the bracketed marker at the start of the notice
+text, `[platform_launch_blocked]`, `[platform_session_stopped]` or
+`[platform_policy_revision_deployed]`. Stdout and exit statuses are
+unchanged. If the server omits the reason, the notice uses generic wording.

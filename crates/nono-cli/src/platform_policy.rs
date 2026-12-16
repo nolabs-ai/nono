@@ -72,6 +72,7 @@ fn policy_sources(
 
 #[derive(Debug)]
 enum RefreshFailure {
+    LaunchBlocked(Option<String>),
     Unauthorized(String),
     Unavailable(String),
     ServiceUnavailable(String),
@@ -104,12 +105,18 @@ impl RefreshFailure {
                                 .is_some_and(|policy| policy.management_mode == "audit_only")))
             }
             Self::ServiceUnavailable(_) => explicit_local,
-            Self::Invalid(_) | Self::Unauthorized(_) => false,
+            Self::LaunchBlocked(_) | Self::Invalid(_) | Self::Unauthorized(_) => false,
         }
     }
 
     fn error(self) -> NonoError {
         let message = match self {
+            Self::LaunchBlocked(reason) => {
+                return NonoError::ActionRequired(crate::platform_session_control::with_reason(
+                    "[platform_launch_blocked] Launch blocked by a Platform administrator.",
+                    reason.as_deref(),
+                ));
+            }
             Self::Unauthorized(message) => format!(
                 "{message}; device authentication was refused. Check its enrollment on the platform. A revoked device must be restored by a platform operator before `nono platform login` can enroll it again; the existing enrollment and policy remain in place."
             ),
@@ -377,6 +384,7 @@ fn request<T: serde::de::DeserializeOwned>(
         .method(method)
         .uri(&url)
         .header("x-nono-protocol-version", "1")
+        .header(crate::platform_session_control::DETAILS_HEADER, "1")
         .header("x-nono-subject-id", &state.subject_id)
         .header("x-nono-timestamp", &signed.timestamp)
         .header("x-nono-request-id", &signed.request_id)
@@ -402,6 +410,8 @@ fn request<T: serde::de::DeserializeOwned>(
                 #[serde(rename = "error")]
                 _error: String,
                 message: String,
+                code: Option<String>,
+                reason: Option<String>,
             }
 
             let blocked = response
@@ -411,14 +421,13 @@ fn request<T: serde::de::DeserializeOwned>(
                 .read_to_vec()
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<PolicyErrorResponse>(&bytes).ok())
-                .is_some_and(|error| {
-                    error.message
-                        == "forbidden: New session launches are blocked by a Platform administrator."
+                .filter(|error| {
+                    error.code.as_deref() == Some("platform_launch_blocked")
+                        || error.message
+                            == "forbidden: New session launches are blocked by a Platform administrator."
                 });
-            if blocked {
-                return Err(RefreshFailure::Invalid(
-                    "New session launches are blocked by a Platform administrator.".into(),
-                ));
+            if let Some(blocked) = blocked {
+                return Err(RefreshFailure::LaunchBlocked(blocked.reason));
             }
         }
         let mut message = format!(
@@ -581,6 +590,15 @@ fn load_platform_base(
     claims: &AssignmentClaims,
     selector: Option<&str>,
 ) -> Result<profile::bundle::ManagedProfile> {
+    load_assigned_base(state, platform_bundle(claims, selector)?)
+}
+
+/// The verified bundle `selector` names in this launch's claims, with the same
+/// refusals whether it is layered under a local profile or run directly.
+fn platform_bundle<'a>(
+    claims: &'a AssignmentClaims,
+    selector: Option<&str>,
+) -> Result<&'a AssignedBundle> {
     let base = safe_base(selector);
     let assignment = match selector {
         None => claims.policy.as_ref().ok_or_else(|| {
@@ -600,7 +618,7 @@ fn load_platform_base(
             "'{base}' requires this launch's fresh verified platform assignment"
         )));
     }
-    load_assigned_base(state, assignment)
+    Ok(assignment)
 }
 
 /// Name the alternatives this device is offered when the selected one is not
@@ -613,7 +631,10 @@ fn unavailable_base(claims: &AssignmentClaims, base: &str) -> String {
         .collect::<Vec<_>>();
     if offered.is_empty() {
         format!(
-            "this device's platform assignment does not offer '{base}' and offers no alternatives"
+            "this device's platform assignment does not offer '{base}' and offers no \
+             alternatives. Publishing a profile does not offer it: an administrator adds it to \
+             this device's assignment. Run 'nono platform status --refresh' to see what this \
+             device is offered"
         )
     } else {
         format!(
@@ -665,12 +686,15 @@ pub(crate) fn with_effective_profile<T: Serialize>(
 }
 
 pub(crate) fn prepare_start(args: &mut SandboxArgs, silent: bool) -> Result<()> {
-    prepare_start_inner(args, silent).map_err(|error| {
+    prepare_start_inner(args, silent).map_err(|failure| {
+        if matches!(failure, RefreshFailure::LaunchBlocked(_)) {
+            return failure.error();
+        }
         tracing::error!(
             stage = "platform_policy_startup",
             "Platform policy startup rejected; session not started"
         );
-        let reason = error_reason(error);
+        let reason = error_reason(failure.error());
         let reason = reason.strip_prefix("platform policy: ").unwrap_or(&reason);
         NonoError::ActionRequired(format!(
             "platform policy startup failed: {reason}\nSession not started."
@@ -678,22 +702,60 @@ pub(crate) fn prepare_start(args: &mut SandboxArgs, silent: bool) -> Result<()> 
     })
 }
 
-fn prepare_start_inner(args: &mut SandboxArgs, silent: bool) -> Result<()> {
+fn prepare_start_inner(
+    args: &mut SandboxArgs,
+    silent: bool,
+) -> std::result::Result<(), RefreshFailure> {
     let Some(state) = platform_client::load_policy_state()? else {
         return Ok(());
     };
-    let local_override = args.profile.is_some() || args.config.is_some();
-    let previous = cached(&state)?;
-    let remembered_mode = platform_client::last_policy_mode(&state)?;
-    // Which reserved platform bases this launch's local profile reaches. The
-    // walk is a stub loader over local files with no network and no package
-    // installs, so it runs before the refresh and lets the request name only
-    // the profiles this launch needs.
-    let requested = args
+    // `--profile @platform` or `--profile @platform/<selector>` runs an
+    // assigned profile as delivered, with no local file. A malformed name, such
+    // as one with a revision suffix, is refused here with the same guidance as
+    // in a local profile's `extends`.
+    let direct = match args
         .profile
         .as_deref()
-        .map(|name| profile::extends_platform_assigned(name, &args.extends))
-        .unwrap_or_default();
+        .and_then(profile::platform_base_selector)
+    {
+        Some(selector) => Some(selector?.map(str::to_owned)),
+        None => None,
+    };
+    if let Some(selector) = &direct
+        && (args.config.is_some() || !args.extends.is_empty())
+    {
+        return Err(NonoError::ConfigParse(format!(
+            "--profile '{}' runs the assigned profile as delivered; to add to it, write a \
+             local profile that extends it",
+            safe_base(selector.as_deref())
+        ))
+        .into());
+    }
+    let local_override = (args.profile.is_some() && direct.is_none()) || args.config.is_some();
+    let previous = cached(&state)?;
+    let remembered_mode = platform_client::last_policy_mode(&state)?;
+    // Which reserved platform bases this launch reaches. For a local profile
+    // the walk is a stub loader over local files with no network and no
+    // package installs, so it runs before the refresh and lets the request
+    // name only the profiles this launch needs.
+    let requested = match &direct {
+        Some(selector) => {
+            let mut bases = profile::PlatformBases::default();
+            match selector {
+                Some(selector) => {
+                    bases.selectors.insert(selector.clone());
+                }
+                None => bases.default = true,
+            }
+            bases
+        }
+        None => args
+            .profile
+            .as_deref()
+            .map(|name| profile::extends_platform_assigned(name, &args.extends))
+            .unwrap_or_default(),
+    };
+    requested.validate()?;
     let claims = match refresh_inner(&state, false, &requested.selectors) {
         Ok(claims) => claims,
         Err(error)
@@ -715,7 +777,7 @@ fn prepare_start_inner(args: &mut SandboxArgs, silent: bool) -> Result<()> {
             }
             None
         }
-        Err(error) => return Err(error.error()),
+        Err(error) => return Err(error),
     };
     let selected = claims.as_ref().or(previous.as_ref());
     let Some(mode) = selected
@@ -747,7 +809,7 @@ fn prepare_start_inner(args: &mut SandboxArgs, silent: bool) -> Result<()> {
     if mode == "enforced" {
         enforced::validate_inputs(args)?;
     }
-    if mode == "enforced" || (mode == "advisory" && !local_override) {
+    if mode == "enforced" || (mode == "advisory" && !local_override && direct.is_none()) {
         let policy = claims.as_ref().and_then(|c| c.policy.as_ref()).ok_or_else(|| NonoError::ActionRequired("platform policy could not be refreshed; explicitly choose --profile to run locally".into()))?;
         let root = load(&state)?
             .trust_root
@@ -759,12 +821,53 @@ fn prepare_start_inner(args: &mut SandboxArgs, silent: bool) -> Result<()> {
         }
         session.policy_source = "platform".into();
         args.managed_profile = Some(loaded);
+    } else if let Some(selector) = &direct {
+        let base = safe_base(selector.as_deref());
+        if mode != "advisory" {
+            return Err(NonoError::ProfileInheritance(format!(
+                "'{base}' requires advisory mode and a fresh verified platform assignment"
+            ))
+            .into());
+        }
+        // Like a layered selection, a direct one needs this launch's fresh
+        // verified assignment: never a cache or local fallback.
+        let claims = claims.as_ref().ok_or_else(|| {
+            NonoError::ActionRequired(format!(
+                "'{base}' needs this launch's fresh verified platform assignment, but the \
+                 platform policy could not be refreshed"
+            ))
+        })?;
+        let bundle = platform_bundle(claims, selector.as_deref())?;
+        let root = load(&state)?
+            .trust_root
+            .ok_or_else(|| NonoError::ConfigParse("missing policy trust root".into()))?;
+        let loaded =
+            profile::bundle::ManagedProfile::from_sources(&policy_sources(bundle, &root)?)?;
+        session.policy_source = "platform".into();
+        if let Some(selector) = selector {
+            // Report the profile that runs, labelled by the selector the user
+            // typed, exactly as a layered selection is.
+            session.assigned_profile = Some(bundle.profile_id.clone());
+            session.assigned_name = Some(selector.clone());
+            session.assigned_revision = Some(bundle.revision);
+            session.assigned_digest = Some(bundle.content_digest.clone());
+            session.selected_selector = Some(selector.clone());
+        }
+        args.managed_profile = Some(loaded);
+        // `--profile` chose a platform profile here, not a local override, so
+        // it is not reported as one.
+        session.overrides.retain(|name| name != "profile");
+        session.override_sources.remove("profile");
+        // There is no local profile to load. Leaving the reserved name in place
+        // would also let later checks treat it as a user-authored file path.
+        args.profile = None;
     } else if let Some(local_name) = args.profile.as_deref().filter(|_| !requested.is_empty()) {
         if mode != "advisory" {
             return Err(NonoError::ProfileInheritance(
                 "'@platform' requires advisory mode and a fresh verified platform assignment"
                     .into(),
-            ));
+            )
+            .into());
         }
         // A thin local profile layered over an assigned profile. Requires this
         // launch's fresh verified assignment: never a cache or local fallback,
@@ -854,6 +957,16 @@ mod tests {
     };
     use base64::engine::general_purpose::STANDARD;
     use serde_json::{Value, json};
+
+    #[test]
+    fn launch_block_is_a_single_line_and_disallows_local_fallback() {
+        let failure = RefreshFailure::LaunchBlocked(Some("Speak to\nAdmin".into()));
+        assert!(!failure.allows_local_fallback(true, None, Some("advisory")));
+        assert_eq!(
+            error_reason(failure.error()),
+            "[platform_launch_blocked] Launch blocked by a Platform administrator. Reason: Speak to Admin"
+        );
+    }
 
     fn state() -> PlatformState {
         PlatformState {

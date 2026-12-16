@@ -78,7 +78,7 @@ rustls.workspace = true
 rustls-native-certs = "0.8.5"
 futures-util = "0.3"
 
-ureq = { version = "~3.5", features = ["platform-verifier", "socks-proxy"] }
+ureq = { version = "~3.6", features = ["platform-verifier", "socks-proxy"] }
 socket2 = "0.6"
 semver = "1"
 

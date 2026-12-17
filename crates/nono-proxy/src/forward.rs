@@ -608,11 +608,7 @@ fn rewrite_http1_response(raw: &[u8], rewrite: ResponseRewrite<'_>) -> Result<Ve
         };
         let name_trimmed = name.trim().to_string();
         let value_trimmed = value.trim().to_string();
-        if name_trimmed.eq_ignore_ascii_case("transfer-encoding")
-            && value_trimmed
-                .split(',')
-                .any(|part| part.trim().eq_ignore_ascii_case("chunked"))
-        {
+        if is_chunked_transfer_encoding(&name_trimmed, &value_trimmed) {
             chunked = true;
         }
         if name_trimmed.eq_ignore_ascii_case("content-encoding") && !value_trimmed.is_empty() {
@@ -687,11 +683,7 @@ fn is_complete_http1_response(raw: &[u8]) -> bool {
         };
         let name = name.trim();
         let value = value.trim();
-        if name.eq_ignore_ascii_case("transfer-encoding")
-            && value
-                .split(',')
-                .any(|part| part.trim().eq_ignore_ascii_case("chunked"))
-        {
+        if is_chunked_transfer_encoding(name, value) {
             chunked = true;
         }
         if name.eq_ignore_ascii_case("content-length") {
@@ -714,7 +706,21 @@ fn is_complete_http1_response(raw: &[u8]) -> bool {
     false
 }
 
-fn decode_chunked_body(body: &[u8]) -> Result<Vec<u8>> {
+/// Whether a header is `Transfer-Encoding` listing the `chunked` coding,
+/// matched case-insensitively (RFC 9112 §6.1).
+pub(crate) fn is_chunked_transfer_encoding(name: &str, value: &str) -> bool {
+    name.trim().eq_ignore_ascii_case("transfer-encoding")
+        && value
+            .split(',')
+            .any(|coding| coding.trim().eq_ignore_ascii_case("chunked"))
+}
+
+/// Decode an HTTP/1.1 chunked body (`<hex-size>[;ext]\r\n<data>\r\n`...,
+/// ending in a zero-size chunk) into raw bytes.
+///
+/// Works on bytes with checked arithmetic and bounds-checked slicing, so
+/// malformed framing from an untrusted peer returns an error and never panics.
+pub(crate) fn decode_chunked_body(body: &[u8]) -> Result<Vec<u8>> {
     let mut pos = 0;
     let mut out = Vec::new();
     loop {
@@ -736,13 +742,16 @@ fn decode_chunked_body(body: &[u8]) -> Result<Vec<u8>> {
         let end = pos
             .checked_add(size)
             .ok_or_else(|| ProxyError::HttpParse("chunk size overflow".to_string()))?;
-        if end + 2 > body.len() || &body[end..end + 2] != b"\r\n" {
+        let next = end
+            .checked_add(2)
+            .ok_or_else(|| ProxyError::HttpParse("chunk size overflow".to_string()))?;
+        if body.get(end..next) != Some(b"\r\n".as_slice()) {
             return Err(ProxyError::HttpParse(
                 "malformed chunked response".to_string(),
             ));
         }
         out.extend_from_slice(&body[pos..end]);
-        pos = end + 2;
+        pos = next;
     }
     Ok(out)
 }
@@ -764,6 +773,94 @@ mod tests {
         assert_eq!(parse_response_status(b""), 502);
         assert_eq!(parse_response_status(b"garbage"), 502);
         assert_eq!(parse_response_status(b"NOT-HTTP 200 OK"), 502);
+    }
+
+    #[test]
+    fn is_chunked_transfer_encoding_matches_header_variants() {
+        let cases = [
+            ("Transfer-Encoding", "chunked", true),
+            (" transfer-encoding ", " Chunked ", true),
+            ("Transfer-Encoding", "gzip, chunked", true),
+            ("Transfer-Encoding", "gzip", false),
+            ("Transfer-Encoding", "notchunked", false),
+            ("X-Transfer-Encoding", "chunked", false),
+        ];
+        for (name, value, want) in cases {
+            assert_eq!(
+                is_chunked_transfer_encoding(name, value),
+                want,
+                "{name}: {value}"
+            );
+        }
+    }
+
+    // ── decode_chunked_body: must never panic on malformed input ─────────
+
+    #[test]
+    fn decode_chunked_body_well_formed() {
+        let out = decode_chunked_body(b"5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\n\r\n").unwrap();
+        assert_eq!(out, b"hello world");
+    }
+
+    #[test]
+    fn decode_chunked_body_rejects_malformed_framing() {
+        let cases: &[(&str, &[u8], &str)] = &[
+            ("no line break", b"5", "malformed chunked response"),
+            ("truncated data", b"a\r\nabc", "malformed chunked response"),
+            (
+                "size larger than data",
+                b"ff\r\nshort\r\n0\r\n\r\n",
+                "malformed chunked response",
+            ),
+            (
+                "missing CRLF after data",
+                b"5\r\nhelloXX0\r\n\r\n",
+                "malformed chunked response",
+            ),
+            (
+                "non-hex size",
+                b"not-hex\r\ndata\r\n0\r\n\r\n",
+                "invalid chunk size",
+            ),
+            (
+                "size overflows offset",
+                b"ffffffffffffffff\r\ndata\r\n0\r\n\r\n",
+                "overflow",
+            ),
+        ];
+        for (name, body, want) in cases {
+            let err = decode_chunked_body(body).unwrap_err().to_string();
+            assert!(err.contains(want), "{name}: {err}");
+        }
+    }
+
+    #[test]
+    fn decode_chunked_body_size_ending_at_usize_max_errors() {
+        // pos + size lands exactly on usize::MAX, so only the trailing CRLF
+        // offset overflows.
+        let pos = format!("{:x}", usize::MAX).len() + 2;
+        let body = format!("{:x}\r\ndata\r\n0\r\n\r\n", usize::MAX - pos);
+        let err = decode_chunked_body(body.as_bytes())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("overflow"), "{err}");
+    }
+
+    #[test]
+    fn decode_chunked_body_utf8_char_split_across_chunks() {
+        // 'é' is two UTF-8 bytes; a chunk boundary between them must still
+        // reassemble into valid UTF-8.
+        let word = "café";
+        let (first, second) = word.as_bytes().split_at(word.len() - 1);
+        let mut chunked = Vec::new();
+        chunked.extend(format!("{:x}\r\n", first.len()).into_bytes());
+        chunked.extend_from_slice(first);
+        chunked.extend(format!("\r\n{:x}\r\n", second.len()).into_bytes());
+        chunked.extend_from_slice(second);
+        chunked.extend(b"\r\n0\r\n\r\n");
+
+        let out = decode_chunked_body(&chunked).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), word);
     }
 
     #[test]

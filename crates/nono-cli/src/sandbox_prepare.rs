@@ -1559,7 +1559,10 @@ pub(crate) fn prepare_sandbox(args: &SandboxArgs, silent: bool) -> Result<Prepar
 
         let (rollback_exclude_patterns, rollback_exclude_globs) =
             if let Some(ref rb) = manifest.rollback {
-                (rb.exclude_patterns.clone(), rb.exclude_globs.clone())
+                (
+                    profile::expand_rollback_patterns(&rb.exclude_patterns, &workdir)?,
+                    rb.exclude_globs.clone(),
+                )
             } else {
                 (Vec::new(), Vec::new())
             };

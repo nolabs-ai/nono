@@ -916,10 +916,12 @@ fn prepare_profile_with_options(
         workdir_access: loaded_profile
             .as_ref()
             .map(|profile| profile.workdir.access.clone()),
-        rollback_exclude_patterns: loaded_profile
-            .as_ref()
-            .map(|profile| profile.rollback.exclude_patterns.clone())
-            .unwrap_or_default(),
+        rollback_exclude_patterns: match loaded_profile.as_ref() {
+            Some(profile) => {
+                profile::expand_rollback_patterns(&profile.rollback.exclude_patterns, workdir)?
+            }
+            None => Vec::new(),
+        },
         rollback_exclude_globs: loaded_profile
             .as_ref()
             .map(|profile| profile.rollback.exclude_globs.clone())
@@ -2008,7 +2010,7 @@ echo hi
                 "extends": "default",
                 "meta": { "name": "preflight-profile" },
                 "workdir": { "access": "write" },
-                "rollback": { "exclude_patterns": ["target"] },
+                "rollback": { "exclude_patterns": ["target", "$WORKDIR/build"] },
                 "network": {
                     "allow_domain": ["example.com"],
                     "no_proxy": ["redis"],
@@ -2047,6 +2049,13 @@ echo hi
         assert_eq!(
             runtime.rollback_exclude_patterns,
             preflight.rollback_exclude_patterns
+        );
+        assert_eq!(
+            runtime.rollback_exclude_patterns,
+            [
+                "target".to_string(),
+                workdir.path().join("build").to_string_lossy().into_owned()
+            ]
         );
         assert_eq!(
             runtime.rollback_exclude_globs,

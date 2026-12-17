@@ -1186,7 +1186,7 @@
             { "type": "string" },
             { "type": "null" }
           ],
-          "description": "Template with {} for the secret (header inject mode). If set, used as-is. If omitted: Authorization header (case-insensitive) defaults to Bearer {}; other headers default to {} (secret only)."
+          "description": "Template with {} for the secret. In header mode, Authorization defaults to Bearer {}; other headers default to {}. In basic_auth mode with a cmd:// secret, an explicit template is applied before base64 encoding; if omitted, the secret is encoded as-is."
         },
         "path_pattern": {
           "oneOf": [

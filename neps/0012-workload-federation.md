@@ -3,7 +3,7 @@ nep: 0012
 title: Workload federation for nono
 authors:
   - Kurtis Charnock
-status: draft
+status: accepted
 created: 2026-12-03
 breaking:
 superseded-by:
@@ -66,7 +66,7 @@ verified workflow run, attempt and job using `run_id` and `check_run_id`. Replay
 in the session view plays back the recorded nono session within the step.
 
 The acceptance check is a real GitHub Actions job through the deployed edge
-which fetches polocy and uploads signed audit evidence with job attribution.
+which fetches policy and uploads signed audit evidence with job attribution.
 Publish the setup steps and v1 limits.
 
 ## Security Considerations
@@ -93,12 +93,25 @@ the model in [security-model.mdx](../docs/cli/internals/security-model.mdx):
    - A compromised job could use the secret to mint credentials outside the
      scope of the job.
 
-## Open Questions
+## Federation v1 signing
 
- - What kind of PQC key should be used for federated workload keys? Should v1
-   use ML-DSA?
-   - Audit delivery v1 currently specifies P-256 request signatures. These are
-     now considered 'useless'. How should the specification change?
-   - Using ML-DSA requires defining the public key and signature encodings and
-     updating the CLI signer, platform verifier and independent audit verifiers
-     while preserving verification of exiting P-256 evidence.
+Use an ephemeral ML-DSA-65 key per job for exchange, policy and audit proofs.
+Use pure ML-DSA with an empty context. Encode the raw 1,952-byte public key
+and 3,309-byte signatures as unpadded base64url. The GitHub audience binds
+the broker origin, binding ID and SHA-256 thumbprint of the public key.
+
+Exchange proofs bind the assertion and exact request body. Resource proofs
+bind the method, path, origin, credential, session, audience, timestamp,
+request ID and exact body digest. Use separate grants for policy fetch and
+audit upload. Reject a failed federation proof without retrying as a legacy
+request.
+
+The CLI, platform and independent audit verifiers must agree on the
+versioned proof format. Preserve verification of historical P-256 evidence
+and leave the existing enrolment and audit contracts intact.
+
+## Implementation status
+
+[PR #2401](https://github.com/nolabs-ai/nono/pull/2401) approved the proposal.
+Federated enrolment, broker verification, policy and audit integration, and
+the end-to-end GitHub Actions example remain outstanding.

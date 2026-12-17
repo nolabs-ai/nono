@@ -60,8 +60,8 @@ base64.workspace = true
 # (resource_cgroup::child_self_attach), where malloc could deadlock.
 itoa = "1"
 
-# Signing key PKCS#8 serialization (already transitive via sigstore-verify)
-aws-lc-rs = "1.17.3"
+# Signing key PKCS#8 serialization and stable ML-DSA signing
+aws-lc-rs = "1.18.0"
 
 # Keystore access for trust signing keys (optional). Keyring's v1 compatibility
 # feature selects the native Keychain backend on macOS and the pure-Rust zbus

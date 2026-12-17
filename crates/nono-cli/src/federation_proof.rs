@@ -6,6 +6,7 @@ use nono::{NonoError, Result};
 use sha2::{Digest, Sha256};
 use url::{Host, Url};
 use uuid::{Uuid, Variant};
+use zeroize::Zeroizing;
 
 /// Federation key suite identifier.
 pub const KEY_SUITE: &str = "ML-DSA-65";
@@ -59,10 +60,10 @@ pub enum ExchangeIntent<'a> {
         grant: Grant,
     },
     /// Prove eligibility for the draft revision carried in the exchange body.
-    Activate,
+    Activate { binding_revision: &'a str },
 }
 
-/// Fields for an exchange proof. The caller serializes these fields into the body.
+/// Inputs for a signed exchange. The signer supplies the public key.
 pub struct Exchange<'a> {
     /// Canonical HTTPS broker origin.
     pub origin: &'a str,
@@ -76,8 +77,41 @@ pub struct Exchange<'a> {
     pub timestamp_ms: u64,
     /// Fresh random nonce bytes.
     pub nonce: [u8; 16],
-    /// Exact serialized HTTP content.
-    pub body: &'a [u8],
+}
+
+/// Send the exact body with the bare X-Nono-Exchange-Proof signature.
+pub struct SignedExchange {
+    body: Zeroizing<Vec<u8>>,
+    signature: String,
+}
+
+impl SignedExchange {
+    /// Serialized JSON containing the secret assertion. Never log it.
+    pub fn body(&self) -> &[u8] {
+        &self.body
+    }
+
+    /// Unpadded base64url exchange signature.
+    pub fn signature(&self) -> &str {
+        &self.signature
+    }
+}
+
+#[derive(serde::Serialize)]
+struct ExchangeBody<'a> {
+    version: &'static str,
+    assertion_type: &'static str,
+    assertion: &'a str,
+    key_suite: &'static str,
+    public_key: &'a str,
+    session_intent: &'static str,
+    session_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    binding_revision: Option<&'a str>,
+    resource: Option<&'static str>,
+    scope: Option<&'static str>,
+    timestamp_ms: String,
+    nonce: String,
 }
 
 /// A signed resource operation and its request ID.
@@ -152,8 +186,12 @@ impl FederationSigner {
     }
 
     /// Sign the exchange fields and exact body for the bare exchange proof header.
-    pub fn sign_exchange(&self, exchange: &Exchange<'_>) -> Result<String> {
-        self.sign(&exchange.proof_bytes(&self.thumbprint)?)
+    pub fn sign_exchange(&self, exchange: &Exchange<'_>) -> Result<SignedExchange> {
+        let (body, proof) = exchange.frame(&self.public_key, &self.thumbprint)?;
+        Ok(SignedExchange {
+            body,
+            signature: self.sign(&proof)?,
+        })
     }
 
     /// Sign the request fields and exact body for the resource proof headers.
@@ -182,44 +220,77 @@ impl FederationSigner {
 }
 
 impl Exchange<'_> {
-    fn proof_bytes(&self, thumbprint: &str) -> Result<Vec<u8>> {
+    fn frame(&self, public_key: &str, thumbprint: &str) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>)> {
         validate_origin(self.origin)?;
         validate_id(self.binding_id, "binding ID")?;
-        if self.assertion.is_empty() || !self.assertion.iter().all(u8::is_ascii_graphic) {
+        let assertion =
+            std::str::from_utf8(self.assertion).map_err(|_| invalid_field("assertion encoding"))?;
+        if assertion.is_empty() || !self.assertion.iter().all(u8::is_ascii_graphic) {
             return Err(invalid_field("assertion encoding"));
         }
-        let (intent, session_id, grant) = match self.intent {
-            ExchangeIntent::Job(grant) => ("job", "", Some(grant)),
+        let (session_intent, session_id, binding_revision, grant) = match self.intent {
+            ExchangeIntent::Job(grant) => ("job", None, None, Some(grant)),
             ExchangeIntent::Renew { session_id, grant } => {
                 validate_id(session_id, "session ID")?;
-                ("renew", session_id, Some(grant))
+                ("renew", Some(session_id), None, Some(grant))
             }
-            ExchangeIntent::Activate => ("activate", "", None),
+            ExchangeIntent::Activate { binding_revision } => {
+                validate_id(binding_revision, "binding revision")?;
+                ("activate", None, Some(binding_revision), None)
+            }
         };
+        let wire = ExchangeBody {
+            version: EXCHANGE_VERSION,
+            assertion_type: "github-actions-oidc",
+            assertion,
+            key_suite: KEY_SUITE,
+            public_key,
+            session_intent,
+            session_id,
+            binding_revision,
+            resource: grant.map(Grant::resource),
+            scope: grant.map(Grant::scope),
+            timestamp_ms: self.timestamp_ms.to_string(),
+            nonce: lower_hex(&self.nonce),
+        };
+        // Reserve before writing the assertion so growth won't leave secret copies.
+        // Graphic ASCII takes at most two JSON bytes per input byte.
+        let capacity = assertion
+            .len()
+            .saturating_mul(2)
+            .saturating_add(public_key.len())
+            .saturating_add(session_id.or(binding_revision).map_or(0, str::len))
+            .saturating_add(512);
+        let mut body = Zeroizing::new(Vec::new());
+        body.try_reserve(capacity)
+            .map_err(|_| signing_error("exchange body too large"))?;
+        serde_json::to_writer(&mut *body, &wire)
+            .map_err(|_| signing_error("exchange serialization failed"))?;
         let path = format!(
             "/api/v1/workload-federation/bindings/{}/exchange",
             self.binding_id
         );
-        Ok([
-            EXCHANGE_VERSION,
+        let proof = [
+            wire.version,
             self.origin,
             "POST",
             &path,
             self.binding_id,
-            "github-actions-oidc",
-            &sha256_digest(self.assertion),
-            KEY_SUITE,
+            wire.assertion_type,
+            &sha256_digest(wire.assertion.as_bytes()),
+            wire.key_suite,
             thumbprint,
-            intent,
-            session_id,
-            grant.map_or("", Grant::resource),
-            grant.map_or("", Grant::scope),
-            &self.timestamp_ms.to_string(),
-            &lower_hex(&self.nonce),
-            &sha256_digest(self.body),
+            wire.session_intent,
+            wire.session_id.unwrap_or_default(),
+            wire.resource.unwrap_or_default(),
+            wire.scope.unwrap_or_default(),
+            &wire.timestamp_ms,
+            &wire.nonce,
+            &sha256_digest(&body),
         ]
         .join("\n")
-        .into_bytes())
+        .into_bytes();
+        Ok((body, proof))
     }
 }
 
@@ -355,3 +426,6 @@ fn signing_error(reason: &str) -> NonoError {
         reason: reason.into(),
     }
 }
+
+#[cfg(test)]
+mod tests;

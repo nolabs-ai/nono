@@ -800,11 +800,10 @@ pub struct RouteConfig {
     #[serde(default = "default_inject_header")]
     pub inject_header: String,
 
-    /// How the injected header value is built (`{}` is replaced by the secret). Only when `inject_mode` is header.
-    ///
-    /// If you set this field, that whole string is used as-is — `Authorization` or any other header.
-    ///
-    /// If you omit it: an `Authorization` header (any capitalization) defaults to `Bearer {}`; any other header defaults to `{}` (secret only, no prefix).
+    /// Template with `{}` for the secret. In `header` mode, the default is
+    /// `Bearer {}` for `Authorization` and `{}` for other headers.
+    /// In `basic_auth` mode with a `cmd://` secret, an explicit template is
+    /// applied before base64 encoding; if omitted, the secret is encoded as-is.
     #[serde(default)]
     pub credential_format: Option<String>,
 

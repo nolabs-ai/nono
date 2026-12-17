@@ -91,18 +91,27 @@ pub struct CmdCredentialRoute {
 
 impl CmdCredentialRoute {
     pub fn materialize(&self, material: CredentialCaptureMaterial) -> LoadedCredential {
-        let effective_format = crate::config::resolved_credential_format(
-            self.header_name.as_str(),
-            self.credential_format.as_deref(),
-        );
         let (raw_credential, header_value, extra_headers) = match material {
             CredentialCaptureMaterial::Secret(secret) => {
                 let header_value = match self.inject_mode {
-                    InjectMode::Header => Zeroizing::new(effective_format.replace("{}", &secret)),
+                    InjectMode::Header => {
+                        let format = crate::config::resolved_credential_format(
+                            &self.header_name,
+                            self.credential_format.as_deref(),
+                        );
+                        Zeroizing::new(format.replace("{}", &secret))
+                    }
                     InjectMode::BasicAuth => {
+                        let formatted = self
+                            .credential_format
+                            .as_deref()
+                            .map(|format| Zeroizing::new(format.replace("{}", &secret)));
+                        let value = formatted
+                            .as_ref()
+                            .map_or(secret.as_str(), |value| value.as_str());
                         let encoded =
-                            base64::engine::general_purpose::STANDARD.encode(secret.as_bytes());
-                        Zeroizing::new(format!("Basic {}", encoded))
+                            Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(value));
+                        Zeroizing::new(format!("Basic {}", encoded.as_str()))
                     }
                     InjectMode::UrlPath | InjectMode::QueryParam => Zeroizing::new(String::new()),
                 };
@@ -1812,6 +1821,54 @@ mod tests {
             "captured-header-token-2".to_string()
         )));
         assert!(!entries.iter().any(|(_, v)| v.contains("token ghp_")));
+    }
+
+    #[tokio::test]
+    async fn test_cmd_basic_auth_credential_format() {
+        let tls = test_tls_connector();
+        let cases = [
+            (
+                Some("x-access-token:{}"),
+                "fixture-token",
+                "x-access-token:fixture-token",
+            ),
+            (
+                None,
+                "fixture-user:fixture-password",
+                "fixture-user:fixture-password",
+            ),
+        ];
+        for (format, captured, expected) in cases {
+            let route = RouteConfig {
+                prefix: "github".to_string(),
+                upstream: "https://github.com".to_string(),
+                credential_key: Some("cmd://github".to_string()),
+                inject_mode: InjectMode::BasicAuth,
+                inject_header: "Authorization".to_string(),
+                credential_format: format.map(str::to_string),
+                ..RouteConfig::default()
+            };
+            let registry = SecretRegistry::new();
+            let store = CredentialStore::load_with_registry(&[route], &tls, None, Some(&registry))
+                .await
+                .expect("credential load")
+                .store;
+            let cmd = store.get_cmd("github").expect("cmd route");
+            let loaded = cmd.materialize(CredentialCaptureMaterial::Secret(Zeroizing::new(
+                captured.to_string(),
+            )));
+
+            let encoded = base64::engine::general_purpose::STANDARD.encode(expected);
+            let header = format!("Basic {encoded}");
+            assert_eq!(loaded.header_value.as_str(), header);
+            let debug = format!("{loaded:?}");
+            assert!(!debug.contains(captured));
+            assert!(!debug.contains(&encoded));
+            let entries = registered(&registry);
+            for value in [captured.to_string(), encoded, header] {
+                assert!(entries.contains(&("github".to_string(), value)));
+            }
+        }
     }
 
     #[tokio::test]

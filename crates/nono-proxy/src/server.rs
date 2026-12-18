@@ -9,7 +9,7 @@
 
 use crate::audit;
 use crate::capture::CredentialCaptureBackend;
-use crate::config::{EndpointPolicyOutcome, ProxyConfig};
+use crate::config::{DEFAULT_MAX_REQUEST_BODY_BYTES, EndpointPolicyOutcome, ProxyConfig};
 use crate::connect;
 use crate::credential::CredentialStore;
 use crate::error::{ProxyError, Result};
@@ -2467,7 +2467,14 @@ async fn handle_forward_http(
 
     // 3. Read the request body before building upstream headers so chunked
     //    framing can be decoded and re-written with Content-Length.
-    let body = match reverse::read_request_body(stream, header_bytes, buffered).await? {
+    let body = match reverse::read_request_body(
+        stream,
+        header_bytes,
+        buffered,
+        DEFAULT_MAX_REQUEST_BODY_BYTES,
+    )
+    .await?
+    {
         Some(body) => body,
         None => return Ok(()), // send_error already written (e.g. 413 / 400)
     };
@@ -2759,6 +2766,68 @@ mod tests {
             }
         });
         (format!("127.0.0.1:{}", addr.port()), heads)
+    }
+
+    #[tokio::test]
+    async fn reverse_proxy_enforces_the_routes_body_limit_before_100_continue() {
+        use std::time::Duration;
+        use tokio::net::TcpStream;
+
+        for override_limit in [None, Some(3)] {
+            let (upstream, mut received) = spawn_echo_origin().await;
+            let mut route = declarative_route(&format!("http://{upstream}"));
+            route.max_request_body_bytes = override_limit;
+            let handle = start(ProxyConfig {
+                routes: vec![route],
+                allowed_hosts: vec!["127.0.0.1".to_string()],
+                require_auth: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+            let headers = |length| {
+                format!(
+                    "POST /svc/test HTTP/1.1\r\nHost: h\r\nContent-Length: {length}\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n"
+                )
+            };
+            let limit = override_limit.unwrap_or(DEFAULT_MAX_REQUEST_BODY_BYTES);
+            let upstream_request = tokio::time::timeout(Duration::from_secs(5), async {
+                let addr = ("127.0.0.1", handle.port);
+                let mut rejected = TcpStream::connect(addr).await.unwrap();
+                rejected
+                    .write_all(headers(limit + 1).as_bytes())
+                    .await
+                    .unwrap();
+                let mut status = [0; b"HTTP/1.1 413".len()];
+                rejected.read_exact(&mut status).await.unwrap();
+                assert_eq!(&status, b"HTTP/1.1 413");
+                assert!(matches!(
+                    received.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                ));
+
+                let mut client = TcpStream::connect(addr).await.unwrap();
+                client.write_all(headers(3).as_bytes()).await.unwrap();
+                const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+                let mut interim = [0; CONTINUE.len()];
+                client.read_exact(&mut interim).await.unwrap();
+                assert_eq!(interim, CONTINUE);
+                client.write_all(b"abc").await.unwrap();
+
+                let mut status = [0; b"HTTP/1.1 200".len()];
+                client.read_exact(&mut status).await.unwrap();
+                assert_eq!(&status, b"HTTP/1.1 200");
+                received.await.unwrap()
+            })
+            .await
+            .expect("the proxy must answer both header-only requests before reading a body");
+
+            let (head, body) = upstream_request.split_once("\r\n\r\n").unwrap();
+            assert!(!head.to_ascii_lowercase().contains("expect:"));
+            assert_eq!(body, "abc");
+            handle.shutdown();
+        }
     }
 
     /// End to end: a route with `phantom_format` accepts only the rendered
@@ -3691,6 +3760,30 @@ mod tests {
     }
 
     #[test]
+    fn aws_host_rejects_pre_read_body_above_the_selected_routes_limit() {
+        let result = run_aws_case_with_routes(
+            serde_json::Value::Null,
+            |port, ca| {
+                vec![serde_json::json!({
+                    "prefix": "plain",
+                    "upstream": format!("https://localhost:{port}"),
+                    "tls_ca": ca,
+                    "max_request_body_bytes": 3,
+                    "endpoint_rules": [{"method": "POST", "path": "/public"}]
+                })]
+            },
+            |port| {
+                let request = format!(
+                    "POST /public HTTP/1.1\r\nHost: localhost:{port}\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd"
+                );
+                vec![AwsStep::Send(request.into_bytes())]
+            },
+        );
+        assert!(result.client.starts_with(b"HTTP/1.1 413"));
+        assert!(result.upstream.is_none());
+    }
+
+    #[test]
     fn aws_operations_oversized_body_gets_413() {
         let result = run_aws_case(allow_ops_policy(&["GetParameter"]), |port| {
             let head = format!(
@@ -4005,6 +4098,7 @@ mod tests {
             spiffe: None,
             upgrades: vec![],
             rate_limit: None,
+            max_request_body_bytes: None,
         }];
         let store = RouteStore::load(&routes).await?;
         let host_port = normalize_authority("::1:8080");
@@ -4185,6 +4279,7 @@ mod tests {
             spiffe: None,
             upgrades: vec![],
             rate_limit: None,
+            max_request_body_bytes: None,
         }
     }
 
@@ -4975,6 +5070,7 @@ mod tests {
                     spiffe: None,
                     upgrades: vec![],
                     rate_limit: None,
+                    max_request_body_bytes: None,
                 }],
                 intercept_ca_dir: Some(dir.path().to_path_buf()),
                 intercept_ca_env_vars: {
@@ -5056,6 +5152,7 @@ mod tests {
                 spiffe: None,
                 upgrades: vec![],
                 rate_limit: None,
+                max_request_body_bytes: None,
             }],
             intercept_ca_dir: Some(dir.path().to_path_buf()),
             ..Default::default()
@@ -5366,6 +5463,7 @@ mod tests {
                 spiffe: None,
                 upgrades: vec![],
                 rate_limit: None,
+                max_request_body_bytes: None,
             }],
             intercept_ca_dir: Some(missing_dir),
             ..Default::default()
@@ -5419,6 +5517,7 @@ mod tests {
                     spiffe: None,
                     upgrades: vec![],
                     rate_limit: None,
+                    max_request_body_bytes: None,
                 },
                 crate::config::RouteConfig {
                     redeem_phantoms: Vec::new(),
@@ -5444,6 +5543,7 @@ mod tests {
                     spiffe: None,
                     upgrades: vec![],
                     rate_limit: None,
+                    max_request_body_bytes: None,
                 },
             ],
             intercept_ca_dir: Some(dir.path().to_path_buf()),
@@ -5509,6 +5609,7 @@ mod tests {
                     spiffe: None,
                     upgrades: vec![],
                     rate_limit: None,
+                    max_request_body_bytes: None,
                 },
                 // Synthetic endpoint-authorization route for the same upstream.
                 crate::config::RouteConfig {
@@ -5535,6 +5636,7 @@ mod tests {
                     spiffe: None,
                     upgrades: vec![],
                     rate_limit: None,
+                    max_request_body_bytes: None,
                 },
             ],
             intercept_ca_dir: Some(dir.path().to_path_buf()),
@@ -5600,6 +5702,7 @@ mod tests {
                     spiffe: None,
                     upgrades: vec![],
                     rate_limit: None,
+                    max_request_body_bytes: None,
                 },
                 // `_ep_` route on a concrete subdomain covered by the wildcard.
                 crate::config::RouteConfig {
@@ -5626,6 +5729,7 @@ mod tests {
                     spiffe: None,
                     upgrades: vec![],
                     rate_limit: None,
+                    max_request_body_bytes: None,
                 },
             ],
             intercept_ca_dir: Some(dir.path().to_path_buf()),
@@ -5680,6 +5784,7 @@ mod tests {
             spiffe: None,
             upgrades: vec![],
             rate_limit: None,
+            max_request_body_bytes: None,
         };
         let config = ProxyConfig {
             routes: vec![
@@ -5730,6 +5835,7 @@ mod tests {
             spiffe: None,
             upgrades: vec![],
             rate_limit: None,
+            max_request_body_bytes: None,
         };
         let config = ProxyConfig {
             routes: vec![
@@ -5850,6 +5956,7 @@ mod tests {
                 spiffe: None,
                 upgrades: vec![],
                 rate_limit: None,
+                max_request_body_bytes: None,
             }],
             ..Default::default()
         };
@@ -5908,6 +6015,7 @@ mod tests {
                 spiffe: None,
                 upgrades: vec![],
                 rate_limit: None,
+                max_request_body_bytes: None,
             }],
             ..Default::default()
         };
@@ -5975,6 +6083,7 @@ mod tests {
                 spiffe: None,
                 upgrades: vec![],
                 rate_limit: None,
+                max_request_body_bytes: None,
             }],
             ..Default::default()
         };
@@ -6047,6 +6156,7 @@ mod tests {
                     spiffe: None,
                     upgrades: vec![],
                     rate_limit: None,
+                    max_request_body_bytes: None,
                 },
                 crate::config::RouteConfig {
                     redeem_phantoms: Vec::new(),
@@ -6075,6 +6185,7 @@ mod tests {
                     spiffe: None,
                     upgrades: vec![],
                     rate_limit: None,
+                    max_request_body_bytes: None,
                 },
             ],
             ..Default::default()
@@ -6141,6 +6252,7 @@ mod tests {
                     spiffe: None,
                     upgrades: vec![],
                     rate_limit: None,
+                    max_request_body_bytes: None,
                 },
                 crate::config::RouteConfig {
                     redeem_phantoms: Vec::new(),
@@ -6166,6 +6278,7 @@ mod tests {
                     spiffe: None,
                     upgrades: vec![],
                     rate_limit: None,
+                    max_request_body_bytes: None,
                 },
             ],
             ..Default::default()
@@ -6241,6 +6354,7 @@ mod tests {
                 }),
                 upgrades: vec![],
                 rate_limit: None,
+                max_request_body_bytes: None,
             }],
             ..Default::default()
         };
@@ -6302,6 +6416,7 @@ mod tests {
                 spiffe: None,
                 upgrades: vec![],
                 rate_limit: None,
+                max_request_body_bytes: None,
             }],
             ..Default::default()
         };
@@ -6343,6 +6458,7 @@ mod tests {
                 spiffe: None,
                 upgrades: vec![],
                 rate_limit: None,
+                max_request_body_bytes: None,
             }],
             ..Default::default()
         };
@@ -6407,6 +6523,7 @@ mod tests {
                 spiffe: None,
                 upgrades: vec![],
                 rate_limit: None,
+                max_request_body_bytes: None,
             }],
             ..Default::default()
         };
@@ -6460,6 +6577,7 @@ mod tests {
                 spiffe: None,
                 upgrades: vec![],
                 rate_limit: None,
+                max_request_body_bytes: None,
             }],
             ..Default::default()
         };
@@ -6741,6 +6859,7 @@ mod tests {
                 spiffe: None,
                 upgrades: vec![],
                 rate_limit: None,
+                max_request_body_bytes: None,
             }],
             ..Default::default()
         };
@@ -6789,6 +6908,7 @@ mod tests {
                 spiffe: None,
                 upgrades: vec![],
                 rate_limit: None,
+                max_request_body_bytes: None,
             }],
             ..Default::default()
         };
@@ -6861,6 +6981,7 @@ mod tests {
                 spiffe: None,
                 upgrades: vec![],
                 rate_limit: None,
+                max_request_body_bytes: None,
             }],
             ..Default::default()
         };
@@ -6903,6 +7024,7 @@ mod tests {
                 spiffe: None,
                 upgrades: vec![],
                 rate_limit: None,
+                max_request_body_bytes: None,
             }],
             ..Default::default()
         };
@@ -6949,6 +7071,7 @@ mod tests {
                 spiffe: None,
                 upgrades: vec![],
                 rate_limit: None,
+                max_request_body_bytes: None,
             }],
             ..Default::default()
         };
@@ -7150,6 +7273,7 @@ mod tests {
                 spiffe: None,
                 upgrades: vec![],
                 rate_limit: None,
+                max_request_body_bytes: None,
             }],
             intercept_ca_dir: Some(dir.path().to_path_buf()),
             ..Default::default()
@@ -8203,6 +8327,7 @@ mod tests {
                 spiffe: None,
                 upgrades: vec![],
                 rate_limit: None,
+                max_request_body_bytes: None,
             }],
             ..ProxyConfig::default()
         };
@@ -8292,6 +8417,7 @@ mod tests {
                 aws_auth: None,
                 spiffe: None,
                 rate_limit: None,
+                max_request_body_bytes: None,
                 redeem_phantoms: Vec::new(),
                 upgrades: vec![],
             }],
@@ -8392,6 +8518,7 @@ mod tests {
                 aws_auth: None,
                 spiffe: None,
                 rate_limit: None,
+                max_request_body_bytes: None,
                 redeem_phantoms: Vec::new(),
                 upgrades: vec![],
             }],
@@ -8525,6 +8652,7 @@ mod tests {
             spiffe: None,
             upgrades: vec![],
             rate_limit: None,
+            max_request_body_bytes: None,
         }
     }
 
@@ -8843,6 +8971,7 @@ mod tests {
                 spiffe: None,
                 upgrades: vec![],
                 rate_limit: None,
+                max_request_body_bytes: None,
             }],
             ..Default::default()
         };

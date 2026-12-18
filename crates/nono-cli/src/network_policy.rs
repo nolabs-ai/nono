@@ -277,6 +277,7 @@ pub fn resolve_credentials(
                 spiffe: cred.spiffe.clone(),
                 upgrades: vec![],
                 rate_limit: cred.rate_limit.clone(),
+                max_request_body_bytes: cred.max_request_body_bytes,
             });
         } else if let Some(cred) = policy.credentials.get(name) {
             // Validate env_var against dangerous variable blocklist
@@ -315,6 +316,7 @@ pub fn resolve_credentials(
                 spiffe: None,
                 upgrades: vec![],
                 rate_limit: None,
+                max_request_body_bytes: None,
             });
         }
         // We already validated existence above, so this else branch won't be hit
@@ -496,6 +498,7 @@ pub fn partition_allow_domain(
                         spiffe: None,
                         upgrades: vec![],
                         rate_limit: None,
+                        max_request_body_bytes: None,
                     });
                 }
             }
@@ -664,6 +667,7 @@ mod tests {
                 aws_auth: None,
                 spiffe: None,
                 rate_limit: None,
+                max_request_body_bytes: Some(100 * 1024 * 1024),
             },
         );
 
@@ -671,6 +675,7 @@ mod tests {
         assert_eq!(routes.len(), 1);
         assert_eq!(routes[0].prefix, "telegram");
         assert_eq!(routes[0].upstream, "https://api.telegram.org");
+        assert_eq!(routes[0].max_request_body_bytes, Some(100 * 1024 * 1024));
         assert_eq!(
             routes[0].credential_key,
             Some("telegram_bot_token".to_string())
@@ -710,6 +715,7 @@ mod tests {
                 aws_auth: None,
                 spiffe: None,
                 rate_limit: None,
+                max_request_body_bytes: None,
             },
         );
 
@@ -752,6 +758,7 @@ mod tests {
                 aws_auth: None,
                 spiffe: None,
                 rate_limit: None,
+                max_request_body_bytes: None,
             },
         );
 
@@ -804,6 +811,7 @@ mod tests {
                 aws_auth: None,
                 spiffe: None,
                 rate_limit: None,
+                max_request_body_bytes: None,
             },
         );
 
@@ -896,6 +904,7 @@ mod tests {
                 aws_auth: None,
                 spiffe: None,
                 rate_limit: None,
+                max_request_body_bytes: None,
             },
         );
 
@@ -935,6 +944,7 @@ mod tests {
                 aws_auth: None,
                 spiffe: None,
                 rate_limit: None,
+                max_request_body_bytes: None,
             },
         );
 
@@ -974,6 +984,7 @@ mod tests {
                 aws_auth: None,
                 spiffe: None,
                 rate_limit: None,
+                max_request_body_bytes: None,
             },
         );
 
@@ -1018,6 +1029,7 @@ mod tests {
                 aws_auth: None,
                 spiffe: None,
                 rate_limit: None,
+                max_request_body_bytes: None,
             },
         );
 
@@ -1054,6 +1066,7 @@ mod tests {
             aws_auth: None,
             spiffe: None,
             rate_limit: None,
+            max_request_body_bytes: None,
         }
     }
 
@@ -1221,6 +1234,7 @@ mod tests {
                 aws_auth: None,
                 spiffe: None,
                 rate_limit: None,
+                max_request_body_bytes: None,
             },
         );
 
@@ -1317,6 +1331,7 @@ mod tests {
                 aws_auth: None,
                 spiffe: None,
                 rate_limit: None,
+                max_request_body_bytes: None,
             },
         );
 
@@ -1371,6 +1386,7 @@ mod tests {
                 aws_auth: None,
                 spiffe: None,
                 rate_limit: None,
+                max_request_body_bytes: None,
             },
         );
 
@@ -1584,6 +1600,7 @@ mod tests {
                 aws_auth: None,
                 spiffe: None,
                 rate_limit: None,
+                max_request_body_bytes: None,
             },
         );
 
@@ -1629,6 +1646,7 @@ mod tests {
                 aws_auth: None,
                 spiffe: None,
                 rate_limit: None,
+                max_request_body_bytes: None,
             },
         );
         custom.insert(
@@ -1655,6 +1673,7 @@ mod tests {
                 aws_auth: None,
                 spiffe: None,
                 rate_limit: None,
+                max_request_body_bytes: None,
             },
         );
 

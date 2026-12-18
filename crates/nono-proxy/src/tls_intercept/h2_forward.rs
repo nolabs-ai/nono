@@ -835,6 +835,7 @@ mod tests {
             spiffe: None,
             upgrades: vec![],
             rate_limit: None,
+            max_request_body_bytes: None,
         }];
         let route_store = RouteStore::load(&routes).await.unwrap();
         let credential_store = CredentialStore::load_with_diagnostics(&routes, tls_connector, None)
@@ -916,6 +917,7 @@ mod tests {
             spiffe: None,
             upgrades: vec![],
             rate_limit: None,
+            max_request_body_bytes: None,
         }];
         RouteStore::load(&routes).await.unwrap()
     }
@@ -1833,6 +1835,7 @@ mod tests {
             spiffe: None,
             upgrades: vec![],
             rate_limit: None,
+            max_request_body_bytes: None,
         }];
         let route_store = RouteStore::load(&routes).await.unwrap();
         // Set fake AWS credential env vars so the default chain succeeds and
@@ -2227,6 +2230,7 @@ mod tests {
                 spiffe: None,
                 upgrades: vec![],
                 rate_limit: None,
+                max_request_body_bytes: None,
             },
             RouteConfig {
                 redeem_phantoms: Vec::new(),
@@ -2255,6 +2259,7 @@ mod tests {
                 spiffe: None,
                 upgrades: vec![],
                 rate_limit: None,
+                max_request_body_bytes: None,
             },
         ];
         let route_store = RouteStore::load(&routes).await.unwrap();
@@ -2435,6 +2440,7 @@ mod tests {
             spiffe: None,
             upgrades: vec![],
             rate_limit: None,
+            max_request_body_bytes: None,
         }];
         RouteStore::load(&routes).await.unwrap()
     }
@@ -2581,6 +2587,7 @@ mod tests {
             spiffe: None,
             upgrades: vec![],
             rate_limit: None,
+            max_request_body_bytes: None,
         }];
         let route_store = RouteStore::load(&routes).await.unwrap();
         let credential_store = CredentialStore::empty();
@@ -2775,6 +2782,7 @@ mod tests {
                 spiffe: None,
                 upgrades: vec![],
                 rate_limit: None,
+                max_request_body_bytes: None,
             },
             // Endpoint-only restriction (_ep_ route)
             RouteConfig {
@@ -2810,6 +2818,7 @@ mod tests {
                 spiffe: None,
                 upgrades: vec![],
                 rate_limit: None,
+                max_request_body_bytes: None,
             },
         ];
         let route_store = RouteStore::load(&routes).await.unwrap();

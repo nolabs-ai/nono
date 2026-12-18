@@ -41,6 +41,7 @@ fn make_jwt_route(socket: &str) -> RouteConfig {
         }),
         upgrades: vec![],
         rate_limit: None,
+        max_request_body_bytes: None,
     }
 }
 
@@ -182,6 +183,7 @@ async fn test_spiffe_jwt_live_proxy_startup() {
         }),
         upgrades: vec![],
         rate_limit: None,
+        max_request_body_bytes: None,
     };
     let result = server::start(ProxyConfig {
         routes: vec![route],

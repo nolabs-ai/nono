@@ -23,9 +23,8 @@ use std::sync::Arc;
 /// Build a [`ServerConfig`] suitable for terminating an intercepted CONNECT.
 ///
 /// The config:
-/// * uses the `ring` crypto provider explicitly (matching the rest of the
-///   proxy crate; the process-level default is intentionally not set so that
-///   embedders can choose);
+/// * selects AWS-LC explicitly and leaves the process-wide provider choice
+///   to the embedding application;
 /// * has no client-cert authentication (the OUTER CONNECT auth has already
 ///   established caller identity at the TCP layer);
 /// * resolves server certs via the supplied [`CertCache`];

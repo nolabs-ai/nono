@@ -1363,8 +1363,7 @@ pub async fn start_with_network_approval(
             }))
         };
     // Build shared TLS connector (root cert store is expensive to construct).
-    // Use the ring provider explicitly to avoid ambiguity when multiple
-    // crypto providers are in the dependency tree.
+    // Select AWS-LC explicitly so the connector works with any process default.
     // Must be created before CredentialStore::load_with_diagnostics() because OAuth2 token
     // exchange needs TLS.
     let mut root_store = rustls::RootCertStore::empty();

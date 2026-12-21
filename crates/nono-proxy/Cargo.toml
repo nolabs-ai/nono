@@ -67,10 +67,8 @@ tokio-rustls = "0.26.6"
 rustls.workspace = true
 webpki-roots = "1.0.10"
 
-# TLS interception (CONNECT-mode L7 filtering and credential injection):
-# ephemeral session CA + per-host leaf certificate generation. `ring` matches
-# the provider explicitly selected for proxy TLS. The AWS SDK separately uses
-# AWS-LC for its own HTTPS client.
+# Use AWS-LC to generate the session CA and per-host leaf certificates for
+# intercepted CONNECT requests. Proxy TLS also uses AWS-LC.
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
 x509-parser = "0.18"
 # Read the host's system trust store (used to compose the trust bundle that

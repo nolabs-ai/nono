@@ -143,12 +143,23 @@ pub struct PreparedLandlockSandbox {
     net_rules: Vec<PreparedNetRule>,
     static_network_filter: StaticNetworkFilter,
     fallback: SeccompNetFallback,
+    deny_vsock: bool,
 }
 
 impl PreparedLandlockSandbox {
     #[must_use]
     pub fn fallback(&self) -> &SeccompNetFallback {
         &self.fallback
+    }
+
+    /// Also deny `AF_VSOCK` sockets and `io_uring_setup()` when this policy is
+    /// applied, whatever its network mode. The equivalent of
+    /// [`SeccompOpts::with_vsock_denied`] for policies prepared without
+    /// [`SeccompOpts`].
+    #[must_use]
+    pub fn with_vsock_denied(mut self) -> Self {
+        self.deny_vsock = true;
+        self
     }
 
     /// Create the kernel ruleset without restricting the calling process.
@@ -235,13 +246,18 @@ impl PreparedLandlockSandbox {
         }
     }
 
-    /// Install only the prepared static network filter, without allocation.
+    /// Install only the prepared static network filters (including the vsock
+    /// denial, when requested), without allocation.
     ///
     /// This does not enforce filesystem or Landlock port rules. Callers using
     /// `create_ruleset` must separately restrict the child with that ruleset.
     #[must_use = "a failed filter installation must prevent exec"]
     pub fn apply_static_network_raw(&self) -> std::result::Result<(), RawSandboxError> {
-        install_static_network_filter_raw(self.static_network_filter)
+        install_static_network_filter_raw(self.static_network_filter)?;
+        if self.deny_vsock {
+            install_deny_vsock_filter_raw()?;
+        }
+        Ok(())
     }
 
     /// Apply this prepared policy without heap allocation or libc coordination
@@ -269,8 +285,7 @@ impl PreparedLandlockSandbox {
             }
             libc::syscall(libc::SYS_close, ruleset_fd);
         }
-        install_static_network_filter_raw(self.static_network_filter)?;
-        Ok(())
+        self.apply_static_network_raw()
     }
 }
 
@@ -1096,7 +1111,7 @@ pub fn apply_landlock(caps: &CapabilitySet) -> Result<()> {
 ///
 /// Same contract as `apply_landlock` but avoids re-probing the kernel ABI.
 pub fn apply_landlock_with_abi(caps: &CapabilitySet, abi: &DetectedAbi) -> Result<()> {
-    apply_with_abi_inner(caps, abi, TcpNetworkEnforcement::LandlockOnly).map(|_| ())
+    apply_with_abi_inner(caps, abi, TcpNetworkEnforcement::LandlockOnly, false).map(|_| ())
 }
 
 /// Prepare Landlock-only enforcement without installing a seccomp fallback.
@@ -1105,7 +1120,7 @@ pub fn prepare_landlock_with_abi(
     caps: &CapabilitySet,
     abi: &DetectedAbi,
 ) -> Result<PreparedLandlockSandbox> {
-    prepare_with_abi_inner(caps, abi, TcpNetworkEnforcement::LandlockOnly, None)
+    prepare_with_abi_inner(caps, abi, TcpNetworkEnforcement::LandlockOnly, None, false)
 }
 
 /// Like [`prepare_landlock_with_abi`], but resolve every filesystem rule path
@@ -1120,7 +1135,13 @@ pub fn prepare_landlock_with_abi_in_root(
     abi: &DetectedAbi,
     root: BorrowedFd<'_>,
 ) -> Result<PreparedLandlockSandbox> {
-    prepare_with_abi_inner(caps, abi, TcpNetworkEnforcement::LandlockOnly, Some(root))
+    prepare_with_abi_inner(
+        caps,
+        abi,
+        TcpNetworkEnforcement::LandlockOnly,
+        Some(root),
+        false,
+    )
 }
 
 /// Apply Landlock filesystem/process sandboxing and use seccomp for TCP
@@ -1141,7 +1162,7 @@ pub fn apply_seccomp_with_abi(
     abi: &DetectedAbi,
     opts: SeccompOpts,
 ) -> Result<SeccompNetFallback> {
-    apply_with_abi_inner(caps, abi, opts.tcp_network.into())
+    apply_with_abi_inner(caps, abi, opts.tcp_network.into(), opts.deny_vsock)
 }
 
 /// Prepare the Linux sandbox policy for child-side, allocation-free apply.
@@ -1154,7 +1175,7 @@ pub fn prepare_seccomp_with_abi(
     abi: &DetectedAbi,
     opts: SeccompOpts,
 ) -> Result<PreparedLandlockSandbox> {
-    prepare_with_abi_inner(caps, abi, opts.tcp_network.into(), None)
+    prepare_with_abi_inner(caps, abi, opts.tcp_network.into(), None, opts.deny_vsock)
 }
 
 /// Like [`prepare_seccomp_with_abi`], but resolve every filesystem rule path
@@ -1165,7 +1186,13 @@ pub fn prepare_seccomp_with_abi_in_root(
     opts: SeccompOpts,
     root: BorrowedFd<'_>,
 ) -> Result<PreparedLandlockSandbox> {
-    prepare_with_abi_inner(caps, abi, opts.tcp_network.into(), Some(root))
+    prepare_with_abi_inner(
+        caps,
+        abi,
+        opts.tcp_network.into(),
+        Some(root),
+        opts.deny_vsock,
+    )
 }
 
 fn prepare_with_abi_inner(
@@ -1173,6 +1200,7 @@ fn prepare_with_abi_inner(
     abi: &DetectedAbi,
     tcp_network: TcpNetworkEnforcement,
     root: Option<BorrowedFd<'_>>,
+    deny_vsock: bool,
 ) -> Result<PreparedLandlockSandbox> {
     let target_abi = abi.enforced_abi();
     let scopes = requested_scopes(caps, abi)?;
@@ -1294,6 +1322,7 @@ fn prepare_with_abi_inner(
         net_rules,
         static_network_filter: selected_static_network_filter(tcp_network, caps, &fallback),
         fallback,
+        deny_vsock,
     })
 }
 
@@ -1322,7 +1351,7 @@ pub fn apply_auto(caps: &CapabilitySet) -> Result<SeccompNetFallback> {
 
 /// Apply sandboxing with automatic fallback and a pre-detected ABI.
 pub fn apply_auto_with_abi(caps: &CapabilitySet, abi: &DetectedAbi) -> Result<SeccompNetFallback> {
-    apply_with_abi_inner(caps, abi, TcpNetworkEnforcement::AutoSeccompFallback)
+    apply_with_abi_inner(caps, abi, TcpNetworkEnforcement::AutoSeccompFallback, false)
 }
 
 /// Internal implementation shared by all public `apply_*` entry points.
@@ -1330,6 +1359,7 @@ fn apply_with_abi_inner(
     caps: &CapabilitySet,
     abi: &DetectedAbi,
     tcp_network: TcpNetworkEnforcement,
+    deny_vsock: bool,
 ) -> Result<SeccompNetFallback> {
     let target_abi = abi.enforced_abi();
     info!(
@@ -1684,6 +1714,10 @@ fn apply_with_abi_inner(
             })?;
             info!("Seccomp TCP-only network baseline enforced");
         }
+    }
+    if deny_vsock {
+        install_seccomp_deny_vsock()?;
+        info!("Seccomp AF_VSOCK denial enforced");
     }
     // ProxyOnly is NOT installed here — it requires a notify fd that must
     // be sent to the supervisor parent via SCM_RIGHTS. The caller (CLI)
@@ -2565,6 +2599,104 @@ fn build_seccomp_tcp_only_network_filter() -> ArchGuarded<[SockFilterInsn; 29]> 
     prepend_seccomp_arch_guard::<23, 29>(filter, errno_ret)
 }
 
+/// Build the filter that denies `AF_VSOCK` sockets and `io_uring_setup()`.
+///
+/// `socket()` and `socketpair()` with domain `AF_VSOCK` fail with `EPERM`,
+/// and so does `io_uring_setup()`; everything else is allowed. It is
+/// installed as its own filter, so stacking it on a filter that allows a
+/// syscall still denies the vsock case.
+fn build_seccomp_deny_vsock_filter() -> ArchGuarded<[SockFilterInsn; 15]> {
+    let errno_ret = SECCOMP_RET_ERRNO | (libc::EPERM as u32);
+
+    let filter = [
+        // 0: ld syscall number
+        SockFilterInsn {
+            code: BPF_LD | BPF_W | BPF_ABS,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_DATA_NR_OFFSET,
+        },
+        // 1: socket() -> domain check at 5
+        SockFilterInsn {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 3,
+            jf: 0,
+            k: SYS_SOCKET as u32,
+        },
+        // 2: socketpair() -> domain check at 5
+        SockFilterInsn {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 2,
+            jf: 0,
+            k: SYS_SOCKETPAIR as u32,
+        },
+        // 3: io_uring_setup() -> deny at 7
+        SockFilterInsn {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 3,
+            jf: 0,
+            k: SYS_IO_URING_SETUP as u32,
+        },
+        // 4: everything else -> allow
+        SockFilterInsn {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ALLOW,
+        },
+        // 5: ld domain (arg0)
+        SockFilterInsn {
+            code: BPF_LD | BPF_W | BPF_ABS,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_DATA_ARG0_OFFSET,
+        },
+        // 6: AF_VSOCK -> deny at 7, else allow at 8
+        SockFilterInsn {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 0,
+            jf: 1,
+            k: libc::AF_VSOCK as u32,
+        },
+        // 7: deny
+        SockFilterInsn {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: errno_ret,
+        },
+        // 8: allow
+        SockFilterInsn {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ALLOW,
+        },
+    ];
+    prepend_seccomp_arch_guard::<9, 15>(filter, errno_ret)
+}
+
+fn install_deny_vsock_filter_raw() -> std::result::Result<(), RawSandboxError> {
+    let filter = build_seccomp_deny_vsock_filter();
+    install_static_network_filter_program_raw(&filter)
+}
+
+/// Install a seccomp filter that denies `AF_VSOCK` sockets and
+/// `io_uring_setup()`, leaving every other socket family alone.
+///
+/// For callers that apply a sandbox some other way but must keep the
+/// sandboxed process away from vsock services. See
+/// [`SeccompOpts::with_vsock_denied`].
+pub fn install_seccomp_deny_vsock() -> Result<()> {
+    install_deny_vsock_filter_raw().map_err(|error| {
+        NonoError::SandboxInit(format!(
+            "seccomp filter installation for AF_VSOCK denial failed at {:?}: {}",
+            error.stage(),
+            std::io::Error::from_raw_os_error(error.errno())
+        ))
+    })
+}
+
 fn install_static_network_filter_raw(
     selected: StaticNetworkFilter,
 ) -> std::result::Result<(), RawSandboxError> {
@@ -3125,6 +3257,7 @@ pub enum SeccompNetFallback {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SeccompOpts {
     tcp_network: SeccompTcpNetwork,
+    deny_vsock: bool,
 }
 
 impl SeccompOpts {
@@ -3134,6 +3267,7 @@ impl SeccompOpts {
     pub fn network_fallback() -> Self {
         Self {
             tcp_network: SeccompTcpNetwork::Fallback,
+            deny_vsock: false,
         }
     }
 
@@ -3148,6 +3282,7 @@ impl SeccompOpts {
     pub fn network_baseline() -> Self {
         Self {
             tcp_network: SeccompTcpNetwork::Baseline,
+            deny_vsock: false,
         }
     }
 
@@ -3157,6 +3292,7 @@ impl SeccompOpts {
     pub fn external_tcp() -> Self {
         Self {
             tcp_network: SeccompTcpNetwork::External,
+            deny_vsock: false,
         }
     }
 
@@ -3173,6 +3309,7 @@ impl SeccompOpts {
     pub fn external_tcp_with_baseline() -> Self {
         Self {
             tcp_network: SeccompTcpNetwork::ExternalWithBaseline,
+            deny_vsock: false,
         }
     }
 
@@ -3186,7 +3323,25 @@ impl SeccompOpts {
     pub fn preinstalled_tcp_filter() -> Self {
         Self {
             tcp_network: SeccompTcpNetwork::External,
+            deny_vsock: false,
         }
+    }
+}
+
+impl SeccompOpts {
+    /// Also deny `AF_VSOCK` sockets and `io_uring_setup()` to the sandboxed
+    /// process, whatever the network mode.
+    ///
+    /// Set this whenever the supervisor talks to a host over vsock, so that
+    /// the sandboxed process cannot reach the same host service and speak for
+    /// the supervisor. Landlock has no vsock rules. The denial is a separate
+    /// seccomp filter stacked on any other, so no network mode can allow
+    /// vsock again. `io_uring_setup()` is denied because `IORING_OP_SOCKET`
+    /// creates sockets without a `socket()` call.
+    #[must_use]
+    pub fn with_vsock_denied(mut self) -> Self {
+        self.deny_vsock = true;
+        self
     }
 }
 
@@ -7020,5 +7175,163 @@ mod tests {
              (exit code {code}; 1=rename EXDEV/denied, 2=apply_landlock failed, \
              3=restrict_execute failed, 4=mkdir failed)"
         );
+    }
+
+    /// What a sandboxed child sees when it tries vsock, plain sockets and
+    /// io_uring. Bit flags so one exit code reports every probe.
+    const VSOCK_PROBE_VSOCK_EPERM: i32 = 1;
+    const VSOCK_PROBE_IO_URING_EPERM: i32 = 2;
+    const VSOCK_PROBE_UNIX_OK: i32 = 4;
+    const VSOCK_PROBE_APPLY_FAILED: i32 = 64;
+
+    fn errno_of(ret: libc::c_long) -> Option<i32> {
+        (ret < 0).then(raw_errno)
+    }
+
+    /// Runs in the forked child after the sandbox is applied.
+    fn vsock_probe_bits() -> i32 {
+        let mut bits = 0;
+        // SAFETY: socket() takes scalar arguments; any fd returned is closed.
+        let vsock =
+            unsafe { libc::syscall(libc::SYS_socket, libc::AF_VSOCK, libc::SOCK_STREAM, 0) };
+        if errno_of(vsock) == Some(libc::EPERM) {
+            bits |= VSOCK_PROBE_VSOCK_EPERM;
+        } else if vsock >= 0 {
+            // SAFETY: closing the fd socket() just returned.
+            unsafe { libc::close(vsock as i32) };
+        }
+        let mut params = [0u8; 120];
+        // SAFETY: params is a zeroed buffer at least the size of io_uring_params.
+        let ring = unsafe { libc::syscall(libc::SYS_io_uring_setup, 1_u32, params.as_mut_ptr()) };
+        if errno_of(ring) == Some(libc::EPERM) {
+            bits |= VSOCK_PROBE_IO_URING_EPERM;
+        } else if ring >= 0 {
+            // SAFETY: closing the fd io_uring_setup() just returned.
+            unsafe { libc::close(ring as i32) };
+        }
+        // SAFETY: socket() takes scalar arguments; the fd is closed below.
+        let unix = unsafe { libc::syscall(libc::SYS_socket, libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+        if unix >= 0 {
+            bits |= VSOCK_PROBE_UNIX_OK;
+            // SAFETY: closing the fd socket() just returned.
+            unsafe { libc::close(unix as i32) };
+        }
+        bits
+    }
+
+    /// Fork, run `apply` in the child, then probe. Returns the probe bits.
+    fn run_vsock_probe(apply: impl FnOnce() -> bool) -> i32 {
+        // SAFETY: fork is used in a test helper; the child exits via _exit.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork() failed");
+        if pid == 0 {
+            let code = if apply() {
+                vsock_probe_bits()
+            } else {
+                VSOCK_PROBE_APPLY_FAILED
+            };
+            // SAFETY: _exit is async-signal-safe and ends the forked child.
+            unsafe { libc::_exit(code) };
+        }
+        let mut status = 0;
+        // SAFETY: pid is the child returned by fork in the parent.
+        let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+        assert_eq!(waited, pid, "waitpid() failed");
+        assert!(libc::WIFEXITED(status), "probe child did not exit normally");
+        libc::WEXITSTATUS(status)
+    }
+
+    fn vsock_test_modes() -> Vec<(&'static str, CapabilitySet)> {
+        vec![
+            ("allow-all", CapabilitySet::new()),
+            (
+                "allow-all with TCP port",
+                CapabilitySet::new().allow_tcp_connect(443),
+            ),
+            ("blocked", CapabilitySet::new().block_network()),
+            ("proxy-only", CapabilitySet::new().proxy_only(3128)),
+        ]
+    }
+
+    #[test]
+    fn vsock_denial_holds_in_every_network_mode() {
+        let Ok(detected) = detect_abi() else {
+            return;
+        };
+        let option_sets = [
+            ("fallback", SeccompOpts::network_fallback()),
+            ("baseline", SeccompOpts::network_baseline()),
+            ("external", SeccompOpts::external_tcp()),
+            (
+                "external with baseline",
+                SeccompOpts::external_tcp_with_baseline(),
+            ),
+        ];
+        for (mode, caps) in vsock_test_modes() {
+            for (label, opts) in option_sets {
+                let bits = run_vsock_probe(|| {
+                    apply_seccomp_with_abi(&caps, &detected, opts.with_vsock_denied()).is_ok()
+                });
+                assert_ne!(
+                    bits, VSOCK_PROBE_APPLY_FAILED,
+                    "{mode}/{label}: apply failed"
+                );
+                assert_ne!(
+                    bits & VSOCK_PROBE_VSOCK_EPERM,
+                    0,
+                    "{mode}/{label}: AF_VSOCK socket was not denied (bits {bits})"
+                );
+                assert_ne!(
+                    bits & VSOCK_PROBE_IO_URING_EPERM,
+                    0,
+                    "{mode}/{label}: io_uring_setup was not denied (bits {bits})"
+                );
+                assert_ne!(
+                    bits & VSOCK_PROBE_UNIX_OK,
+                    0,
+                    "{mode}/{label}: AF_UNIX socket was denied (bits {bits})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn vsock_is_not_denied_unless_requested() {
+        let Ok(detected) = detect_abi() else {
+            return;
+        };
+        let bits = run_vsock_probe(|| {
+            apply_seccomp_with_abi(
+                &CapabilitySet::new(),
+                &detected,
+                SeccompOpts::network_fallback(),
+            )
+            .is_ok()
+        });
+        assert_ne!(bits, VSOCK_PROBE_APPLY_FAILED, "apply failed");
+        assert_eq!(
+            bits & VSOCK_PROBE_VSOCK_EPERM,
+            0,
+            "AF_VSOCK denied without the option"
+        );
+    }
+
+    #[test]
+    fn prepared_sandbox_applies_the_vsock_denial() {
+        let Ok(detected) = detect_abi() else {
+            return;
+        };
+        for (mode, caps) in vsock_test_modes() {
+            let prepared = prepare_landlock_with_abi(&caps, &detected)
+                .expect("prepare sandbox")
+                .with_vsock_denied();
+            let bits = run_vsock_probe(|| prepared.apply_raw().is_ok());
+            assert_ne!(bits, VSOCK_PROBE_APPLY_FAILED, "{mode}: apply failed");
+            assert_ne!(
+                bits & VSOCK_PROBE_VSOCK_EPERM,
+                0,
+                "{mode}: AF_VSOCK socket was not denied (bits {bits})"
+            );
+        }
     }
 }

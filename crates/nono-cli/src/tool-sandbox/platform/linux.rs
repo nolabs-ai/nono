@@ -143,6 +143,8 @@ struct ToolSandboxState {
     token_broker: crate::tool_sandbox::token_broker::SharedBroker,
     /// Approval backend registry for invocation-policy and intercept approvals.
     approval_backends: nono_proxy::approval::ApprovalBackendRegistry,
+    /// Deny `AF_VSOCK` to every mediated command (`nono run --host`).
+    deny_vsock: bool,
 }
 
 /// Pre-computed runtime-baseline files (ELF dependency closures + system files)
@@ -283,6 +285,8 @@ impl PreparedToolSandboxRuntime {
             scoped_proxy_env_vars,
             proxy_trust_bundle_paths,
             shared_broker,
+            deny_vsock,
+            host_approval,
         } = input;
 
         let start_total = std::time::Instant::now();
@@ -390,7 +394,19 @@ impl PreparedToolSandboxRuntime {
             baseline_cache.closures.len()
         );
 
-        let approval_backends = crate::approval_runtime::build_approval_registry(&plan.config)?;
+        let approval_backends = match host_approval {
+            Some(host) => crate::approval_runtime::host_routed_registry(
+                &plan.config.approval_backends,
+                plan.config.approval_defaults.backend.clone(),
+                |name| {
+                    std::sync::Arc::new(crate::host_approval::NamedHostApproval::new(
+                        std::sync::Arc::clone(&host),
+                        name,
+                    ))
+                },
+            ),
+            None => crate::approval_runtime::build_approval_registry(&plan.config)?,
+        };
         // Deferred: the cgroup marker builds itself on first use (post-fork), never
         // now — eager cgroup I/O here would perturb the supervised fork. See
         // `LineageMarker`'s security note.
@@ -428,6 +444,7 @@ impl PreparedToolSandboxRuntime {
                 token_broker: shared_broker
                     .unwrap_or_else(crate::tool_sandbox::token_broker::new_shared_broker),
                 approval_backends,
+                deny_vsock,
             }),
             listener: Arc::new(listener),
             url_listener,
@@ -892,6 +909,11 @@ fn prepare_launcher_command(
     let abi = Sandbox::detect_abi()?;
     let sandbox =
         Sandbox::prepare_seccomp_with_abi(&caps, &abi, nono::SeccompOpts::network_baseline())?;
+    let sandbox = if state.deny_vsock {
+        sandbox.with_vsock_denied()
+    } else {
+        sandbox
+    };
     let exec_paths: Vec<PathBuf> = spec
         .allowed_exec_paths
         .iter()
@@ -6572,6 +6594,7 @@ mod tests {
             approval_backends: nono_proxy::approval::ApprovalBackendRegistry::singleton(Arc::new(
                 crate::terminal_approval::TerminalApproval,
             )),
+            deny_vsock: false,
         }
     }
 

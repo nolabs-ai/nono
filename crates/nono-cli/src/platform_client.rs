@@ -84,14 +84,20 @@ pub(crate) fn run_platform(args: PlatformArgs) -> Result<()> {
     }
 }
 
-fn enroll(args: PlatformEnrollArgs) -> Result<()> {
-    let platform_url = validate_platform_url(&args.url)?;
-    let state_path = state_path()?;
-    if state_path.exists() {
+/// Token enrollment never replaces an existing identity in place.
+pub(crate) fn refuse_existing_enrollment() -> Result<()> {
+    if state_path()?.exists() {
         return Err(NonoError::ActionRequired(
-            "a local enrollment already exists; inspect it with `nono platform status` or remove it with `nono platform unenroll` before manual enrollment".into(),
+            "a local enrollment already exists; inspect it with `nono platform status`, then clear it with `nono platform unenroll --purge-local` before enrolling with a token".into(),
         ));
     }
+    Ok(())
+}
+
+fn enroll(args: PlatformEnrollArgs) -> Result<()> {
+    let platform_url = validate_platform_url(&args.url)?;
+    refuse_existing_enrollment()?;
+    let state_path = state_path()?;
 
     let key_ref = TrustKeyRef::parse(&args.keyref)?;
     let key_pair = load_or_create_signing_key_for_ref(&key_ref)?;
@@ -473,8 +479,38 @@ fn unenroll(args: PlatformUnenrollArgs) -> Result<()> {
     };
     let queued = crate::audit_client::queued_count()?;
     let stored = current_enrollment(&state)?;
-    let confirmed = if args.local_only {
-        stored.unenrolled && stored.unenrollment_confirmed
+    // The record is what lets login report the revocation instead of quietly
+    // enrolling a new device.
+    if args.purge_local && stored.revoked {
+        return Err(NonoError::ActionRequired(
+            "this enrollment was revoked; after a platform operator restores it, sign in with `nono platform login`, then purge".into(),
+        ));
+    }
+    let key_ref = TrustKeyRef::parse(&state.key_ref)?;
+    let minted = if args.purge_local {
+        minted_keys(&state.key_ref)?
+    } else {
+        None
+    };
+    // Keystore entries live under nono's own platform service.
+    let owned = minted.is_some() || matches!(key_ref, TrustKeyRef::Keystore(_));
+    let delete_key = args.delete_key || (args.purge_local && owned);
+    let stranded = if delete_key {
+        crate::audit_client::queued_count_where(&state, |origin| {
+            origin.key_ref == state.key_ref
+                || (minted.is_some() && minted_keys(&origin.key_ref).ok().flatten() == minted)
+        })?
+    } else {
+        0
+    };
+    if stranded > 0 && !args.local_only {
+        return Err(NonoError::ActionRequired(format!(
+            "{stranded} queued audit sessions need this enrollment's key or could not be read. Upload them with `nono audit sync` (an unenrolled device must sign in with `nono platform login` first), or add --local-only to delete the key and leave them undelivered"
+        )));
+    }
+    let already_confirmed = stored.unenrolled && stored.unenrollment_confirmed;
+    let confirmed = if args.local_only || already_confirmed {
+        already_confirmed
     } else {
         confirm_unenrollment(&state)?;
         true
@@ -487,13 +523,18 @@ fn unenroll(args: PlatformUnenrollArgs) -> Result<()> {
     stored.unenrolled = true;
     stored.unenrollment_confirmed = confirmed;
     write_enrollment(&stored)?;
-    if args.delete_key {
-        let key_ref = TrustKeyRef::parse(&state.key_ref)?;
+    if delete_key {
         let key_label = key_ref.key_id()?;
         trust_keystore::remove_secret_for_ref(&key_ref, PLATFORM_KEY_SERVICE, &key_label)
             .map_err(|error| NonoError::ActionRequired(format!(
                 "local enrollment is disabled, but the signing key could not be deleted: {error}"
             )))?;
+    }
+    if args.purge_local {
+        if let Some(keys) = &minted {
+            crate::device_key::remove_scope(keys)?;
+        }
+        purge_records(&stored)?;
     }
     let mut text = summary_heading(
         if confirmed {
@@ -514,12 +555,17 @@ fn unenroll(args: PlatformUnenrollArgs) -> Result<()> {
     ));
     text.push_str(&summary_row(
         "Signing key",
-        if args.delete_key {
+        if delete_key {
             "Deleted locally"
+        } else if args.purge_local {
+            "Not removed · not created by nono"
         } else {
             "Retained locally"
         },
     ));
+    if args.purge_local {
+        text.push_str(&summary_row("Local records", "Removed"));
+    }
     if queued > 0 {
         text.push_str(&summary_row("Pending uploads", &queued.to_string()));
         text.push_str(&summary_row(
@@ -529,6 +575,29 @@ fn unenroll(args: PlatformUnenrollArgs) -> Result<()> {
     }
     println!("{text}");
     Ok(())
+}
+
+/// Where login minted the keys of the enrollment that `key_ref` belongs to.
+/// A path the user supplied to enroll is never nono's to delete.
+fn minted_keys(key_ref: &str) -> Result<Option<PathBuf>> {
+    match TrustKeyRef::parse(key_ref)? {
+        TrustKeyRef::File(path) => crate::device_key::scope_dir(&path),
+        TrustKeyRef::Keystore(_) => Ok(None),
+    }
+}
+
+/// The active record goes last, so an interrupted purge can be run again.
+fn purge_records(stored: &StoredEnrollment) -> Result<()> {
+    let state = &stored.state;
+    crate::platform_policy::forget(state)?;
+    if let Some(user) = &stored.login_user_id {
+        remove_file_if_exists(&scoped_state_path(
+            &state.platform_url,
+            &state.tenant_id,
+            user,
+        )?)?;
+    }
+    remove_file_if_exists(&state_path()?)
 }
 
 /// Remote confirmation precedes local deactivation/key deletion. A failed
@@ -1219,6 +1288,18 @@ pub(crate) fn write_json_secure<T: Serialize>(path: &Path, value: &T) -> Result<
     Ok(())
 }
 
+pub(crate) fn remove_file_if_exists(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(source) if source.kind() != std::io::ErrorKind::NotFound => {
+            Err(NonoError::ConfigWrite {
+                path: path.to_path_buf(),
+                source,
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -1351,9 +1432,18 @@ mod tests {
         assert!(load_state().unwrap().is_none());
         login.tenant_selection_pending = false;
         session::save_record(&lock, &login).unwrap();
+        let refused = unenroll(PlatformUnenrollArgs {
+            local_only: true,
+            delete_key: false,
+            purge_local: true,
+            help: None,
+        })
+        .unwrap_err();
+        assert!(refused.to_string().contains("revoked"), "{refused}");
         unenroll(PlatformUnenrollArgs {
             local_only: true,
             delete_key: false,
+            purge_local: false,
             help: None,
         })
         .unwrap();
@@ -1362,6 +1452,66 @@ mod tests {
         login.tenant_id = "t-2".into();
         session::save_record(&lock, &login).unwrap();
         assert_eq!(load_state().unwrap().unwrap().subject_id, "device-two");
+    }
+
+    #[test]
+    fn purge_clears_a_login_enrollment_so_the_next_login_starts_fresh() {
+        use crate::platform_oauth::session;
+        use crate::test_env::{ENV_LOCK, EnvVarGuard};
+        let _guard = ENV_LOCK.lock().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join("config");
+        fs::create_dir_all(&config).unwrap();
+        let _env = EnvVarGuard::set_all(&[
+            ("HOME", home.path().to_str().unwrap()),
+            ("XDG_CONFIG_HOME", config.to_str().unwrap()),
+            (
+                "XDG_STATE_HOME",
+                home.path().join("state").to_str().unwrap(),
+            ),
+        ]);
+        let login = session::tests::record();
+        session::save_record(&session::lock().unwrap(), &login).unwrap();
+        let mint = || {
+            crate::device_key::load_or_create(&login.issuer, &login.tenant_id, &login.user_subject)
+                .unwrap()
+        };
+        let (_, first) = mint();
+        // The enrollment signs with a replacement; the first key stays on disk.
+        let (key_ref, _) = crate::device_key::replacement(
+            &login.issuer,
+            &login.tenant_id,
+            &login.user_subject,
+            "6f1e5a52-3a3c-4c53-9c0e-0d9d3c1f7a11",
+        )
+        .unwrap();
+        let state = PlatformState {
+            protocol_version: "1".into(),
+            platform_url: login.platform_url.clone(),
+            tenant_id: login.tenant_id.clone(),
+            subject_id: "device-two".into(),
+            subject_kind: "device".into(),
+            management_mode: "audit_only".into(),
+            key_algorithm: KEY_ALGORITHM.into(),
+            key_ref,
+            enrolled_at: "2026-11-10T00:00:00Z".into(),
+        };
+        save_login_enrollment(state, &login, "Laptop").unwrap();
+        unenroll(PlatformUnenrollArgs {
+            local_only: true,
+            delete_key: false,
+            purge_local: true,
+            help: None,
+        })
+        .unwrap();
+        assert!(enrollment_for_login(&login).unwrap().is_none());
+        assert!(!state_path().unwrap().exists());
+        let (_, fresh) = mint();
+        assert_ne!(
+            first.public_key().as_ref(),
+            fresh.public_key().as_ref(),
+            "the next login mints a new key, never an earlier one"
+        );
     }
 
     #[test]

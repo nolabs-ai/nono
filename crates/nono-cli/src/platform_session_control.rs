@@ -16,6 +16,7 @@ use crate::platform_policy::{self, PolicySession, protocol::PolicyTrustRoot};
 
 const PATH: &str = "/api/v1/policy/session-control";
 const PROTOCOL: &str = "nono-session-stop-v1";
+pub(crate) const DETAILS_HEADER: &str = "x-nono-session-control-details";
 const INTERVAL: Duration = Duration::from_secs(5);
 const TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -45,7 +46,7 @@ struct SignedStop {
     signature: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct StopClaims {
     protocol: String,
@@ -55,12 +56,73 @@ struct StopClaims {
     request_id: String,
     action_id: Uuid,
     issued_at: DateTime<Utc>,
+    details: Option<StopDetails>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct VerifiedStop {
+    action_id: Uuid,
+    details: Option<StopDetails>,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+struct StopDetails {
+    reason: Option<String>,
+    deployment: Option<PolicyDeployment>,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+struct PolicyDeployment {
+    profile_id: String,
+    revision: i64,
+}
+
+pub(crate) fn with_reason(message: &str, reason: Option<&str>) -> String {
+    let reason = reason.map(single_line).unwrap_or_default();
+    if reason.is_empty() {
+        message.to_owned()
+    } else {
+        format!("{message} Reason: {reason}")
+    }
+}
+
+fn single_line(text: &str) -> String {
+    let sanitized = crate::terminal_approval::sanitize_for_terminal(text);
+    // Drop bidi formatting controls and collapse Unicode line separators too.
+    let text: String = sanitized
+        .chars()
+        .filter(|c| !matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        .take(500)
+        .collect();
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn stop_notice(details: Option<&StopDetails>, launch: &LaunchPolicy) -> String {
+    if let Some(deployment) = details.and_then(|details| details.deployment.as_ref()) {
+        let profile = single_line(&deployment.profile_id);
+        let revision = deployment.revision;
+        let change = match launch.assigned_revision {
+            Some(previous)
+                if launch.assigned_profile.as_deref() == Some(&deployment.profile_id) =>
+            {
+                format!("{profile} r{previous} → r{revision}")
+            }
+            _ => format!("{profile} r{revision}"),
+        };
+        return format!(
+            "[platform_policy_revision_deployed] Session stopped for a policy update ({change}). Start a new session to use the current policy."
+        );
+    }
+    with_reason(
+        "[platform_session_stopped] Session stopped by a Platform administrator.",
+        details.and_then(|details| details.reason.as_deref()),
+    )
 }
 
 #[derive(Default)]
 struct StopState {
-    received: Option<Uuid>,
-    applied: Option<Uuid>,
+    received: Option<VerifiedStop>,
+    applied: Option<VerifiedStop>,
 }
 
 // A supervised CLI process owns one session. Its approval backends can run
@@ -179,7 +241,10 @@ impl SessionControl {
                 }
                 let mut ended = check_in;
                 ended.ended = true;
-                ended.stopped_by = stop.lock().ok().and_then(|state| state.applied);
+                ended.stopped_by = stop
+                    .lock()
+                    .ok()
+                    .and_then(|state| state.applied.as_ref().map(|action| action.action_id));
                 if request(&agent, &state, &trust, &ended).is_none() && ended.stopped_by.is_some() {
                     request(&agent, &state, &trust, &ended);
                 }
@@ -216,6 +281,14 @@ impl SessionControl {
         }
         false
     }
+
+    pub(crate) fn applied_stop_notice(&self) -> Option<String> {
+        let stop = self.stop.lock().ok()?;
+        Some(stop_notice(
+            stop.applied.as_ref()?.details.as_ref(),
+            &self.check_in.policy,
+        ))
+    }
 }
 
 pub(crate) struct CheckInWorker {
@@ -242,7 +315,7 @@ fn verify(
     session: &str,
     request_id: Uuid,
     now: DateTime<Utc>,
-) -> Option<Uuid> {
+) -> Option<VerifiedStop> {
     if reply.algorithm != root.algorithm || reply.key_id != root.key_id {
         return None;
     }
@@ -263,12 +336,15 @@ fn verify(
     {
         return None;
     }
-    Some(claims.action_id)
+    Some(VerifiedStop {
+        action_id: claims.action_id,
+        details: claims.details,
+    })
 }
 
 enum CheckInReply {
     Recorded,
-    Stop(Uuid),
+    Stop(VerifiedStop),
 }
 
 fn request(
@@ -290,6 +366,7 @@ fn request(
         .http_status_as_error(false)
         .build()
         .header("x-nono-protocol-version", "1")
+        .header(DETAILS_HEADER, "1")
         .header("x-nono-subject-id", &state.subject_id)
         .header("x-nono-timestamp", signed.timestamp)
         .header("x-nono-request-id", signed.request_id)
@@ -327,6 +404,32 @@ mod tests {
     use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
     use std::net::TcpListener;
     use std::time::Instant;
+
+    #[test]
+    fn stop_notices_use_distinct_codes_and_safe_single_line_reasons() {
+        let launch = LaunchPolicy {
+            management_mode: "enforced".into(),
+            policy_source: "platform".into(),
+            assigned_profile: Some("engineering".into()),
+            assigned_revision: Some(3),
+        };
+        let mut details = StopDetails {
+            reason: Some(" Incident\r\n\x1b[31mreview\u{2028}in \u{202e}progress ".into()),
+            deployment: None,
+        };
+        let notice = stop_notice(Some(&details), &launch);
+        assert!(notice.contains("[platform_session_stopped]"));
+        assert!(notice.ends_with("Reason: Incident review in progress"));
+        assert!(!stop_notice(None, &launch).contains("Reason:"));
+
+        details.deployment = Some(PolicyDeployment {
+            profile_id: "engineering".into(),
+            revision: 4,
+        });
+        let notice = stop_notice(Some(&details), &launch);
+        assert!(notice.contains("[platform_policy_revision_deployed]"));
+        assert!(notice.contains("engineering r3 → r4"));
+    }
 
     use aws_lc_rs::rand::SystemRandom;
     use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
@@ -478,8 +581,17 @@ mod tests {
         });
         let check = |reply, session, id, now| verify(reply, &state, &root, session, id, now);
         assert_eq!(
-            check(sign(claims.clone()), "session", request_id, timestamp),
+            check(sign(claims.clone()), "session", request_id, timestamp)
+                .map(|stop| stop.action_id),
             Some(action_id)
+        );
+        let mut detailed = claims.clone();
+        detailed["details"] = json!({"reason": "Incident review", "deployment": null});
+        assert_eq!(
+            check(sign(detailed), "session", request_id, timestamp)
+                .and_then(|stop| stop.details?.reason)
+                .as_deref(),
+            Some("Incident review")
         );
         assert_eq!(
             check(sign(claims.clone()), "wrong-session", request_id, timestamp),

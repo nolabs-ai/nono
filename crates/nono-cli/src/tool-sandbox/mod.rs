@@ -118,6 +118,14 @@ pub(crate) struct ToolSandboxPrepare<'a> {
     /// Shared token broker for nonce-at-L7 resolution. When `None` a new
     /// private broker is created for this session.
     pub(crate) shared_broker: Option<crate::tool_sandbox::token_broker::SharedBroker>,
+    /// Deny `AF_VSOCK` and `io_uring_setup()` to every mediated command, as to
+    /// the agent (`nono run --host`).
+    #[cfg(target_os = "linux")]
+    pub(crate) deny_vsock: bool,
+    /// The host's approval backend (`nono run --host`). When set, every
+    /// command approval goes to the host, whichever backend the policy names.
+    #[cfg(target_os = "linux")]
+    pub(crate) host_approval: Option<std::sync::Arc<crate::host_approval::HostApproval>>,
 }
 
 /// Stable identity for the proxy enforcing one effective command sandbox.

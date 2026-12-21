@@ -237,6 +237,10 @@ pub enum Commands {
 ")]
     Proxy(Box<ProxyArgs>),
 
+    /// Serve the guest supervisors of one VM from the host (NEP-0007)
+    #[command(hide = true)]
+    Host(HostArgs),
+
     // ── Session management ───────────────────────────────────────────────
     /// Manage rollback sessions (browse, restore, cleanup)
     #[command(subcommand_help_heading = "COMMANDS", disable_help_subcommand = true)]
@@ -1071,6 +1075,9 @@ pub struct SandboxArgs {
     pub(crate) managed_profile: Option<crate::profile::bundle::ManagedProfile>,
     #[arg(skip)]
     pub(crate) policy_session: Option<crate::platform_policy::PolicySession>,
+    /// Set when the session's policy came from a host (`nono run --host`).
+    #[arg(skip)]
+    pub(crate) host: Option<crate::host_client::HostSession>,
     // ── Filesystem ───────────────────────────────────────────────────────
     /// Allow read+write access to a directory (recursive)
     #[arg(
@@ -1482,6 +1489,56 @@ impl SandboxArgs {
 ///
 /// Runs the network-filtering / credential-injection proxy as a foreground
 /// server (no sandboxed child). Proxy settings can be loaded from a profile
+/// The host side of a split supervisor.
+#[derive(clap::Args, Debug)]
+pub struct HostArgs {
+    #[command(subcommand)]
+    pub command: HostCommands,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum HostCommands {
+    /// Answer one VM's `nono run --host` sessions until stopped
+    Serve(Box<HostServeArgs>),
+}
+
+/// Arguments for `nono host serve`.
+#[derive(clap::Args, Debug, Clone)]
+pub struct HostServeArgs {
+    /// The VM's name, recorded with every decision. The platform establishes
+    /// it from the socket; nothing the guest sends changes it.
+    #[arg(long, value_name = "NAME")]
+    pub vm: String,
+
+    /// Unix socket to listen on: the host end of the VM's hybrid vsock port
+    /// that guests reach with `nono run --host vsock://2:<port>`
+    #[arg(long, value_name = "PATH")]
+    pub listen: std::path::PathBuf,
+
+    /// Directory of session policies: `<session>.json` for a guest started
+    /// with `--host-session <session>`, `default.json` for one without
+    #[arg(long, value_name = "DIR")]
+    pub policy_dir: std::path::PathBuf,
+
+    /// Directory of the VM's hash-chained audit log
+    #[arg(long, value_name = "DIR")]
+    pub audit_dir: std::path::PathBuf,
+
+    /// Run each session's credential proxy here and accept the guest's
+    /// bridged connections on this Unix socket (the host end of
+    /// `--egress-port`)
+    #[arg(long, value_name = "PATH", requires = "egress_port")]
+    pub egress_listen: Option<std::path::PathBuf>,
+
+    /// The vsock port guests bridge their proxy traffic to
+    #[arg(long, value_name = "PORT", requires = "egress_listen")]
+    pub egress_port: Option<u32>,
+
+    /// Enable verbose logging
+    #[arg(short, long, action = clap::ArgAction::Count)]
+    pub verbose: u8,
+}
+
 /// (`--profile`) and extended/overridden with explicit flags. The flag names
 /// mirror the `NETWORK` / `CREDENTIALS` flags on `nono run`.
 #[derive(Parser, Debug, Clone)]
@@ -1546,6 +1603,14 @@ pub struct ProxyArgs {
         help_heading = "PROXY"
     )]
     pub max_connections: usize,
+
+    /// Once listening, write the port, the environment a client needs
+    /// (proxy URLs, base URLs and placeholder credentials), any TLS-intercept
+    /// CA certificate and the variables that should point at it to this file
+    /// as JSON, mode 0600. For a host process that runs the proxy on a
+    /// sandboxed workload's behalf.
+    #[arg(long, value_name = "FILE", help_heading = "PROXY")]
+    pub connection_info: Option<std::path::PathBuf>,
 
     // ── Network ──────────────────────────────────────────────────────────
     /// Enable proxy filtering with a named network profile
@@ -1932,6 +1997,7 @@ impl From<WrapSandboxArgs> for SandboxArgs {
             policy_inputs: args.policy_inputs,
             managed_profile: None,
             policy_session: None,
+            host: None,
             allow: args.allow,
             read: args.read,
             write: args.write,
@@ -2004,6 +2070,29 @@ pub struct RunArgs {
     /// ALIAS(canonical="--detached", introduced="unreleased", remove_by="indefinite", issue="N/A")
     #[arg(long, alias = "detach", help_heading = "OPTIONS")]
     pub detached: bool,
+
+    /// Get this session's policy and decisions from a host supervisor, such as
+    /// vsock://2:10243 from inside a microVM (Linux only). The host serves the
+    /// profile, so --profile and --config cannot be used with it.
+    #[arg(
+        long,
+        value_name = "URL",
+        env = "NONO_HOST",
+        conflicts_with_all = ["profile", "config"],
+        help_heading = "OPTIONS"
+    )]
+    pub host: Option<String>,
+
+    /// Session identifier the host assigned to this launch, when a VM runs
+    /// more than one session
+    #[arg(
+        long,
+        value_name = "ID",
+        env = "NONO_HOST_SESSION",
+        requires = "host",
+        help_heading = "OPTIONS"
+    )]
+    pub host_session: Option<String>,
 
     /// Keep the agent terminal visible while waiting for remote approval
     #[arg(
@@ -2798,7 +2887,7 @@ pub enum PlatformCommands {
     /// Unenroll this device on the platform and disable its local enrollment
     #[command(help_template = COMMAND_HELP, next_help_heading = "OPTIONS")]
     #[command(
-        after_help = "EXAMPLES:\n  nono platform unenroll\n  nono platform unenroll --delete-key\n  nono platform unenroll --local-only"
+        after_help = "EXAMPLES:\n  nono platform unenroll\n  nono platform unenroll --delete-key\n  nono platform unenroll --local-only\n  nono platform unenroll --purge-local"
     )]
     Unenroll(PlatformUnenrollArgs),
 }
@@ -2955,6 +3044,10 @@ pub struct PlatformUnenrollArgs {
     /// Also delete the local signing key (the next enrollment mints a new one)
     #[arg(long)]
     pub delete_key: bool,
+
+    /// Remove this enrollment's local records and signing key, ready to enroll with another platform
+    #[arg(long)]
+    pub purge_local: bool,
 
     /// Print help
     #[arg(long, short = 'h', action = clap::ArgAction::Help, help_heading = "OPTIONS")]

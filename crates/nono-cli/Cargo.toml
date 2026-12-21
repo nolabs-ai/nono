@@ -1,6 +1,6 @@
 [package]
 name = "nono-cli"
-version = "0.83.0"
+version = "0.84.0"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
@@ -39,8 +39,8 @@ system-keyring = ["dep:keyring", "nono/system-keyring", "nono-proxy/system-keyri
 test-trust-overrides = []
 
 [dependencies]
-nono = { version = "0.83.0", path = "../nono", default-features = false }
-nono-proxy = { version = "0.83.0", path = "../nono-proxy", default-features = false }
+nono = { version = "0.84.0", path = "../nono", default-features = false }
+nono-proxy = { version = "0.84.0", path = "../nono-proxy", default-features = false }
 clap = { version = "4", features = ["derive", "env"] }
 clap_complete = "4"
 colored = "3"
@@ -101,8 +101,9 @@ zstd = "0.14"
 aho-corasick = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nix = { workspace = true, features = ["process", "signal", "fs", "user", "term", "dir", "hostname"] }
+nix = { workspace = true, features = ["process", "signal", "fs", "user", "term", "dir", "hostname", "socket"] }
 landlock.workspace = true
+nono-host = { version = "0.84.0", path = "../nono-host" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 nix = { workspace = true, features = ["process", "signal", "fs", "user", "term", "dir", "hostname"] }
@@ -117,7 +118,7 @@ x509-parser = "0.18"
 # dev-dependency, so publishing nono-cli does not require this crate on
 # crates.io.
 nono-test-support = { path = "../nono-test-support" }
-jsonschema = "0.64"
+jsonschema = "0.66"
 proptest = "1"
 
 [lints]

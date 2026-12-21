@@ -3513,6 +3513,18 @@ where
 /// Load the selected source without inheritance or finalization. Keep source
 /// identity and package provenance shared by local and platform-layered loads.
 fn load_profile_source(name_or_path: &str) -> Result<Option<ResolvedBase>> {
+    // A reserved platform base named on its own reads as a profile that only
+    // extends it. Inspection then resolves it through the verified advisory
+    // assignment, and any other load reports why it cannot, rather than
+    // treating the name as a missing file.
+    if let Some(selector) = platform_base_selector(name_or_path) {
+        selector?;
+        let profile = Profile {
+            extends: Some(vec![name_or_path.to_string()]),
+            ..Profile::default()
+        };
+        return Ok(Some(ResolvedBase::Global(profile)));
+    }
     if is_registry_ref(name_or_path) {
         return load_base_profile_raw(name_or_path, None, None).map(Some);
     }
@@ -4098,14 +4110,33 @@ pub(crate) fn platform_base_selector(name: &str) -> Option<Result<Option<&str>>>
     if base != PLATFORM_ASSIGNED_BASE {
         return None;
     }
+    let shown = || crate::terminal_approval::sanitize_for_terminal(name);
     Some(match selector {
         None => Ok(None),
         Some(selector) if crate::platform_policy::protocol::valid_selector(selector) => {
             Ok(Some(selector))
         }
+        // A published profile pins a platform parent as `@platform/<name>:r<N>`,
+        // so the same shape is easy to reach for here. A local profile selects
+        // an offer instead, and the assignment owns that offer's revision.
+        Some(selector)
+            if selector.split_once(':').is_some_and(|(offer, _)| {
+                crate::platform_policy::protocol::valid_selector(offer)
+            }) =>
+        {
+            let offer = selector
+                .split_once(':')
+                .map_or(selector, |(offer, _)| offer);
+            Err(NonoError::ProfileInheritance(format!(
+                "'{}' pins a revision, but the platform assignment sets the revision of \
+                 each profile it offers. Use \"@platform/{offer}\"",
+                shown()
+            )))
+        }
         Some(_) => Err(NonoError::ProfileInheritance(format!(
-            "invalid platform profile selector in '{name}'; a selector is 1-63 characters of \
-             lowercase letters, digits, '.', '_' or '-', starting with a letter or digit"
+            "invalid platform profile selector in '{}'; a selector is 1-63 characters of \
+             lowercase letters, digits, '.', '_' or '-', starting with a letter or digit",
+            shown()
         ))),
     })
 }
@@ -4117,11 +4148,23 @@ pub(crate) struct PlatformBases {
     pub default: bool,
     /// Selectors reached as `@platform/<selector>`.
     pub selectors: std::collections::BTreeSet<String>,
+    /// The first malformed `@platform/...` base reached, if any.
+    pub invalid: Option<String>,
 }
 
 impl PlatformBases {
     pub(crate) fn is_empty(&self) -> bool {
         !self.default && self.selectors.is_empty()
+    }
+
+    /// Refuse a malformed platform base up front. Left to the profile load,
+    /// it would fail only after startup had refreshed and printed a policy
+    /// summary for a launch that was never going to run.
+    pub(crate) fn validate(&self) -> Result<()> {
+        match self.invalid.as_deref().and_then(platform_base_selector) {
+            Some(Err(error)) => Err(error),
+            _ => Ok(()),
+        }
     }
 
     fn insert(&mut self, selector: Option<&str>) {
@@ -4178,10 +4221,15 @@ pub(crate) fn extends_platform_assigned(
     cli_extends: &[String],
 ) -> PlatformBases {
     let found = std::cell::RefCell::new(PlatformBases::default());
-    let note = |name: &str| {
-        if let Some(Ok(selector)) = platform_base_selector(name) {
-            found.borrow_mut().insert(selector);
+    let note = |name: &str| match platform_base_selector(name) {
+        Some(Ok(selector)) => found.borrow_mut().insert(selector),
+        Some(Err(_)) => {
+            found
+                .borrow_mut()
+                .invalid
+                .get_or_insert_with(|| name.to_owned());
         }
+        None => {}
     };
     // A CLI base counts even when the selected profile cannot be read at all.
     for base in cli_extends {
@@ -5942,7 +5990,7 @@ mod tests {
             extends_platform_assigned("thin", &[]),
             PlatformBases {
                 default: true,
-                selectors: Default::default()
+                ..Default::default()
             }
         );
         assert!(extends_platform_assigned("default", &[]).is_empty());
@@ -5956,15 +6004,16 @@ mod tests {
         assert_eq!(
             extends_platform_assigned("named", &[]),
             PlatformBases {
-                default: false,
-                selectors: ["codex-cli".to_string()].into()
+                selectors: ["codex-cli".to_string()].into(),
+                ..Default::default()
             }
         );
         assert_eq!(
             extends_platform_assigned("thin", &["@platform/pi".to_string()]),
             PlatformBases {
                 default: true,
-                selectors: ["pi".to_string()].into()
+                selectors: ["pi".to_string()].into(),
+                ..Default::default()
             }
         );
         // `ResolvedBase` is not `Debug`, so match rather than `expect_err`.
@@ -5975,6 +6024,14 @@ mod tests {
         assert!(message("@other").contains("unknown reserved base"));
         assert!(message("@platformish").contains("unknown reserved base"));
         assert!(message("@platform").contains("requires advisory mode"));
+        // As a top-level `--profile` with no platform policy to resolve it, a
+        // reserved base gives that reason rather than a missing-file error.
+        let direct = load_profile_with_extends("@platform/codex-cli", &[])
+            .expect_err("no platform policy here");
+        assert!(
+            direct.to_string().contains("requires advisory mode"),
+            "{direct}"
+        );
         assert!(message("@platform/codex-cli").contains("requires advisory mode"));
         assert!(message("@platform/codex-cli").contains("@platform/codex-cli"));
         for invalid in [
@@ -5988,6 +6045,33 @@ mod tests {
                 "{invalid}"
             );
         }
+
+        // A revision suffix is the published-profile parent form. It gets its
+        // own answer, and the preview walk reports it so startup can refuse
+        // it before refreshing or printing anything.
+        let pinned = message("@platform/developer-opencode:r2");
+        assert!(pinned.contains("pins a revision"), "{pinned}");
+        assert!(
+            pinned.contains("\"@platform/developer-opencode\""),
+            "{pinned}"
+        );
+        assert!(message("@platform/Codex:r2").contains("invalid platform profile selector"));
+        std::fs::write(
+            profiles_dir.join("pinned.json"),
+            r#"{ "extends": ["@platform/developer-opencode:r2"], "meta": { "name": "pinned" } }"#,
+        )?;
+        let bases = extends_platform_assigned("pinned", &[]);
+        assert!(bases.is_empty());
+        assert_eq!(
+            bases.invalid.as_deref(),
+            Some("@platform/developer-opencode:r2")
+        );
+        assert!(
+            bases
+                .validate()
+                .is_err_and(|e| e.to_string().contains("pins a revision"))
+        );
+        assert!(extends_platform_assigned("named", &[]).validate().is_ok());
         assert!(platform_base_selector("acme/assets").is_none());
         assert!(platform_base_selector("@platformish").is_none());
 

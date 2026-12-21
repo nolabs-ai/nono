@@ -124,6 +124,22 @@ fn prepare(
     policy: LinuxSandboxPolicy,
     namespace_tcp: bool,
     root: Option<std::os::fd::BorrowedFd<'_>>,
+    deny_vsock: bool,
+) -> Result<PreparedLandlockSandbox> {
+    let prepared = prepare_policy(caps, abi, policy, namespace_tcp, root)?;
+    Ok(if deny_vsock {
+        prepared.with_vsock_denied()
+    } else {
+        prepared
+    })
+}
+
+fn prepare_policy(
+    caps: &CapabilitySet,
+    abi: &DetectedAbi,
+    policy: LinuxSandboxPolicy,
+    namespace_tcp: bool,
+    root: Option<std::os::fd::BorrowedFd<'_>>,
 ) -> Result<PreparedLandlockSandbox> {
     let opts = match (policy, namespace_tcp) {
         (LinuxSandboxPolicy::Auto, false) => Some(nono::SeccompOpts::network_baseline()),
@@ -304,6 +320,7 @@ pub(super) fn spawn(
         config.sandbox_policy,
         namespace_confines_tcp(config),
         None,
+        config.deny_vsock,
     )?;
     let gate = config
         .tool_sandbox_runtime
@@ -454,6 +471,7 @@ pub(super) fn spawn(
             config.sandbox_policy,
             namespace_confines_tcp(config),
             child_root.as_ref().map(std::os::fd::AsFd::as_fd),
+            config.deny_vsock,
         )?;
         drop(child_root);
         ruleset = Some(above_stdio(prepared.create_ruleset()?)?);

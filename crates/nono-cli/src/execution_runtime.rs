@@ -22,6 +22,7 @@ fn apply_pre_fork_sandbox(
     caps: &CapabilitySet,
     silent: bool,
     #[cfg(target_os = "linux")] sandbox_policy: crate::profile::LinuxSandboxPolicy,
+    #[cfg(target_os = "linux")] deny_vsock: bool,
 ) -> Result<()> {
     if matches!(strategy, exec_strategy::ExecStrategy::Direct) {
         output::print_applying_sandbox(silent);
@@ -50,6 +51,9 @@ fn apply_pre_fork_sandbox(
                     )?;
                     Sandbox::apply_external()?;
                 }
+            }
+            if deny_vsock {
+                nono::sandbox::install_seccomp_deny_vsock()?;
             }
         }
 
@@ -381,22 +385,28 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
     }
 
     // `unix://` approval helpers on every surface. Neither the agent nor a
-    // mediated command may be able to replace one of these sockets.
-    let approval_sockets = crate::approval_runtime::approval_socket_paths(
-        [&flags.approval_backends]
-            .into_iter()
-            .chain(
-                flags
-                    .command_policies
-                    .as_ref()
-                    .map(|config| &config.approval_backends),
-            )
-            .chain(
-                network
-                    .proxy_options()
-                    .map(|proxy| &proxy.network_approval_backends),
-            ),
-    );
+    // mediated command may be able to replace one of these sockets. Under a
+    // host supervisor the host calls them, on its own filesystem, so the
+    // guest has none to protect.
+    let approval_sockets = if flags.host.is_some() {
+        Vec::new()
+    } else {
+        crate::approval_runtime::approval_socket_paths(
+            [&flags.approval_backends]
+                .into_iter()
+                .chain(
+                    flags
+                        .command_policies
+                        .as_ref()
+                        .map(|config| &config.approval_backends),
+                )
+                .chain(
+                    network
+                        .proxy_options()
+                        .map(|proxy| &proxy.network_approval_backends),
+                ),
+        )
+    };
 
     // One registry per session collects every credential value nono resolves
     // so the supervisor can redact it from terminal recordings (NEP-0010
@@ -410,15 +420,36 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let shared_broker = crate::tool_sandbox::token_broker::new_shared_broker();
-    let active_proxy = start_proxy_runtime(
-        network,
-        &mut caps,
-        &secret_registry,
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        Some(shared_broker.clone()),
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        None,
-    )?;
+    let host_egress = flags
+        .host
+        .as_ref()
+        .and_then(|host| host.egress.as_ref().map(|egress| (host, egress)));
+    let active_proxy = match (host_egress, network.proxy_options()) {
+        // The host holds the credentials: bridge to its proxy instead of
+        // starting one here.
+        (Some((host, egress)), Some(proxy)) if proxy.is_active() => {
+            crate::host_egress::start(host, egress, proxy, &mut caps)?
+        }
+        (Some(_), _) => {
+            return Err(NonoError::ConfigParse(
+                "the host offered a credential proxy, but its policy configures no proxied \
+                 network access"
+                    .to_string(),
+            ));
+        }
+        (None, _) => start_proxy_runtime(
+            network,
+            &mut caps,
+            &secret_registry,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Some(shared_broker.clone()),
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            None,
+        )?,
+    };
+    if let Some(effect) = active_proxy.provider_network_effect.as_ref() {
+        output::print_provider_network_effect(flags.silent, effect);
+    }
     let proxy_env_vars = active_proxy.env_vars;
     let tool_sandbox_proxy_credentials = active_proxy.tool_sandbox_proxy_credentials;
     let scoped_proxy_env_vars = active_proxy.scoped_proxy_env_vars;
@@ -480,6 +511,11 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
                 scoped_proxy_env_vars: &scoped_proxy_env_vars,
                 proxy_trust_bundle_paths: &tool_sandbox_trust_bundle_paths,
                 shared_broker: Some(shared_broker.clone()),
+                deny_vsock: flags.host.is_some(),
+                host_approval: flags
+                    .host
+                    .as_ref()
+                    .map(|host| std::sync::Arc::new(crate::host_approval::HostApproval::new(host))),
             },
         )?;
         runtime.grant_outer_caps(&mut caps)?;
@@ -565,6 +601,8 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
         flags.silent,
         #[cfg(target_os = "linux")]
         flags.sandbox_policy,
+        #[cfg(target_os = "linux")]
+        flags.host.is_some(),
     )?;
 
     // Session id shared across before- and after-hook so paired setup/teardown
@@ -822,6 +860,8 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
         #[cfg(target_os = "linux")]
         sandbox_policy: flags.sandbox_policy,
         #[cfg(target_os = "linux")]
+        deny_vsock: flags.host.is_some(),
+        #[cfg(target_os = "linux")]
         namespaces,
         #[cfg(target_os = "linux")]
         mount_mask: mount_mask.as_ref(),
@@ -858,14 +898,28 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
                 .approval_defaults
                 .as_ref()
                 .and_then(|d| d.backend.clone());
-            let concurrent_approvals = crate::approval_runtime::supervised_backend_is_concurrent(
-                &flags.approval_backends,
-                default_approval_backend.as_deref(),
-            );
-            let approval_backend = crate::approval_runtime::resolve_supervised_approval_backend(
-                &flags.approval_backends,
-                default_approval_backend,
-            )?;
+            // With a host, every decision is the host's: the profile's
+            // backends run there, and the host connection answers
+            // concurrently.
+            let (approval_backend, concurrent_approvals) = match &flags.host {
+                Some(host) => (
+                    Some(
+                        std::sync::Arc::new(crate::host_approval::HostApproval::new(host))
+                            as std::sync::Arc<dyn nono::ApprovalBackend>,
+                    ),
+                    true,
+                ),
+                None => (
+                    crate::approval_runtime::resolve_supervised_approval_backend(
+                        &flags.approval_backends,
+                        default_approval_backend.clone(),
+                    )?,
+                    crate::approval_runtime::supervised_backend_is_concurrent(
+                        &flags.approval_backends,
+                        default_approval_backend.as_deref(),
+                    ),
+                ),
+            };
             let exit_result = execute_supervised_runtime(SupervisedRuntimeContext {
                 session_socket_auth: flags.session_socket_auth,
                 config: &config,

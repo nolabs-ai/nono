@@ -702,6 +702,36 @@ pub fn print_supervised_info(silent: bool, rollback: bool, proxy_active: bool) {
     );
 }
 
+/// Tell the user that credential providers put hosts on the session's domain
+/// allowlist, and show the allowlist the proxy enforces.
+pub(crate) fn print_provider_network_effect(
+    silent: bool,
+    effect: &crate::proxy_runtime::ProviderNetworkEffect,
+) {
+    if silent {
+        return;
+    }
+    let t = theme::current();
+    eprintln!(
+        "  {} {}",
+        badge(" net ", t.yellow, BADGE_FG_DARK),
+        fg(&provider_network_message(effect), t.subtext),
+    );
+}
+
+fn provider_network_message(effect: &crate::proxy_runtime::ProviderNetworkEffect) -> String {
+    let providers = effect.providers.join(", ");
+    let hosts = effect.allowlist.join(", ");
+    if effect.narrowed {
+        format!(
+            "credential provider {providers} limits this session to an allowlist: {hosts}. \
+             Add other hosts with network.allow_domain."
+        )
+    } else {
+        format!("credential provider {providers} added its hosts to the allowlist: {hosts}")
+    }
+}
+
 /// Print a minimal status line before handing off to the sandboxed child.
 pub fn print_applying_sandbox(silent: bool) {
     if silent {
@@ -1576,6 +1606,32 @@ mod tests {
         assert!(connect.contains("sock "));
         assert!(bind.contains("sock+"));
         assert_ne!(connect, bind);
+    }
+
+    #[test]
+    fn provider_network_message_names_providers_and_hosts() {
+        let narrowed = crate::proxy_runtime::ProviderNetworkEffect {
+            providers: vec!["codex".to_string()],
+            narrowed: true,
+            allowlist: vec![
+                "auth.openai.com:443".to_string(),
+                "api.openai.com:443".to_string(),
+            ],
+        };
+        assert_eq!(
+            super::provider_network_message(&narrowed),
+            "credential provider codex limits this session to an allowlist: \
+             auth.openai.com:443, api.openai.com:443. Add other hosts with network.allow_domain."
+        );
+        let joined = crate::proxy_runtime::ProviderNetworkEffect {
+            narrowed: false,
+            ..narrowed
+        };
+        assert_eq!(
+            super::provider_network_message(&joined),
+            "credential provider codex added its hosts to the allowlist: \
+             auth.openai.com:443, api.openai.com:443"
+        );
     }
 
     #[test]

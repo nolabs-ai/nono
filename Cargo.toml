@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/nono",
     "crates/nono-cli",
+    "crates/nono-host",
     "crates/nono-proxy",
     "crates/nono-test-support",
     "bindings/c",
@@ -42,7 +43,7 @@ sha1 = "0.11"
 uuid = { version = "1", features = ["serde", "v7"] }
 
 # Filesystem walking
-walkdir = "2"
+walkdir = "3"
 ignore = "0.4"
 globset = "0.4"
 

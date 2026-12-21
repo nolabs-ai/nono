@@ -124,3 +124,13 @@ retains an inactive local record and signing key. `nono platform login` enrolls
 the same identity again; `--name` updates its label. Inactive registrations cannot
 start sessions. For an abandoned server, `unenroll --local-only` disables this
 installation without claiming that the platform was notified.
+
+To switch platform instances, run `nono platform unenroll --purge-local` first
+(with `--local-only` if the old instance is gone), then `nono platform logout`,
+then sign in to or enroll with the new instance. The purge removes this
+enrollment's local records and any key nono created; it keeps a key file given
+to `enroll --keyref`. It stops while queued audit sessions still need the key,
+unless `--local-only` is added, and refuses a revoked enrollment until an
+operator restores it. Commands see only the enrollment that matches
+the current sign-in, so if you already signed in to the new instance, run
+`nono platform logout` before purging the old enrollment.

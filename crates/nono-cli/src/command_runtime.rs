@@ -154,7 +154,7 @@ fn resolve_program_from_profile_or_cli(
 }
 
 pub(crate) fn run_sandbox(mut run_args: RunArgs, silent: bool) -> Result<()> {
-    crate::platform_policy::prepare_start(&mut run_args.sandbox, silent)?;
+    crate::host_client::prepare_run_policy(&mut run_args, silent)?;
     let command = run_args.command.clone();
 
     // Load profile once and reuse for binary resolution and command_args.

@@ -313,6 +313,11 @@ pub struct ExecConfig<'a> {
     /// Linux network enforcement backend for this session.
     #[cfg(target_os = "linux")]
     pub sandbox_policy: crate::profile::LinuxSandboxPolicy,
+    /// Deny `AF_VSOCK` and `io_uring_setup()` to the sandboxed child in every
+    /// network mode, so it cannot reach the host supervisor itself
+    /// (`nono run --host`).
+    #[cfg(target_os = "linux")]
+    pub deny_vsock: bool,
     /// Opt-in namespace isolation (NEP-0004). When set, the child is launched
     /// through the raw-clone bootstrap, which enters these namespaces before
     /// Landlock and seccomp apply. Partial application is fatal.
@@ -1208,6 +1213,13 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                     }
                 };
 
+                let sandbox_result = sandbox_result.and_then(|fallback| {
+                    if config.deny_vsock {
+                        nono::sandbox::install_seccomp_deny_vsock().map(|()| fallback)
+                    } else {
+                        Ok(fallback)
+                    }
+                });
                 match sandbox_result {
                     Ok(_fallback) => {}
                     Err(e) => {
@@ -1719,6 +1731,12 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                 p.drain_master_output(timeouts::pty_drain_timeout());
                 p.shutdown_attach_listener();
                 p.release_terminal_for_prompt();
+            }
+            if let Some(notice) = supervisor
+                .and_then(|config| config.remote_control)
+                .and_then(crate::platform_session_control::SessionControl::applied_stop_notice)
+            {
+                print_terminal_safe_stderr(&notice);
             }
 
             // Close the recording before the audit log records the session
@@ -2703,7 +2721,6 @@ fn apply_platform_stop(
         .remote_control
         .is_some_and(|control| control.take_stop())
     {
-        print_terminal_safe_stderr("[nono] Platform administrator ended this session.");
         // Only use process identities owned by this supervisor. The stop
         // reply does not contain a PID or signal.
         if let Some(group) = pty.and_then(|proxy| nix::unistd::tcgetpgrp(proxy.master_fd()).ok()) {

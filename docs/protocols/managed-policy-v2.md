@@ -42,7 +42,10 @@ A local profile may list a reserved platform base in `extends` (or pass
 * `@platform/<selector>`, one of the alternatives the assignment offers. A
   selector is 1-63 characters of lowercase letters, digits, `.`, `_` or `-`,
   starting with a letter or digit. `/` is excluded because `@platform/<selector>`
-  is parsed by splitting on the first slash.
+  is parsed by splitting on the first slash. A selector carries no revision:
+  the assignment sets each offered profile's revision, so
+  `@platform/<selector>:r2` is refused at startup, before any refresh, with the
+  form to use instead.
 
 The profile is then merged over the verified assigned profile with the normal
 `extends` rules, so the platform policy is the base and the local profile is a
@@ -88,7 +91,20 @@ stub loader over local files that performs no network request and installs no
 packages, and names them in the request. The response delivers only those, so an
 assignment does not export and sign every alternative on a path that runs at each
 launch. A selector the device is not offered fails startup before the command
-runs and names the alternatives it does offer.
+runs and names the alternatives it does offer. When there are none, it says that
+publishing a profile does not offer it and points to `nono platform status
+--refresh`, which shows `none offered by this assignment` for an advisory device.
+
+A launch can also run an assigned profile directly, with no local file:
+`--profile @platform` runs the assignment's own profile and
+`--profile @platform/<selector>` runs that alternative. The same rules apply: the
+request names the selector, the launch needs this launch's fresh verified
+assignment with no cache or local fallback, and a revision suffix or an unoffered
+selector fails before the command runs. Startup reports `Source: Platform`. The
+profile runs as delivered, so `--extends` and `--config` are refused with it; a
+layer goes in a local profile instead. Enforced mode still refuses `--profile`.
+`nono profile show` and `nono why --profile` read the name the same way, through
+the verified assignment, and a bundle export refuses it as device-specific.
 
 `nono platform status` lists the selectors a device may pick. A session that ran
 an alternative records `selected_selector`; its absence means the session ran the

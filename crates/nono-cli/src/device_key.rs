@@ -2,7 +2,35 @@
 
 use aws_lc_rs::signature::EcdsaKeyPair;
 use nono::{NonoError, Result};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
+
+fn root() -> Result<PathBuf> {
+    Ok(crate::state_paths::user_state_dir()?.join("platform-device-keys"))
+}
+
+/// The directory of every key nono minted for the login enrollment that
+/// `path` belongs to: its first key and any replacements. `None` for a key
+/// nono did not mint.
+pub(crate) fn scope_dir(path: &Path) -> Result<Option<PathBuf>> {
+    let root = root()?;
+    let Ok(below) = path.strip_prefix(&root) else {
+        return Ok(None);
+    };
+    let mut parts = below.components();
+    Ok(match (parts.next(), parts.next()) {
+        (Some(Component::Normal(scope)), Some(_)) => Some(root.join(scope)),
+        _ => None,
+    })
+}
+
+pub(crate) fn remove_scope(dir: &Path) -> Result<()> {
+    match std::fs::remove_dir_all(dir) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(
+            NonoError::KeystoreAccess("cannot remove device key directory".into()),
+        ),
+        _ => Ok(()),
+    }
+}
 
 pub(crate) fn load_or_create(
     issuer: &str,
@@ -10,10 +38,7 @@ pub(crate) fn load_or_create(
     user: &str,
 ) -> Result<(String, EcdsaKeyPair)> {
     let id = crate::platform_client::enrollment_scope_id(issuer, tenant, user)?;
-    let dir = crate::state_paths::user_state_dir()?
-        .join("platform-device-keys")
-        .join(id);
-    load_or_create_in(&dir)
+    load_or_create_in(&root()?.join(id))
 }
 
 pub(crate) fn replacement(
@@ -25,8 +50,7 @@ pub(crate) fn replacement(
     let subject = uuid::Uuid::parse_str(subject)
         .map_err(|_| NonoError::ConfigParse("invalid registration to replace".into()))?;
     let scope = crate::platform_client::enrollment_scope_id(issuer, tenant, user)?;
-    let dir = crate::state_paths::user_state_dir()?
-        .join("platform-device-keys")
+    let dir = root()?
         .join(scope)
         .join("replacements")
         .join(subject.to_string());

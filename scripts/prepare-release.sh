@@ -4,6 +4,7 @@ set -euo pipefail
 
 readonly CORE_MANIFEST="crates/nono/Cargo.toml"
 readonly PROXY_MANIFEST="crates/nono-proxy/Cargo.toml"
+readonly HOST_MANIFEST="crates/nono-host/Cargo.toml"
 readonly CLI_MANIFEST="crates/nono-cli/Cargo.toml"
 readonly FFI_MANIFEST="bindings/c/Cargo.toml"
 DRY_RUN=false
@@ -92,22 +93,28 @@ require_command git-cliff
 REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || die "must run inside a Git worktree"
 cd "$REPO_ROOT"
 [[ -z "$(git status --porcelain --untracked-files=normal)" ]] || die "worktree is not clean; commit or stash changes before preparing a release"
-for manifest in "$CORE_MANIFEST" "$PROXY_MANIFEST" "$CLI_MANIFEST" "$FFI_MANIFEST"; do [[ -f "$manifest" ]] || die "required manifest is missing: $manifest"; done
+for manifest in "$CORE_MANIFEST" "$PROXY_MANIFEST" "$HOST_MANIFEST" "$CLI_MANIFEST" "$FFI_MANIFEST"; do [[ -f "$manifest" ]] || die "required manifest is missing: $manifest"; done
 git show-ref --verify --quiet refs/remotes/origin/main || die "origin/main is required; fetch it before preparing a release"
 git merge-base --is-ancestor origin/main HEAD || die "HEAD must contain origin/main; start from an up-to-date main or release branch"
 
 CORE_VERSION=$(manifest_version "$CORE_MANIFEST")
 PROXY_VERSION=$(manifest_version "$PROXY_MANIFEST")
+HOST_VERSION=$(manifest_version "$HOST_MANIFEST")
 CLI_VERSION=$(manifest_version "$CLI_MANIFEST")
 PROXY_CORE_VERSION=$(dependency_version "$PROXY_MANIFEST" nono)
+HOST_CORE_VERSION=$(dependency_version "$HOST_MANIFEST" nono)
 CLI_CORE_VERSION=$(dependency_version "$CLI_MANIFEST" nono)
 CLI_PROXY_VERSION=$(dependency_version "$CLI_MANIFEST" nono-proxy)
+CLI_HOST_VERSION=$(dependency_version "$CLI_MANIFEST" nono-host)
 [[ -n "$CORE_VERSION" ]] || die "could not read the nono version"
 [[ "$PROXY_VERSION" == "$CORE_VERSION" ]] || die "nono-proxy version ($PROXY_VERSION) does not match nono ($CORE_VERSION)"
+[[ "$HOST_VERSION" == "$CORE_VERSION" ]] || die "nono-host version ($HOST_VERSION) does not match nono ($CORE_VERSION)"
 [[ "$CLI_VERSION" == "$CORE_VERSION" ]] || die "nono-cli version ($CLI_VERSION) does not match nono ($CORE_VERSION)"
 [[ "$PROXY_CORE_VERSION" == "$CORE_VERSION" ]] || die "nono-proxy's nono dependency ($PROXY_CORE_VERSION) does not match $CORE_VERSION"
+[[ "$HOST_CORE_VERSION" == "$CORE_VERSION" ]] || die "nono-host's nono dependency ($HOST_CORE_VERSION) does not match $CORE_VERSION"
 [[ "$CLI_CORE_VERSION" == "$CORE_VERSION" ]] || die "nono-cli's nono dependency ($CLI_CORE_VERSION) does not match $CORE_VERSION"
 [[ "$CLI_PROXY_VERSION" == "$CORE_VERSION" ]] || die "nono-cli's nono-proxy dependency ($CLI_PROXY_VERSION) does not match $CORE_VERSION"
+[[ "$CLI_HOST_VERSION" == "$CORE_VERSION" ]] || die "nono-cli's nono-host dependency ($CLI_HOST_VERSION) does not match $CORE_VERSION"
 
 echo "Fetching release tags from origin..."
 git fetch --tags origin || die "could not fetch release tags from origin"
@@ -131,7 +138,8 @@ echo
 echo "Planned changes:"
 echo "  ${CORE_MANIFEST}: package version ${CORE_VERSION} -> ${NEXT_VERSION}"
 echo "  ${PROXY_MANIFEST}: package and nono dependency ${CORE_VERSION} -> ${NEXT_VERSION}"
-echo "  ${CLI_MANIFEST}: package, nono, and nono-proxy dependencies ${CORE_VERSION} -> ${NEXT_VERSION}"
+echo "  ${HOST_MANIFEST}: package and nono dependency ${CORE_VERSION} -> ${NEXT_VERSION}"
+echo "  ${CLI_MANIFEST}: package and nono, nono-proxy, and nono-host dependencies ${CORE_VERSION} -> ${NEXT_VERSION}"
 echo "  ${FFI_MANIFEST}: nono dependency -> ${NEXT_VERSION} (package version is unchanged)"
 echo "  Cargo.lock: refresh workspace package versions"
 echo "  CHANGELOG.md: prepend git-cliff unreleased notes for ${NEXT_VERSION_WITH_V}"
@@ -143,9 +151,12 @@ read -r -p "Prepare release ${NEXT_VERSION}? (y/n) " REPLY
 update_manifest_version "$CORE_MANIFEST" "$CORE_VERSION" "$NEXT_VERSION"
 update_manifest_version "$PROXY_MANIFEST" "$CORE_VERSION" "$NEXT_VERSION"
 update_dependency_version "$PROXY_MANIFEST" nono "$NEXT_VERSION"
+update_manifest_version "$HOST_MANIFEST" "$CORE_VERSION" "$NEXT_VERSION"
+update_dependency_version "$HOST_MANIFEST" nono "$NEXT_VERSION"
 update_manifest_version "$CLI_MANIFEST" "$CORE_VERSION" "$NEXT_VERSION"
 update_dependency_version "$CLI_MANIFEST" nono "$NEXT_VERSION"
 update_dependency_version "$CLI_MANIFEST" nono-proxy "$NEXT_VERSION"
+update_dependency_version "$CLI_MANIFEST" nono-host "$NEXT_VERSION"
 update_dependency_version "$FFI_MANIFEST" nono "$NEXT_VERSION"
 echo "Updating Cargo.lock..."
 cargo check --workspace --quiet

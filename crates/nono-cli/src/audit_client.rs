@@ -408,13 +408,8 @@ fn build_queued_audit(
 }
 
 fn deliver_path(path: &Path, active: Option<&PlatformState>, timeout: Duration) -> Result<bool> {
-    let queued = match load_queued(path) {
-        Err(NonoError::ConfigRead { source, .. })
-            if source.kind() == std::io::ErrorKind::NotFound =>
-        {
-            return Ok(false);
-        }
-        result => result?,
+    let Some(queued) = load_queued_if_present(path)? else {
+        return Ok(false);
     };
     let origin = queued_origin(&queued, active)?;
     deliver_queued(origin, path, &queued, timeout)
@@ -507,6 +502,18 @@ fn deliver_queued(
     Ok(true)
 }
 
+/// `None` when another worker delivered the item since it was listed.
+fn load_queued_if_present(path: &Path) -> Result<Option<QueuedAudit>> {
+    match load_queued(path) {
+        Err(NonoError::ConfigRead { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            Ok(None)
+        }
+        result => result.map(Some),
+    }
+}
+
 fn load_queued(path: &Path) -> Result<QueuedAudit> {
     let contents = fs::read_to_string(path).map_err(|source| NonoError::ConfigRead {
         path: path.to_path_buf(),
@@ -589,6 +596,24 @@ fn queued_session_id(path: &Path) -> Option<String> {
 
 pub(crate) fn queued_count() -> Result<usize> {
     Ok(queued_paths()?.len())
+}
+
+/// Queued sessions whose enrollment `needs_key` selects. An unreadable item
+/// counts, because its key cannot be ruled out.
+pub(crate) fn queued_count_where(
+    active: &PlatformState,
+    needs_key: impl Fn(&PlatformState) -> bool,
+) -> Result<usize> {
+    let mut count = 0;
+    for path in queued_paths()? {
+        let counts = match load_queued_if_present(&path) {
+            Ok(Some(queued)) => queued_origin(&queued, Some(active)).is_ok_and(&needs_key),
+            Ok(None) => false,
+            Err(_) => true,
+        };
+        count += usize::from(counts);
+    }
+    Ok(count)
 }
 
 fn queued_paths() -> Result<Vec<PathBuf>> {
@@ -1130,6 +1155,46 @@ mod tests {
         assert_eq!(
             compute_session_digest(&metadata).unwrap().to_string(),
             "02022c14ce57dca6b392adfaaa922e4335d57ae6ce3d8ad962ec203cfd31dd0b"
+        );
+    }
+
+    #[test]
+    fn queued_count_where_counts_matching_and_unreadable_sessions() {
+        let _env_lock = ENV_LOCK.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let _env = EnvVarGuard::set_all(&[
+            ("XDG_STATE_HOME", root.path().to_str().unwrap()),
+            (
+                "XDG_CONFIG_HOME",
+                root.path().join("config").to_str().unwrap(),
+            ),
+        ]);
+        let dir = root.path().join("session");
+        fs::create_dir(&dir).unwrap();
+        let mut recorder = AuditRecorder::new(dir.clone()).unwrap();
+        recorder
+            .record_session_started("2026-07-01T10:00:00Z".into(), vec!["true".into()])
+            .unwrap();
+        recorder
+            .record_session_ended("2026-07-01T10:00:01Z".into(), 0)
+            .unwrap();
+        let metadata = metadata("pending-session", recorder.finalize().unwrap());
+        let state = state();
+        queue_session(&dir, &metadata, &state).unwrap().unwrap();
+        let uses = |key: &'static str| move |origin: &PlatformState| origin.key_ref == key;
+        assert_eq!(
+            queued_count_where(&state, uses("file:///tmp/test-key")).unwrap(),
+            1
+        );
+        assert_eq!(
+            queued_count_where(&state, uses("file:///other")).unwrap(),
+            0
+        );
+        fs::write(outbox_dir().unwrap().join("unreadable.json"), "garbage").unwrap();
+        assert_eq!(
+            queued_count_where(&state, uses("file:///other")).unwrap(),
+            1,
+            "an unreadable item may need any key"
         );
     }
 

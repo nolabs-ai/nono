@@ -57,7 +57,7 @@ pub use linux::{
     RawSandboxStage, SYS_BIND, SYS_CONNECT, SYS_OPENAT, SYS_OPENAT2, SYS_SENDMMSG, SYS_SENDMSG,
     SYS_SENDTO, SeccompData, SeccompNetFallback, SeccompNotif, SeccompOpts, SockaddrInfo,
     UnixSocketKind, classify_access_from_flags, classify_af_unix, continue_notif, deny_notif,
-    inject_fd, install_seccomp_af_unix_filter, install_seccomp_notify,
+    inject_fd, install_seccomp_af_unix_filter, install_seccomp_deny_vsock, install_seccomp_notify,
     install_seccomp_proxy_filter, notif_id_valid, prepare_landlock_with_abi,
     prepare_landlock_with_abi_in_root, prepare_seccomp_af_unix_filter,
     prepare_seccomp_openat_filter, prepare_seccomp_proxy_filter, prepare_seccomp_with_abi,

@@ -1631,15 +1631,8 @@ fn set_initial_terminal_size(url: &mut Url, cols: u16, rows: u16) {
         .append_pair("rows", &rows.to_string());
 }
 
-/// TLS for the terminal WebSocket, with the crypto provider named explicitly.
-///
-/// The dependency graph enables both rustls providers (`ring` via ureq,
-/// `aws-lc-rs` via the AWS SDK in nono-proxy), so rustls cannot pick a
-/// process default and `connect_async` panics when it builds its own config.
-/// Like nono-proxy, select `ring` here rather than installing a process-wide
-/// default. Trust anchors are the platform's native roots, which is what
-/// tokio-tungstenite's `rustls-tls-native-roots` used; an empty store is an
-/// error, never an unverified connection.
+/// TLS for the terminal WebSocket with AWS-LC and the platform's native roots.
+/// An empty root store is a configuration error.
 fn websocket_tls_connector() -> Result<tokio_tungstenite::Connector> {
     let native = rustls_native_certs::load_native_certs();
     let mut roots = rustls::RootCertStore::empty();
@@ -1655,7 +1648,7 @@ fn websocket_tls_connector() -> Result<tokio_tungstenite::Connector> {
         )));
     }
     let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .map_err(|error| NonoError::ConfigParse(format!("terminal TLS configuration: {error}")))?
@@ -1824,18 +1817,17 @@ impl DetachMatcher {
 mod tests {
     use super::*;
 
-    /// Regression: with both rustls providers enabled there is no process
-    /// default, and `connect_async` panicked building its TLS config. The
-    /// connector names its provider, so building it returns a result (a
-    /// connector, or the explicit no-roots error on a host without a trust
-    /// store) and never panics.
+    // Building the connector requires no process-wide provider. Hosts without
+    // a trust store get the explicit no-roots error.
     #[test]
     fn websocket_tls_connector_does_not_need_a_process_default_provider() {
         assert!(rustls::crypto::CryptoProvider::get_default().is_none());
         match websocket_tls_connector() {
-            Ok(connector) => {
-                assert!(matches!(connector, tokio_tungstenite::Connector::Rustls(_)))
-            }
+            Ok(tokio_tungstenite::Connector::Rustls(config)) => assert_eq!(
+                config.crypto_provider().kx_groups[0].name(),
+                rustls::NamedGroup::X25519MLKEM768,
+            ),
+            Ok(_) => panic!("expected a Rustls terminal connector"),
             Err(error) => assert!(error.to_string().contains("no trusted root certificates")),
         }
     }

@@ -7,7 +7,7 @@
 //!
 //! ## Properties
 //!
-//! * Algorithm: ECDSA P-256 (matches the rustls/ring stack already in use)
+//! * Algorithm: ECDSA P-256
 //! * Validity: from one hour before generation to 24 hours after it. Tolerates
 //!   clock skew and outlives any plausible `nono` invocation; short enough that
 //!   a leaked cert file becomes useless quickly.

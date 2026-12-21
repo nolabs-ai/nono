@@ -55,9 +55,9 @@ depend on it. The inventory below identifies the nono keys and connections
 affected. CNSA 2.0 is the advisory's suite for National Security Systems.
 [NSA advisory, pp. 1–2 and Appendix](https://media.defense.gov/2026/Dec/01/2004039413/-1/-1/0/CSA_Immediate_Actions_Push_Toward_PQC.PDF)
 
-### Where nono uses classical public-key cryptography
+### Public-key cryptography before the TLS provider migration
 
-| Use | Algorithm today | What an attacker gains |
+| Use | Algorithm before the migration | What an attacker gains |
 |-----|-----------------|------------------------|
 | Proxy upstream TLS (credential injection, reverse proxy, OAuth capture and intercepted CONNECT) | rustls with the `ring` provider; classical groups including X25519, P-256 and P-384 | Recorded traffic decrypted later, including the API keys and OAuth tokens that nono injects |
 | Opaque CONNECT | Client and upstream negotiate inside a TCP relay | Depends on their handshake |
@@ -72,8 +72,8 @@ Two risks need different fixes:
 1. **Harvest now, decrypt later** applies to key exchange. The proxy sends
    long-lived credentials over TLS. A recording of a classical handshake and
    its traffic can expose those credentials if its key exchange is later
-   broken. The pinned rustls aws-lc-rs provider supports X25519MLKEM768 and
-   aws-lc-rs is already in our dependency graph.
+   broken. The AWS-LC provider now lets nono negotiate X25519MLKEM768 with
+   compatible TLS 1.3 peers.
 2. **Forgery** applies to signatures. A forged policy root signature or
    trust bundle is an enforcement bypass, not just a disclosure. These keys
    can live for years and their verification makes security decisions. The
@@ -364,10 +364,10 @@ rotating platform identities or retiring old anchors.
 - **Secrets.** Keep seeds and credentials in zeroizing types, redact them
   from diagnostics and exclude them from child environments. Record group
   identifiers and policy outcomes without retaining handshake bytes.
-- **Certificate issuance.** Pinned rcgen 0.14.10 exposes ML-DSA with its
-  regular `aws_lc_rs` feature.
-  nono-proxy currently selects rcgen's `ring` backend. Check certificate
-  chain interoperability before proposing ML-DSA interception CAs.
+- **Certificate issuance.** nono-proxy uses rcgen's `aws_lc_rs` backend,
+  which supports ML-DSA. Interception CAs and leaf certificates still use
+  ECDSA P-256. Check certificate chain interoperability before proposing
+  ML-DSA interception CAs.
 
 ## Alternatives Considered
 

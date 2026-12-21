@@ -427,7 +427,6 @@ pub(crate) fn initialize_rollback_state(
     }
 
     let mut patterns = rollback_exclusion_patterns(rollback);
-    let base_patterns = patterns.clone();
     let preflight_exclusion = nono::undo::ExclusionFilter::new(
         rollback_exclusion_config(rollback, &patterns),
         &tracked_paths[0],
@@ -441,27 +440,17 @@ pub(crate) fn initialize_rollback_state(
         );
 
         if preflight_result.needs_warning() {
-            let auto_excluded: Vec<&rollback_preflight::HeavyDir> = preflight_result
-                .heavy_dirs
-                .iter()
-                .filter(|dir| !rollback.include.contains(&dir.name))
-                .collect();
+            patterns.extend(
+                preflight_result
+                    .heavy_dirs
+                    .iter()
+                    .map(|dir| dir.name.clone()),
+            );
+            patterns.sort_unstable();
+            patterns.dedup();
 
-            if !auto_excluded.is_empty() {
-                let excluded_names: Vec<String> =
-                    auto_excluded.iter().map(|dir| dir.name.clone()).collect();
-                let mut all_patterns = base_patterns.clone();
-                all_patterns.extend(excluded_names);
-                all_patterns.sort_unstable();
-                all_patterns.dedup();
-                patterns = all_patterns;
-
-                if !silent {
-                    rollback_preflight::print_auto_exclude_notice(
-                        &auto_excluded,
-                        &preflight_result,
-                    );
-                }
+            if !silent {
+                rollback_preflight::print_auto_exclude_notice(&preflight_result);
             }
         }
     }

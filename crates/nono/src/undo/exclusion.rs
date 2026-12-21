@@ -8,26 +8,26 @@
 use crate::error::{NonoError, Result};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 /// Configuration for the exclusion filter.
 ///
 /// All exclusion patterns are supplied by the client. The library provides
-/// only the matching mechanism (component-level, path-contains, glob, and
-/// `.gitignore` integration).
+/// only the matching mechanism and `.gitignore` integration.
 #[derive(Debug, Clone)]
 pub struct ExclusionConfig {
     /// Whether to respect .gitignore files
     pub use_gitignore: bool,
-    /// Patterns to exclude. Each pattern is matched against individual
-    /// path components (exact match) or, if it contains `/`, against
-    /// the full path (substring match).
+    /// Absolute patterns match the path and its descendants, as given and with
+    /// symlinks resolved. Relative patterns containing `/` match full-path
+    /// substrings. Other patterns match exact path components.
     pub exclude_patterns: Vec<String>,
     /// Glob patterns to exclude. Each pattern is matched against the
     /// filename (last path component) using standard glob syntax
     /// (`*`, `?`, `[0-9]`, etc.).
     pub exclude_globs: Vec<String>,
-    /// Glob patterns that override all exclusions (force-include)
+    /// Patterns that override all exclusions, using the same matching rules as
+    /// `exclude_patterns`.
     pub force_include: Vec<String>,
 }
 
@@ -46,15 +46,15 @@ impl Default for ExclusionConfig {
 ///
 /// Evaluation order:
 /// 1. Force-include patterns override all other exclusions
-/// 2. Client-supplied exclusion patterns (component/substring match)
+/// 2. Client-supplied exclusion patterns
 /// 3. Client-supplied glob patterns (filename match)
 /// 4. `.gitignore` rules (if enabled)
 #[derive(Clone)]
 pub struct ExclusionFilter {
     gitignore: Option<Gitignore>,
-    exclude_patterns: Vec<String>,
+    exclude_patterns: Vec<PathPattern>,
     exclude_globs: Option<GlobSet>,
-    force_include: Vec<String>,
+    force_include: Vec<PathPattern>,
 }
 
 impl ExclusionFilter {
@@ -100,9 +100,17 @@ impl ExclusionFilter {
 
         Ok(Self {
             gitignore,
-            exclude_patterns: config.exclude_patterns,
+            exclude_patterns: config
+                .exclude_patterns
+                .into_iter()
+                .map(PathPattern::new)
+                .collect(),
             exclude_globs,
-            force_include: config.force_include,
+            force_include: config
+                .force_include
+                .into_iter()
+                .map(PathPattern::new)
+                .collect(),
         })
     }
 
@@ -110,12 +118,12 @@ impl ExclusionFilter {
     #[must_use]
     pub fn is_excluded(&self, path: &Path) -> bool {
         // Force-include overrides all exclusions
-        if self.matches_force_include(path) {
+        if self.is_force_included(path) {
             return false;
         }
 
         // Check client-supplied patterns
-        if self.matches_exclude_patterns(path) {
+        if matches_patterns(&self.exclude_patterns, path) {
             return true;
         }
 
@@ -135,30 +143,10 @@ impl ExclusionFilter {
         false
     }
 
-    /// Check if any path component matches a client-supplied exclusion pattern.
-    ///
-    /// Patterns containing `/` are matched as substrings of the full path.
-    /// All other patterns are matched as exact component names.
-    fn matches_exclude_patterns(&self, path: &Path) -> bool {
-        for pattern in &self.exclude_patterns {
-            if pattern.contains('/') {
-                // Multi-component pattern: substring match on full path
-                let path_str = path.to_string_lossy();
-                if path_str.contains(pattern.as_str()) {
-                    return true;
-                }
-            } else {
-                // Single component: exact match against each path component
-                for component in path.components() {
-                    if let std::path::Component::Normal(name) = component
-                        && name.to_string_lossy() == *pattern
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
+    /// Check whether a force-include pattern overrides exclusions for this path.
+    #[must_use]
+    pub fn is_force_included(&self, path: &Path) -> bool {
+        matches_patterns(&self.force_include, path)
     }
 
     /// Check if the filename matches any client-supplied glob pattern.
@@ -170,30 +158,67 @@ impl ExclusionFilter {
         }
         false
     }
+}
 
-    /// Check if path matches any force-include pattern.
-    ///
-    /// Uses the same matching logic as `matches_exclude_patterns`:
-    /// patterns containing `/` are matched as substrings of the full path,
-    /// all other patterns are matched as exact component names.
-    fn matches_force_include(&self, path: &Path) -> bool {
-        for pattern in &self.force_include {
-            if pattern.contains('/') {
-                let path_str = path.to_string_lossy();
-                if path_str.contains(pattern.as_str()) {
-                    return true;
-                }
+fn matches_patterns(patterns: &[PathPattern], path: &Path) -> bool {
+    patterns.iter().any(|pattern| pattern.matches(path))
+}
+
+/// An exclusion or force-include pattern, parsed when the filter is built.
+#[derive(Debug, Clone)]
+enum PathPattern {
+    /// Matches these paths and their descendants: the absolute path as given
+    /// and, when it differs, with symlinks resolved.
+    Absolute(Vec<PathBuf>),
+    /// Matches full-path substrings.
+    Substring(String),
+    /// Matches exact path components.
+    Component(String),
+}
+
+impl PathPattern {
+    fn new(pattern: String) -> Self {
+        let path = PathBuf::from(&pattern);
+        if !path.is_absolute() {
+            return if pattern.contains('/') {
+                Self::Substring(pattern)
             } else {
-                for component in path.components() {
-                    if let std::path::Component::Normal(name) = component
-                        && name.to_string_lossy() == *pattern
-                    {
-                        return true;
-                    }
-                }
-            }
+                Self::Component(pattern)
+            };
         }
-        false
+        // Snapshots walk resolved paths, so a path given through a symlink
+        // must match in its resolved form too.
+        let resolved = resolve_symlinks(&path).filter(|resolved| *resolved != path);
+        Self::Absolute(std::iter::once(path).chain(resolved).collect())
+    }
+
+    fn matches(&self, path: &Path) -> bool {
+        match self {
+            Self::Absolute(roots) => roots.iter().any(|root| path.starts_with(root)),
+            Self::Substring(pattern) => path.to_string_lossy().contains(pattern.as_str()),
+            Self::Component(pattern) => path.components().any(|component| {
+                matches!(component, Component::Normal(name) if name.to_string_lossy() == *pattern)
+            }),
+        }
+    }
+}
+
+/// Resolve symlinks in the longest existing prefix of `path` and append the
+/// rest unchanged, so a path that doesn't exist yet resolves too.
+fn resolve_symlinks(path: &Path) -> Option<PathBuf> {
+    let mut existing = path;
+    let mut missing = Vec::new();
+    loop {
+        if let Ok(resolved) = std::fs::canonicalize(existing) {
+            return Some(
+                missing
+                    .iter()
+                    .rev()
+                    .fold(resolved, |resolved, name| resolved.join(name)),
+            );
+        }
+        missing.push(existing.file_name()?);
+        existing = existing.parent()?;
     }
 }
 
@@ -212,6 +237,16 @@ mod tests {
             force_include: Vec::new(),
         };
         ExclusionFilter::new(config, dir.path()).expect("filter")
+    }
+
+    #[test]
+    fn absolute_pattern_stays_within_its_root() {
+        let filter = make_filter(vec!["/proc"]);
+        assert!(filter.is_excluded(Path::new("/proc")));
+        assert!(filter.is_excluded(Path::new("/proc/1/status")));
+        assert!(!filter.is_excluded(Path::new("/projects/procurement/file")));
+        assert!(!filter.is_excluded(Path::new("/projects/proc/status")));
+        assert!(!filter.is_excluded(Path::new("/process")));
     }
 
     #[test]
@@ -308,6 +343,52 @@ mod tests {
 
         // "app" as force_include must not match "myapp" component
         assert!(filter.is_excluded(&PathBuf::from("/project/myapp/src/main.rs")));
+    }
+
+    #[test]
+    fn absolute_force_include_stays_within_its_root() {
+        let dir = TempDir::new().expect("tempdir");
+        let config = ExclusionConfig {
+            use_gitignore: false,
+            exclude_patterns: vec!["target".to_string(), "target-backup".to_string()],
+            exclude_globs: Vec::new(),
+            force_include: vec!["/projects/target".to_string()],
+        };
+        let filter = ExclusionFilter::new(config, dir.path()).expect("filter");
+
+        assert!(!filter.is_excluded(Path::new("/projects/target")));
+        assert!(!filter.is_excluded(Path::new("/projects/target/output")));
+        assert!(filter.is_excluded(Path::new("/projects/target-backup/output")));
+        assert!(filter.is_excluded(Path::new("/archive/projects/target/output")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn absolute_patterns_match_through_symlinks() {
+        let dir = TempDir::new().expect("tempdir");
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(real.join("cache")).expect("create cache");
+        std::fs::create_dir_all(real.join("kept")).expect("create kept");
+        std::os::unix::fs::symlink(&real, dir.path().join("link")).expect("symlink");
+        let linked = dir.path().join("link");
+        let config = ExclusionConfig {
+            use_gitignore: false,
+            exclude_patterns: vec![
+                linked.join("cache").to_string_lossy().into_owned(),
+                linked.join("missing/folder").to_string_lossy().into_owned(),
+                "kept".to_string(),
+            ],
+            exclude_globs: Vec::new(),
+            force_include: vec![linked.join("kept").to_string_lossy().into_owned()],
+        };
+        let filter = ExclusionFilter::new(config, dir.path()).expect("filter");
+        let resolved = std::fs::canonicalize(&real).expect("canonicalize");
+
+        assert!(filter.is_excluded(&resolved.join("cache/file")));
+        assert!(filter.is_excluded(&linked.join("cache/file")));
+        assert!(filter.is_excluded(&resolved.join("missing/folder/file")));
+        assert!(!filter.is_excluded(&resolved.join("cache-old/file")));
+        assert!(!filter.is_excluded(&resolved.join("kept/file")));
     }
 
     #[test]

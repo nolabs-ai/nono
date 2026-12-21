@@ -573,7 +573,7 @@ An individual entry in the `custom_credentials` map is configured as follows:
 | `credential_key`    | string          | yes         | Keystore account name, `op://` URI, `bw://` URI, `apple-password://` URI, `keyring://` URI, `file://` URI, `env://` URI, or `cmd://` URI referencing `credential_capture`. |
 | `inject_mode`       | string          | no          | One of: `"header"` (default), `"url_path"`, `"query_param"`, `"basic_auth"`. |
 | `inject_header`     | string          | header mode | HTTP header name. Default: `"Authorization"`. |
-| `credential_format` | string          | header mode | Format string with `{}` placeholder. Default: `"Bearer {}"`. |
+| `credential_format` | string          | no          | Template with `{}` for the secret. In `header` mode, `Authorization` defaults to `"Bearer {}"` and other headers to `"{}"`. For `cmd://` secrets in `basic_auth` mode, an explicit template is applied before Base64 encoding. |
 | `path_pattern`      | string          | url_path    | Pattern to match in URL path. Use `{}` for placeholder. |
 | `path_replacement`  | string          | url_path    | Replacement pattern. Defaults to `path_pattern`. |
 | `query_param_name`  | string          | query_param | Query parameter name for credential injection. |

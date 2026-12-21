@@ -488,6 +488,7 @@ fn test_schema_custom_credential_def_matches_rust_model() {
             "phantom_format",
             "endpoint_rules",
             "endpoint_policy",
+            "upgrades",
             "tls_ca",
             "tls_client_cert",
             "tls_client_key",
@@ -495,6 +496,51 @@ fn test_schema_custom_credential_def_matches_rust_model() {
             "redeem_phantoms",
         ],
     );
+}
+
+#[test]
+fn custom_websocket_rules_accept_only_absolute_paths() {
+    let schema = load_schema();
+    assert_schema_properties(&schema, "WebSocketRuleConfig", &["path"]);
+    let validator = jsonschema::validator_for(&schema).expect("schema compiles");
+    let valid = |rule: serde_json::Value| {
+        validator.is_valid(&json!({"network": {"custom_credentials": {"cluster": {
+            "upstream": "https://cluster.example.com",
+            "credential_key": "cluster_token",
+            "upgrades": [rule]
+        }}}}))
+    };
+    assert!(valid(json!({"path": "/pods/*/exec"})));
+    assert!(!valid(
+        json!({"path": "/socket", "origin": "https://cluster.example.com"})
+    ));
+    assert!(!valid(json!({})));
+    for path in [
+        "",
+        "relative",
+        "/socket?q",
+        "/socket#fragment",
+        "/bad\npath",
+    ] {
+        assert!(!valid(json!({"path": path})), "{path:?}");
+    }
+}
+
+#[test]
+fn custom_websocket_upgrades_reject_oauth2() {
+    let validator = jsonschema::validator_for(&load_schema()).expect("schema compiles");
+    let mut profile = json!({"network": {"custom_credentials": {"api": {
+        "upstream": "https://api.example.com",
+        "auth": {
+            "token_url": "https://auth.example.com/oauth/token",
+            "client_id": "client",
+            "client_secret": "env://CLIENT_SECRET"
+        },
+        "upgrades": []
+    }}}});
+    assert!(validator.is_valid(&profile));
+    profile["network"]["custom_credentials"]["api"]["upgrades"] = json!([{"path": "/socket"}]);
+    assert!(!validator.is_valid(&profile));
 }
 
 #[test]

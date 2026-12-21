@@ -267,6 +267,9 @@ pub struct CustomCredentialDef {
     /// Not honored with `aws_auth`/`spiffe`, whose handlers skip phantom resolution.
     #[serde(default)]
     pub redeem_phantoms: Vec<String>,
+    /// WebSocket paths allowed on this upstream, subject to endpoint policy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upgrades: Vec<nono_proxy::config::WebSocketRuleConfig>,
     /// Optional OAuth2 client_credentials configuration.
     /// When present, the proxy handles token exchange automatically.
     /// Mutually exclusive with `credential_key` — use one or the other.
@@ -647,6 +650,17 @@ fn validate_phantom_format(name: &str, cred: &CustomCredentialDef) -> Result<()>
 ///   - `query_param`: query_param_name required, valid query param name
 ///   - `basic_auth`: no additional required fields
 fn validate_custom_credential(name: &str, cred: &CustomCredentialDef) -> Result<()> {
+    if !cred.upgrades.is_empty() {
+        if cred.auth.is_some() || cred.aws_auth.is_some() || cred.spiffe.is_some() {
+            return Err(NonoError::ProfileParse(format!(
+                "custom credential '{name}' cannot use upgrades with auth, aws_auth, or spiffe"
+            )));
+        }
+        nono_proxy::config::CompiledUpgradeRules::compile(&cred.upgrades).map_err(|err| {
+            NonoError::ProfileParse(format!("custom credential '{name}' upgrades: {err}"))
+        })?;
+    }
+
     // Mutual exclusion: aws_auth is incompatible with credential_key and auth.
     if cred.aws_auth.is_some() && (cred.credential_key.is_some() || cred.auth.is_some()) {
         return Err(NonoError::ProfileParse(format!(
@@ -1374,6 +1388,7 @@ fn custom_credential_from_manifest_entry(cred: &nono::manifest::Credential) -> C
         upstream: cred.upstream.as_str().to_string(),
         credential_key: Some(cred.source.as_str().to_string()),
         redeem_phantoms: Vec::new(),
+        upgrades: Vec::new(),
         auth: None,
         inject_mode,
         inject_header,
@@ -6778,6 +6793,7 @@ mod tests {
     fn header_cred_builder() -> CustomCredentialDef {
         CustomCredentialDef {
             redeem_phantoms: Vec::new(),
+            upgrades: Vec::new(),
             upstream: "https://api.example.com".to_string(),
             credential_key: Some("api_key".to_string()),
             auth: None,
@@ -6850,6 +6866,55 @@ mod tests {
             r#"{"upstream":"https://a.example.com","credential_key":"k","format":"ghp_{}"}"#,
         );
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn custom_websocket_upgrades_validate_at_parse_time() {
+        let parse = |route: serde_json::Value| {
+            let profile = serde_json::json!({"network": {"custom_credentials": {"api": route}}});
+            parse_profile_bytes(profile.to_string().as_bytes())
+        };
+        let mut route = serde_json::json!({
+            "upstream": "https://api.example.com",
+            "credential_key": "api_token",
+            "upgrades": [{"path": "/pods/*/exec"}]
+        });
+        let profile = parse(route.clone()).unwrap();
+        assert_eq!(
+            profile.network.custom_credentials["api"].upgrades[0].path,
+            "/pods/*/exec"
+        );
+        for path in ["relative", "/socket?q", "/socket#f", "/[", "/bad\n"] {
+            route["upgrades"][0]["path"] = path.into();
+            assert!(parse(route.clone()).is_err(), "{path:?}");
+        }
+        for mut route in [
+            serde_json::to_value(oauth2_cred_builder()).unwrap(),
+            serde_json::json!({
+                "upstream": "https://api.example.com",
+                "auth": {
+                    "token_url": "https://auth.example.com/oauth/token",
+                    "client_assertion": {
+                        "type": "spiffe_jwt",
+                        "workload_api_socket": "/run/spire/agent.sock",
+                        "audience": ["auth.example.com"]
+                    }
+                }
+            }),
+            serde_json::to_value(aws_auth_cred_builder()).unwrap(),
+            serde_json::json!({
+                "upstream": "https://api.example.com",
+                "spiffe": {"type": "jwt", "workload_api_socket": "/run/spire/agent.sock", "audience": ["api"]}
+            }),
+        ] {
+            route["upgrades"] = serde_json::json!([{"path": "/socket"}]);
+            assert!(
+                parse(route)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("cannot use upgrades")
+            );
+        }
     }
 
     #[test]
@@ -7137,6 +7202,7 @@ mod tests {
     fn test_validate_custom_credential_spiffe_only_valid() {
         let cred = CustomCredentialDef {
             redeem_phantoms: Vec::new(),
+            upgrades: Vec::new(),
             upstream: "http://127.0.0.1:8080".to_string(),
             credential_key: None,
             auth: None,
@@ -7304,6 +7370,7 @@ mod tests {
     fn test_validate_url_path_mode_valid() {
         let cred = CustomCredentialDef {
             redeem_phantoms: Vec::new(),
+            upgrades: Vec::new(),
             upstream: "https://api.telegram.org".to_string(),
             credential_key: Some("telegram_token".to_string()),
             auth: None,
@@ -7332,6 +7399,7 @@ mod tests {
     fn test_validate_url_path_mode_missing_pattern() {
         let cred = CustomCredentialDef {
             redeem_phantoms: Vec::new(),
+            upgrades: Vec::new(),
             upstream: "https://api.telegram.org".to_string(),
             credential_key: Some("telegram_token".to_string()),
             auth: None,
@@ -7362,6 +7430,7 @@ mod tests {
     fn test_validate_url_path_mode_pattern_without_placeholder() {
         let cred = CustomCredentialDef {
             redeem_phantoms: Vec::new(),
+            upgrades: Vec::new(),
             upstream: "https://api.telegram.org".to_string(),
             credential_key: Some("telegram_token".to_string()),
             auth: None,
@@ -7392,6 +7461,7 @@ mod tests {
     fn test_validate_url_path_mode_with_replacement() {
         let cred = CustomCredentialDef {
             redeem_phantoms: Vec::new(),
+            upgrades: Vec::new(),
             upstream: "https://api.telegram.org".to_string(),
             credential_key: Some("telegram_token".to_string()),
             auth: None,
@@ -7420,6 +7490,7 @@ mod tests {
     fn test_validate_url_path_mode_replacement_without_placeholder() {
         let cred = CustomCredentialDef {
             redeem_phantoms: Vec::new(),
+            upgrades: Vec::new(),
             upstream: "https://api.telegram.org".to_string(),
             credential_key: Some("telegram_token".to_string()),
             auth: None,
@@ -7450,6 +7521,7 @@ mod tests {
     fn test_validate_query_param_mode_valid() {
         let cred = CustomCredentialDef {
             redeem_phantoms: Vec::new(),
+            upgrades: Vec::new(),
             upstream: "https://maps.googleapis.com".to_string(),
             credential_key: Some("google_maps_key".to_string()),
             auth: None,
@@ -7478,6 +7550,7 @@ mod tests {
     fn test_validate_query_param_mode_missing_param_name() {
         let cred = CustomCredentialDef {
             redeem_phantoms: Vec::new(),
+            upgrades: Vec::new(),
             upstream: "https://maps.googleapis.com".to_string(),
             credential_key: Some("google_maps_key".to_string()),
             auth: None,
@@ -7508,6 +7581,7 @@ mod tests {
     fn test_validate_query_param_mode_empty_param_name() {
         let cred = CustomCredentialDef {
             redeem_phantoms: Vec::new(),
+            upgrades: Vec::new(),
             upstream: "https://maps.googleapis.com".to_string(),
             credential_key: Some("google_maps_key".to_string()),
             auth: None,
@@ -7538,6 +7612,7 @@ mod tests {
     fn test_validate_basic_auth_mode_valid() {
         let cred = CustomCredentialDef {
             redeem_phantoms: Vec::new(),
+            upgrades: Vec::new(),
             upstream: "https://api.example.com".to_string(),
             credential_key: Some("example_basic_auth".to_string()),
             auth: None,
@@ -7740,6 +7815,7 @@ mod tests {
     fn oauth2_cred_builder() -> CustomCredentialDef {
         CustomCredentialDef {
             redeem_phantoms: Vec::new(),
+            upgrades: Vec::new(),
             upstream: "https://api.example.com".to_string(),
             credential_key: None,
             auth: Some(OAuth2Config {
@@ -8777,6 +8853,7 @@ mod tests {
             "svc_a".to_string(),
             CustomCredentialDef {
                 redeem_phantoms: Vec::new(),
+                upgrades: Vec::new(),
                 upstream: "https://a.example.com".to_string(),
                 credential_key: Some("key_a".to_string()),
                 auth: None,
@@ -8805,6 +8882,7 @@ mod tests {
             "svc_b".to_string(),
             CustomCredentialDef {
                 redeem_phantoms: Vec::new(),
+                upgrades: Vec::new(),
                 upstream: "https://b.example.com".to_string(),
                 credential_key: Some("key_b".to_string()),
                 auth: None,
@@ -8970,6 +9048,7 @@ mod tests {
             "svc_shared".to_string(),
             CustomCredentialDef {
                 redeem_phantoms: Vec::new(),
+                upgrades: Vec::new(),
                 upstream: "https://base.example.com".to_string(),
                 credential_key: Some("key_base".to_string()),
                 auth: None,
@@ -8998,6 +9077,7 @@ mod tests {
             "svc_shared".to_string(),
             CustomCredentialDef {
                 redeem_phantoms: Vec::new(),
+                upgrades: Vec::new(),
                 upstream: "https://child.example.com".to_string(),
                 credential_key: Some("key_child".to_string()),
                 auth: None,
@@ -11532,6 +11612,7 @@ mod tests {
     fn test_validate_custom_credential_file_uri_accepted() {
         let cred = CustomCredentialDef {
             redeem_phantoms: Vec::new(),
+            upgrades: Vec::new(),
             upstream: "https://api.example.com".to_string(),
             credential_key: Some("file:///run/secrets/api-token".to_string()),
             auth: None,
@@ -11563,6 +11644,7 @@ mod tests {
     fn test_validate_custom_credential_file_uri_requires_env_var() {
         let cred = CustomCredentialDef {
             redeem_phantoms: Vec::new(),
+            upgrades: Vec::new(),
             upstream: "https://api.example.com".to_string(),
             credential_key: Some("file:///run/secrets/api-token".to_string()),
             auth: None,
@@ -11597,6 +11679,7 @@ mod tests {
     fn test_validate_custom_credential_file_uri_invalid_rejected() {
         let cred = CustomCredentialDef {
             redeem_phantoms: Vec::new(),
+            upgrades: Vec::new(),
             upstream: "https://api.example.com".to_string(),
             credential_key: Some("file://relative/path".to_string()),
             auth: None,
@@ -11631,6 +11714,7 @@ mod tests {
     fn test_validate_custom_credential_file_uri_traversal_rejected() {
         let cred = CustomCredentialDef {
             redeem_phantoms: Vec::new(),
+            upgrades: Vec::new(),
             upstream: "https://api.example.com".to_string(),
             credential_key: Some("file:///run/secrets/../../../etc/shadow".to_string()),
             auth: None,
@@ -11697,6 +11781,7 @@ mod tests {
     fn test_validate_custom_credential_env_uri_accepted() {
         let cred = CustomCredentialDef {
             redeem_phantoms: Vec::new(),
+            upgrades: Vec::new(),
             upstream: "https://api.example.com".to_string(),
             credential_key: Some("env://MY_API_TOKEN".to_string()),
             auth: None,
@@ -12211,6 +12296,7 @@ mod tests {
     fn test_validate_custom_credential_env_uri_dangerous_var_rejected() {
         let cred = CustomCredentialDef {
             redeem_phantoms: Vec::new(),
+            upgrades: Vec::new(),
             upstream: "https://api.example.com".to_string(),
             credential_key: Some("env://LD_PRELOAD".to_string()),
             auth: None,
@@ -13018,6 +13104,7 @@ mod tests {
     fn aws_auth_cred_builder() -> CustomCredentialDef {
         CustomCredentialDef {
             redeem_phantoms: Vec::new(),
+            upgrades: Vec::new(),
             upstream: "https://bedrock-runtime.us-east-1.amazonaws.com".to_string(),
             credential_key: None,
             auth: None,

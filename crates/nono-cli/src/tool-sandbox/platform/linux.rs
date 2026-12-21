@@ -907,8 +907,11 @@ fn prepare_launcher_command(
     let binary_fd = open_and_verify_binary(binary, spec)?;
     let caps = caps_from_spec(&spec.caps)?;
     let abi = Sandbox::detect_abi()?;
-    let sandbox =
-        Sandbox::prepare_seccomp_with_abi(&caps, &abi, nono::SeccompOpts::network_baseline())?;
+    let sandbox = Sandbox::prepare_seccomp_with_abi(
+        &caps,
+        &abi,
+        nono::SeccompOpts::network_baseline().with_mediated_udp(spec.session_netns),
+    )?;
     let sandbox = if state.deny_vsock {
         sandbox.with_vsock_denied()
     } else {

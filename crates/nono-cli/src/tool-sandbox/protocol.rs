@@ -296,13 +296,38 @@ pub(crate) fn send_stdio_fds(stream: &UnixStream) -> Result<()> {
     Ok(())
 }
 
+/// Mark a received descriptor close-on-exec.
+///
+/// Descriptors that arrive via SCM_RIGHTS are not close-on-exec, so a child
+/// spawned while another request's stdio is held open would inherit it and keep
+/// that request's pipe ends alive (e.g. `a | b` never seeing EOF). The spawn
+/// path dup2s these onto 0/1/2, which clears the flag on the targets.
+fn set_cloexec(fd: &OwnedFd) -> Result<()> {
+    // SAFETY: `fd` is a valid open descriptor owned for the duration of the call.
+    let rc = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+    if rc < 0 {
+        return Err(NonoError::SandboxInit(format!(
+            "command-mediation: failed to set FD_CLOEXEC on stdio fd: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn recv_stdio_fds(stream: &UnixStream) -> Result<StdioFds> {
     let stdin = recv_fd_via_socket(stream.as_raw_fd())?;
     let stdout = recv_fd_via_socket(stream.as_raw_fd())?;
     let stderr = recv_fd_via_socket(stream.as_raw_fd())?;
+    set_cloexec(&stdin)?;
+    set_cloexec(&stdout)?;
+    set_cloexec(&stderr)?;
     Ok(StdioFds {
         stdin,
         stdout,
         stderr,
     })
 }
+
+#[cfg(test)]
+#[path = "protocol_tests.rs"]
+mod tests;

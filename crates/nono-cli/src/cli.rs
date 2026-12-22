@@ -721,13 +721,8 @@ pub struct PullArgs {
     #[command(flatten)]
     pub direct: DirectPullArgs,
 
-    /// Registry base URL
-    #[arg(
-        long,
-        env = "NONO_REGISTRY",
-        value_name = "URL",
-        help_heading = "OPTIONS"
-    )]
+    /// Registry base URL (defaults to NONO_REGISTRY when set)
+    #[arg(long, value_name = "URL", help_heading = "OPTIONS")]
     pub registry: Option<String>,
 
     /// Overwrite conflicts and accept signer changes
@@ -770,7 +765,7 @@ pub struct RemoveArgs {
 #[derive(clap::Args, Debug, Default)]
 pub struct DirectPullArgs {
     /// Local directory, HTTPS directory, GitHub folder, or HTTPS tar.gz
-    #[arg(long, value_name = "SOURCE", conflicts_with_all = ["init", "force"])]
+    #[arg(long, value_name = "SOURCE", conflicts_with_all = ["init", "force", "registry", "fetch_only"])]
     pub from: Option<String>,
 
     /// Local alias, defaulting to the pack name

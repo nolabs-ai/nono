@@ -99,6 +99,35 @@ impl Fixture {
 }
 
 #[test]
+fn direct_pull_rejects_registry_flags_but_allows_a_registry_environment_default() {
+    let fixture = Fixture::new();
+    fixture.fails(
+        &[
+            "pull",
+            "--from",
+            ".",
+            "--registry",
+            "https://example.invalid",
+        ],
+        "cannot be used with",
+    );
+    fixture.fails(
+        &["pull", "--from", ".", "--fetch-only"],
+        "cannot be used with",
+    );
+    let output = fixture
+        .command(&["pull", "--from", ".", "--allow-unsigned"])
+        .env("NONO_REGISTRY", "https://example.invalid")
+        .output()
+        .expect("run direct pull with a default registry");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn signed_pack_pull_inheritance_and_tamper_checks() {
     let fixture = Fixture::new();
     let (key, publisher) = fixture.key("publisher");

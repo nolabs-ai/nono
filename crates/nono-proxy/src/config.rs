@@ -20,6 +20,8 @@ pub enum InjectMode {
     UrlPath,
     /// Add or replace a query parameter with the credential
     QueryParam,
+    /// Add or replace an `application/x-www-form-urlencoded` body parameter with the credential
+    FormParam,
     /// Use HTTP Basic Authentication (credential format: "username:password")
     BasicAuth,
 }
@@ -827,6 +829,12 @@ pub struct RouteConfig {
     #[serde(default)]
     pub query_param_name: Option<String>,
 
+    // --- Form param mode fields ---
+    /// Name of the `application/x-www-form-urlencoded` body field to add/replace
+    /// with the credential. Only used when inject_mode is "form_param".
+    #[serde(default)]
+    pub form_param_name: Option<String>,
+
     /// Optional overrides for proxy-side phantom token handling.
     ///
     /// When set, these values are used to validate the incoming phantom token
@@ -1045,6 +1053,10 @@ pub struct ProxyInjectConfig {
     /// Optional query parameter override for query_param mode.
     #[serde(default)]
     pub query_param_name: Option<String>,
+
+    /// Optional form field name override for form_param mode.
+    #[serde(default)]
+    pub form_param_name: Option<String>,
 }
 
 /// URL path glob of an endpoint rule, normalized on construction.

@@ -517,18 +517,68 @@ async fn handle_h2_stream(
         }
     }
 
+    let req_content_type = request
+        .headers()
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let req_content_encoding = request
+        .headers()
+        .get(http::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    let (mut recv_body, mut is_end_stream) = {
+        let body = request.into_body();
+        let end = body.is_end_stream();
+        (body, end)
+    };
+
+    // For `form_param` routes, buffer and rewrite the request body before
+    // sending headers so Content-Length reflects the transformed payload.
+    let buffered_form_body: Option<zeroize::Zeroizing<Vec<u8>>> =
+        if reverse::credential_transforms_body(cred) {
+            let mut raw = Vec::new();
+            while let Some(chunk_res) = recv_body.data().await {
+                let chunk = chunk_res.map_err(|e| {
+                    ProxyError::HttpParse(format!("h2 request body read error: {}", e))
+                })?;
+                if raw.len().saturating_add(chunk.len()) > reverse::MAX_REQUEST_BODY {
+                    send_h2_error(&mut respond, 413)?;
+                    return Ok(());
+                }
+                let len = chunk.len();
+                raw.extend_from_slice(&chunk);
+                let _ = recv_body.flow_control().release_capacity(len);
+            }
+            let transformed = match reverse::transform_body_for_credential(
+                cred,
+                req_content_type.as_deref(),
+                req_content_encoding.as_deref(),
+                raw,
+            ) {
+                Ok(b) => b,
+                Err(e) => {
+                    warn!("h2_forward: form_param body transform failed: {}", e);
+                    send_h2_error(&mut respond, 400)?;
+                    return Ok(());
+                }
+            };
+            is_end_stream = transformed.is_empty();
+            if let Ok(len_val) = HeaderValue::from_str(&transformed.len().to_string()) {
+                upstream_headers.insert(http::header::CONTENT_LENGTH, len_val);
+            }
+            Some(transformed)
+        } else {
+            None
+        };
+
     // Build upstream h2 request.
     let uri = format!("https://{}:{}{}", ctx.host, ctx.port, transformed_path);
     let mut upstream_req = Request::builder().method(method.clone()).uri(&uri);
     if let Some(headers) = upstream_req.headers_mut() {
         *headers = upstream_headers;
     }
-
-    let (recv_body, is_end_stream) = {
-        let body = request.into_body();
-        let end = body.is_end_stream();
-        (body, end)
-    };
 
     let upstream_req = upstream_req
         .body(())
@@ -553,7 +603,15 @@ async fn handle_h2_stream(
     // Half A: pump client request body → upstream (no-op if already ended).
     let request_pump = async {
         if !is_end_stream {
-            stream_body_to_upstream(recv_body, &mut send_stream).await?;
+            if let Some(mut form_body) = buffered_form_body {
+                send_buffered_bytes_to_upstream(
+                    bytes::Bytes::from(std::mem::take(&mut *form_body)),
+                    &mut send_stream,
+                )
+                .await?;
+            } else {
+                stream_body_to_upstream(recv_body, &mut send_stream).await?;
+            }
         }
         Ok::<(), ProxyError>(())
     };
@@ -622,6 +680,25 @@ async fn handle_h2_stream(
 }
 
 /// Stream h2 DATA frames from client to upstream without buffering.
+async fn send_buffered_bytes_to_upstream(
+    mut data: Bytes,
+    send: &mut SendStream<Bytes>,
+) -> Result<()> {
+    while !data.is_empty() {
+        send.reserve_capacity(data.len());
+        let capacity = std::future::poll_fn(|cx| send.poll_capacity(cx))
+            .await
+            .ok_or_else(|| ProxyError::HttpParse("h2 send stream closed".to_string()))?
+            .map_err(|e| ProxyError::HttpParse(format!("h2 poll_capacity upstream: {e}")))?;
+        let chunk_len = capacity.min(data.len());
+        let chunk = data.split_to(chunk_len);
+        let end = data.is_empty();
+        send.send_data(chunk, end)
+            .map_err(|e| ProxyError::HttpParse(format!("h2 send_data upstream: {e}")))?;
+    }
+    Ok(())
+}
+
 async fn stream_body_to_upstream(mut recv: RecvStream, send: &mut SendStream<Bytes>) -> Result<()> {
     loop {
         match recv.data().await {
@@ -819,6 +896,7 @@ mod tests {
             path_pattern: None,
             path_replacement: None,
             query_param_name: None,
+            form_param_name: None,
             proxy: None,
             env_var: None,
             phantom_format: None,
@@ -903,6 +981,7 @@ mod tests {
             path_pattern: None,
             path_replacement: None,
             query_param_name: None,
+            form_param_name: None,
             proxy: None,
             env_var: None,
             phantom_format: None,
@@ -938,6 +1017,8 @@ mod tests {
                 path_replacement: None,
                 query_param_name: None,
                 proxy_query_param_name: None,
+                form_param_name: None,
+                proxy_form_param_name: None,
             },
         );
         store
@@ -969,6 +1050,8 @@ mod tests {
                 path_replacement: None,
                 query_param_name: None,
                 proxy_query_param_name: None,
+                form_param_name: None,
+                proxy_form_param_name: None,
             },
         );
         store
@@ -1812,6 +1895,7 @@ mod tests {
             path_pattern: None,
             path_replacement: None,
             query_param_name: None,
+            form_param_name: None,
             proxy: None,
             env_var: None,
             phantom_format: None,
@@ -2211,6 +2295,7 @@ mod tests {
                 path_pattern: None,
                 path_replacement: None,
                 query_param_name: None,
+                form_param_name: None,
                 proxy: None,
                 env_var: None,
                 phantom_format: None,
@@ -2239,6 +2324,7 @@ mod tests {
                 path_pattern: None,
                 path_replacement: None,
                 query_param_name: None,
+                form_param_name: None,
                 proxy: None,
                 env_var: None,
                 phantom_format: None,
@@ -2422,6 +2508,7 @@ mod tests {
             path_pattern: None,
             path_replacement: None,
             query_param_name: None,
+            form_param_name: None,
             proxy: None,
             env_var: None,
             phantom_format: None,
@@ -2552,6 +2639,7 @@ mod tests {
             path_pattern: None,
             path_replacement: None,
             query_param_name: None,
+            form_param_name: None,
             proxy: None,
             env_var: None,
             phantom_format: None,
@@ -2762,6 +2850,7 @@ mod tests {
                 path_pattern: None,
                 path_replacement: None,
                 query_param_name: None,
+                form_param_name: None,
                 proxy: None,
                 env_var: None,
                 phantom_format: None,
@@ -2788,6 +2877,7 @@ mod tests {
                 path_pattern: None,
                 path_replacement: None,
                 query_param_name: None,
+                form_param_name: None,
                 proxy: None,
                 env_var: None,
                 phantom_format: None,

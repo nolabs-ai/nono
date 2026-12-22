@@ -2093,6 +2093,18 @@ pub(crate) fn cmd_diff(args: ProfileDiffArgs) -> Result<()> {
                     new.query_param_name
                 );
             }
+            if old.form_param_name != new.form_param_name {
+                println!(
+                    "      {} form_param_name: {:?}",
+                    theme::fg("-", t.red),
+                    old.form_param_name
+                );
+                println!(
+                    "      {} form_param_name: {:?}",
+                    theme::fg("+", t.green),
+                    new.form_param_name
+                );
+            }
             if old.env_var != new.env_var {
                 println!("      {} env_var: {:?}", theme::fg("-", t.red), old.env_var);
                 println!(
@@ -2453,6 +2465,12 @@ fn diff_custom_credentials_json(
             detail.insert(
                 "query_param_name".into(),
                 serde_json::json!({"profile1": old.query_param_name, "profile2": new.query_param_name}),
+            );
+        }
+        if old.form_param_name != new.form_param_name {
+            detail.insert(
+                "form_param_name".into(),
+                serde_json::json!({"profile1": old.form_param_name, "profile2": new.form_param_name}),
             );
         }
         if old.env_var != new.env_var {
@@ -3423,6 +3441,7 @@ fn resolve_to_manifest(
             profile::InjectMode::Header => manifest::InjectMode::Header,
             profile::InjectMode::UrlPath => manifest::InjectMode::UrlPath,
             profile::InjectMode::QueryParam => manifest::InjectMode::QueryParam,
+            profile::InjectMode::FormParam => manifest::InjectMode::FormParam,
             profile::InjectMode::BasicAuth => manifest::InjectMode::BasicAuth,
         };
 
@@ -3473,6 +3492,7 @@ fn resolve_to_manifest(
                 path_pattern: cred.path_pattern.clone(),
                 path_replacement: cred.path_replacement.clone(),
                 query_param_name: cred.query_param_name.clone(),
+                form_param_name: cred.form_param_name.clone(),
             }),
             env_var: cred
                 .env_var

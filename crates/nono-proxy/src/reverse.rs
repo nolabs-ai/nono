@@ -47,6 +47,7 @@ pub(crate) fn auth_mechanism_for_inject_mode(
         }
         InjectMode::UrlPath => nono::undo::NetworkAuditAuthMechanism::PhantomPath,
         InjectMode::QueryParam => nono::undo::NetworkAuditAuthMechanism::PhantomQuery,
+        InjectMode::FormParam => nono::undo::NetworkAuditAuthMechanism::PhantomForm,
     }
 }
 
@@ -57,6 +58,7 @@ pub(crate) fn audit_injection_mode_for_inject_mode(
         InjectMode::Header => nono::undo::NetworkAuditInjectionMode::Header,
         InjectMode::UrlPath => nono::undo::NetworkAuditInjectionMode::UrlPath,
         InjectMode::QueryParam => nono::undo::NetworkAuditInjectionMode::QueryParam,
+        InjectMode::FormParam => nono::undo::NetworkAuditInjectionMode::FormParam,
         InjectMode::BasicAuth => nono::undo::NetworkAuditInjectionMode::BasicAuth,
     }
 }
@@ -337,6 +339,7 @@ pub async fn handle_reverse_proxy(
     }
 
     let cred = static_cred;
+    let mut prefetched_body: Option<Vec<u8>> = None;
 
     // Authenticate the request. Every reverse proxy request must prove
     // possession of the session token, regardless of whether a credential
@@ -344,15 +347,32 @@ pub async fn handle_reverse_proxy(
     // `require_auth` is disabled (standalone `nono proxy --no-auth`).
     if ctx.require_auth {
         if let Some(cred) = cred {
-            if let Err(e) = validate_phantom_token_for_mode(
-                &cred.proxy_inject_mode,
-                remaining_header,
-                &upstream_path,
-                &cred.proxy_header_name,
-                cred.proxy_path_pattern.as_deref(),
-                cred.proxy_query_param_name.as_deref(),
-                &route.expected_phantom(ctx.session_token),
-            ) {
+            let auth_result = if cred.proxy_inject_mode == InjectMode::FormParam {
+                let Some(body) = read_request_body(stream, remaining_header, buffered_body).await?
+                else {
+                    return Ok(());
+                };
+                let res = validate_phantom_token_in_form(
+                    &body,
+                    extract_header_value(remaining_header, "content-type").as_deref(),
+                    extract_header_value(remaining_header, "content-encoding").as_deref(),
+                    cred.proxy_form_param_name.as_deref(),
+                    &route.expected_phantom(ctx.session_token),
+                );
+                prefetched_body = Some(body);
+                res
+            } else {
+                validate_phantom_token_for_mode(
+                    &cred.proxy_inject_mode,
+                    remaining_header,
+                    &upstream_path,
+                    &cred.proxy_header_name,
+                    cred.proxy_path_pattern.as_deref(),
+                    cred.proxy_query_param_name.as_deref(),
+                    &route.expected_phantom(ctx.session_token),
+                )
+            };
+            if let Err(e) = auth_result {
                 let deny_ctx = audit::EventContext {
                     auth_outcome: Some(nono::undo::NetworkAuditAuthOutcome::Failed),
                     denial_category: Some(
@@ -372,15 +392,32 @@ pub async fn handle_reverse_proxy(
                 return Ok(());
             }
         } else if let Some(cmd) = cmd_route {
-            if let Err(e) = validate_phantom_token_for_mode(
-                &cmd.proxy_inject_mode,
-                remaining_header,
-                &upstream_path,
-                &cmd.proxy_header_name,
-                cmd.proxy_path_pattern.as_deref(),
-                cmd.proxy_query_param_name.as_deref(),
-                &route.expected_phantom(ctx.session_token),
-            ) {
+            let auth_result = if cmd.proxy_inject_mode == InjectMode::FormParam {
+                let Some(body) = read_request_body(stream, remaining_header, buffered_body).await?
+                else {
+                    return Ok(());
+                };
+                let res = validate_phantom_token_in_form(
+                    &body,
+                    extract_header_value(remaining_header, "content-type").as_deref(),
+                    extract_header_value(remaining_header, "content-encoding").as_deref(),
+                    cmd.proxy_form_param_name.as_deref(),
+                    &route.expected_phantom(ctx.session_token),
+                );
+                prefetched_body = Some(body);
+                res
+            } else {
+                validate_phantom_token_for_mode(
+                    &cmd.proxy_inject_mode,
+                    remaining_header,
+                    &upstream_path,
+                    &cmd.proxy_header_name,
+                    cmd.proxy_path_pattern.as_deref(),
+                    cmd.proxy_query_param_name.as_deref(),
+                    &route.expected_phantom(ctx.session_token),
+                )
+            };
+            if let Err(e) = auth_result {
                 let deny_ctx = audit::EventContext {
                     auth_outcome: Some(nono::undo::NetworkAuditAuthOutcome::Failed),
                     denial_category: Some(
@@ -582,9 +619,26 @@ pub async fn handle_reverse_proxy(
 
     let strip_header = cred.map(|c| c.proxy_header_name.as_str()).unwrap_or("");
     let filtered_headers = filter_headers(remaining_header, strip_header);
-    let body = match read_request_body(stream, remaining_header, buffered_body).await? {
-        Some(body) => body,
-        None => return Ok(()),
+    let raw_body = if let Some(body) = prefetched_body {
+        body
+    } else {
+        match read_request_body(stream, remaining_header, buffered_body).await? {
+            Some(body) => body,
+            None => return Ok(()),
+        }
+    };
+    let mut body = match transform_body_for_credential(
+        cred,
+        extract_header_value(remaining_header, "content-type").as_deref(),
+        extract_header_value(remaining_header, "content-encoding").as_deref(),
+        raw_body,
+    ) {
+        Ok(body) => body,
+        Err(e) => {
+            warn!("Reverse proxy form_param body transform failed: {}", e);
+            send_error(stream, 400, "Bad Request").await?;
+            return Ok(());
+        }
     };
 
     let upstream_authority = format_host_header(upstream_scheme, &upstream_host, upstream_port);
@@ -619,7 +673,9 @@ pub async fn handle_reverse_proxy(
     }
 
     let req = req_builder
-        .body(http_body_util::Full::new(bytes::Bytes::from(body)))
+        .body(http_body_util::Full::new(bytes::Bytes::from(
+            std::mem::take(&mut *body),
+        )))
         .map_err(|e| ProxyError::HttpParse(format!("request build error: {}", e)))?;
 
     let tls_config = route
@@ -2468,6 +2524,87 @@ pub(crate) fn validate_phantom_token_for_mode(
             })?;
             validate_phantom_token_in_query(path, param_name, session_token)
         }
+        InjectMode::FormParam => Err(ProxyError::HttpParse(
+            "form_param mode requires request body validation".to_string(),
+        )),
+    }
+}
+
+/// Extract the first value of a named HTTP header from raw header bytes.
+pub(crate) fn extract_header_value(header_bytes: &[u8], target: &str) -> Option<String> {
+    let header_str = std::str::from_utf8(header_bytes).ok()?;
+    for line in header_str.lines() {
+        let Some((name, value)) = split_header_name_value(line) else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case(target) {
+            return Some(value.trim().to_string());
+        }
+    }
+    None
+}
+
+fn is_form_urlencoded_content_type(content_type: Option<&str>) -> bool {
+    let Some(raw) = content_type else {
+        return false;
+    };
+    let essence = raw.split(';').next().unwrap_or("").trim();
+    essence.eq_ignore_ascii_case("application/x-www-form-urlencoded")
+}
+
+fn has_unsupported_content_encoding(content_encoding: Option<&str>) -> bool {
+    let Some(raw) = content_encoding else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("identity")
+}
+
+/// Validate a phantom token carried in an `application/x-www-form-urlencoded`
+/// request body field. Fails closed on non-form content types, compressed
+/// bodies, missing fields, duplicate fields, or mismatched tokens.
+pub(crate) fn validate_phantom_token_in_form(
+    body: &[u8],
+    content_type: Option<&str>,
+    content_encoding: Option<&str>,
+    form_param_name: Option<&str>,
+    session_token: &Zeroizing<String>,
+) -> Result<()> {
+    let param_name = form_param_name.ok_or_else(|| {
+        ProxyError::HttpParse("form_param mode requires form_param_name".to_string())
+    })?;
+    if !is_form_urlencoded_content_type(content_type) {
+        warn!("form_param validation rejected non-form Content-Type");
+        return Err(ProxyError::InvalidToken);
+    }
+    if has_unsupported_content_encoding(content_encoding) {
+        warn!("form_param validation rejected encoded request body");
+        return Err(ProxyError::InvalidToken);
+    }
+
+    let mut matched = false;
+    for (key, value) in url::form_urlencoded::parse(body) {
+        if key == param_name {
+            if matched {
+                warn!(
+                    "Duplicate phantom token field '{}' in form body",
+                    param_name
+                );
+                return Err(ProxyError::InvalidToken);
+            }
+            if !token::constant_time_eq(value.as_bytes(), session_token.as_bytes()) {
+                warn!("Invalid phantom token in form body field '{}'", param_name);
+                return Err(ProxyError::InvalidToken);
+            }
+            matched = true;
+        }
+    }
+
+    if matched {
+        Ok(())
+    } else {
+        warn!("Missing phantom token in form body field '{}'", param_name);
+        Err(ProxyError::InvalidToken)
     }
 }
 
@@ -2562,7 +2699,7 @@ pub(crate) fn transform_path_for_mode(
     credential: &Zeroizing<String>,
 ) -> Result<String> {
     match mode {
-        InjectMode::Header | InjectMode::BasicAuth => {
+        InjectMode::Header | InjectMode::BasicAuth | InjectMode::FormParam => {
             // No path transformation needed
             Ok(path.to_string())
         }
@@ -2732,8 +2869,8 @@ pub(crate) fn strip_proxy_artifacts(
                 path.to_string()
             }
         }
-        // Header and BasicAuth modes don't embed artifacts in the URL path.
-        InjectMode::Header | InjectMode::BasicAuth => path.to_string(),
+        // Header, BasicAuth, and FormParam modes don't embed artifacts in the URL path.
+        InjectMode::Header | InjectMode::BasicAuth | InjectMode::FormParam => path.to_string(),
     }
 }
 
@@ -2844,8 +2981,81 @@ fn inject_credential_structured(
             }
             builder
         }
-        InjectMode::UrlPath | InjectMode::QueryParam => builder,
+        InjectMode::UrlPath | InjectMode::QueryParam | InjectMode::FormParam => builder,
     }
+}
+
+/// Returns `true` when the credential requires reading and rewriting the
+/// request body (either stripping a proxy-side `form_param` or injecting an
+/// upstream `form_param`).
+pub(crate) fn credential_transforms_body(cred: Option<&LoadedCredential>) -> bool {
+    cred.is_some_and(|c| {
+        c.inject_mode == InjectMode::FormParam || c.proxy_inject_mode == InjectMode::FormParam
+    })
+}
+
+/// Apply proxy-side form-parameter stripping and upstream `form_param`
+/// credential injection to a request body.
+///
+/// Shared across the reverse-proxy, HTTP/1.1 CONNECT-intercept, and HTTP/2
+/// CONNECT-intercept paths so body-mode injection cannot diverge. Fails closed
+/// on non-`application/x-www-form-urlencoded` content types or compressed
+/// request bodies.
+pub(crate) fn transform_body_for_credential(
+    cred: Option<&LoadedCredential>,
+    content_type: Option<&str>,
+    content_encoding: Option<&str>,
+    body: Vec<u8>,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let Some(cred) = cred else {
+        return Ok(Zeroizing::new(body));
+    };
+    let strip_proxy_form = cred.proxy_inject_mode == InjectMode::FormParam
+        && cred.inject_mode != InjectMode::FormParam;
+    let inject_upstream_form = cred.inject_mode == InjectMode::FormParam;
+
+    if !strip_proxy_form && !inject_upstream_form {
+        return Ok(Zeroizing::new(body));
+    }
+
+    if !is_form_urlencoded_content_type(content_type) {
+        return Err(ProxyError::HttpParse(
+            "form_param injection requires Content-Type: application/x-www-form-urlencoded"
+                .to_string(),
+        ));
+    }
+    if has_unsupported_content_encoding(content_encoding) {
+        return Err(ProxyError::HttpParse(
+            "form_param injection does not support compressed request bodies".to_string(),
+        ));
+    }
+
+    let mut pairs: Vec<(String, String)> = url::form_urlencoded::parse(&body)
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+
+    if strip_proxy_form && let Some(proxy_param) = cred.proxy_form_param_name.as_deref() {
+        pairs.retain(|(k, _)| k != proxy_param);
+    }
+
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    if inject_upstream_form {
+        let param_name = cred.form_param_name.as_deref().ok_or_else(|| {
+            ProxyError::HttpParse("form_param mode requires form_param_name".to_string())
+        })?;
+        pairs.retain(|(k, _)| k != param_name);
+        for (k, v) in &pairs {
+            serializer.append_pair(k, v);
+        }
+        serializer.append_pair(param_name, cred.raw_credential.as_str());
+    } else {
+        for (k, v) in &pairs {
+            serializer.append_pair(k, v);
+        }
+    }
+
+    let encoded = Zeroizing::new(serializer.finish());
+    Ok(Zeroizing::new(encoded.as_bytes().to_vec()))
 }
 
 /// Apply proxy-artifact stripping and upstream credential injection to a
@@ -2894,8 +3104,8 @@ pub(crate) fn inject_credential_for_mode(cred: &LoadedCredential, request: &mut 
                 request.push_str(&format!("{}: {}\r\n", name, value.as_str()));
             }
         }
-        InjectMode::UrlPath | InjectMode::QueryParam => {
-            // Credential is already injected into the URL path/query
+        InjectMode::UrlPath | InjectMode::QueryParam | InjectMode::FormParam => {
+            // Credential is injected into the URL path/query or form body
             // No header injection needed
         }
     }
@@ -3394,6 +3604,8 @@ mod tests {
             path_replacement: None,
             query_param_name: None,
             proxy_query_param_name: None,
+            form_param_name: None,
+            proxy_form_param_name: None,
         };
 
         let names = injected_credential_header_names(Some(&cred));
@@ -3425,6 +3637,8 @@ mod tests {
             path_replacement: None,
             query_param_name: None,
             proxy_query_param_name: None,
+            form_param_name: None,
+            proxy_form_param_name: None,
         };
 
         let builder = http::Request::builder().method("POST").uri("https://x/y");
@@ -3467,6 +3681,8 @@ mod tests {
             path_replacement: None,
             query_param_name: None,
             proxy_query_param_name: None,
+            form_param_name: None,
+            proxy_form_param_name: None,
         };
 
         let builder = http::Request::builder().method("POST").uri("https://x/y");
@@ -3686,6 +3902,7 @@ mod tests {
             path_pattern: None,
             path_replacement: None,
             query_param_name: None,
+            form_param_name: None,
             proxy: None,
             env_var: None,
             phantom_format: None,
@@ -4342,5 +4559,154 @@ mod tests {
             transform_path_for_mode(&InjectMode::Header, &cleaned, None, None, None, &credential)
                 .unwrap();
         assert_eq!(transformed, "/api/v1/pods?limit=100");
+    }
+
+    fn form_test_cred(
+        inject_mode: InjectMode,
+        proxy_inject_mode: InjectMode,
+        form_param_name: Option<&str>,
+        proxy_form_param_name: Option<&str>,
+        secret: &str,
+    ) -> LoadedCredential {
+        LoadedCredential {
+            inject_mode,
+            proxy_inject_mode,
+            raw_credential: Zeroizing::new(secret.to_string()),
+            header_name: "Authorization".to_string(),
+            proxy_header_name: "Authorization".to_string(),
+            header_value: Zeroizing::new(String::new()),
+            extra_headers: Vec::new(),
+            path_pattern: None,
+            proxy_path_pattern: None,
+            path_replacement: None,
+            query_param_name: None,
+            proxy_query_param_name: None,
+            form_param_name: form_param_name.map(str::to_string),
+            proxy_form_param_name: proxy_form_param_name.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn test_form_param_replaces_existing_and_url_encodes_secret() {
+        let cred = form_test_cred(
+            InjectMode::FormParam,
+            InjectMode::FormParam,
+            Some("api_secret"),
+            Some("api_secret"),
+            "s3cr&t=val+1",
+        );
+        let body = b"action=submit&username=alice&api_secret=PHANTOM&api_secret=SMUGGLED&items%5B0%5D%5Blabel%5D=hi".to_vec();
+        let out = transform_body_for_credential(
+            Some(&cred),
+            Some("application/x-www-form-urlencoded; charset=utf-8"),
+            None,
+            body,
+        )
+        .unwrap();
+        let pairs: Vec<(String, String)> = url::form_urlencoded::parse(&out)
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("action".to_string(), "submit".to_string()),
+                ("username".to_string(), "alice".to_string()),
+                ("items[0][label]".to_string(), "hi".to_string()),
+                ("api_secret".to_string(), "s3cr&t=val+1".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_form_param_fails_closed_on_wrong_content_type_or_encoding() {
+        let cred = form_test_cred(
+            InjectMode::FormParam,
+            InjectMode::FormParam,
+            Some("password"),
+            Some("password"),
+            "real-secret",
+        );
+        assert!(
+            transform_body_for_credential(
+                Some(&cred),
+                Some("application/json"),
+                None,
+                b"{\"password\":\"PHANTOM\"}".to_vec(),
+            )
+            .is_err()
+        );
+        assert!(
+            transform_body_for_credential(
+                Some(&cred),
+                Some("application/x-www-form-urlencoded"),
+                Some("gzip"),
+                b"password=PHANTOM".to_vec(),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_validate_phantom_token_in_form_valid_invalid_and_duplicate() {
+        let token = Zeroizing::new("PHANTOM_TOKEN_123".to_string());
+        assert!(
+            validate_phantom_token_in_form(
+                b"username=alice&password=PHANTOM_TOKEN_123",
+                Some("application/x-www-form-urlencoded"),
+                None,
+                Some("password"),
+                &token,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_phantom_token_in_form(
+                b"username=alice&password=WRONG",
+                Some("application/x-www-form-urlencoded"),
+                None,
+                Some("password"),
+                &token,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_phantom_token_in_form(
+                b"password=PHANTOM_TOKEN_123&password=PHANTOM_TOKEN_123",
+                Some("application/x-www-form-urlencoded"),
+                None,
+                Some("password"),
+                &token,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_phantom_token_in_form(
+                b"password=PHANTOM_TOKEN_123",
+                Some("application/json"),
+                None,
+                Some("password"),
+                &token,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_form_param_strips_proxy_field_when_upstream_is_header() {
+        let cred = form_test_cred(
+            InjectMode::Header,
+            InjectMode::FormParam,
+            None,
+            Some("proxy_token"),
+            "real-bearer",
+        );
+        let out = transform_body_for_credential(
+            Some(&cred),
+            Some("application/x-www-form-urlencoded"),
+            None,
+            b"foo=bar&proxy_token=PHANTOM&baz=qux".to_vec(),
+        )
+        .unwrap();
+        assert_eq!(out.as_slice(), b"foo=bar&baz=qux");
     }
 }

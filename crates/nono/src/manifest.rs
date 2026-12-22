@@ -113,6 +113,7 @@ impl CapabilityManifest {
     /// - URI manager credential sources require `env_var`
     /// - `url_path` inject mode requires `path_pattern`
     /// - `query_param` inject mode requires `query_param_name`
+    /// - `form_param` inject mode requires `form_param_name`
     pub fn validate(&self) -> crate::Result<()> {
         // rollback.enabled requires exec_strategy: "supervised"
         if let Some(ref rb) = self.rollback
@@ -181,6 +182,12 @@ impl CapabilityManifest {
                     InjectMode::QueryParam if inject.query_param_name.is_none() => {
                         return Err(crate::NonoError::ConfigParse(format!(
                             "credential '{}': query_param inject mode requires query_param_name",
+                            cred.name.as_str()
+                        )));
+                    }
+                    InjectMode::FormParam if inject.form_param_name.is_none() => {
+                        return Err(crate::NonoError::ConfigParse(format!(
+                            "credential '{}': form_param inject mode requires form_param_name",
                             cred.name.as_str()
                         )));
                     }

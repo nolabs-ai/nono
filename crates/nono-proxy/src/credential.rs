@@ -66,6 +66,12 @@ pub struct LoadedCredential {
     pub query_param_name: Option<String>,
     /// Proxy-side query parameter name for phantom token validation.
     pub proxy_query_param_name: Option<String>,
+
+    // --- Form param mode ---
+    /// Form body parameter name (`application/x-www-form-urlencoded`)
+    pub form_param_name: Option<String>,
+    /// Proxy-side form body parameter name for phantom token validation.
+    pub proxy_form_param_name: Option<String>,
 }
 
 /// Metadata for a command-backed credential route. The actual secret is
@@ -84,6 +90,8 @@ pub struct CmdCredentialRoute {
     pub path_replacement: Option<String>,
     pub query_param_name: Option<String>,
     pub proxy_query_param_name: Option<String>,
+    pub form_param_name: Option<String>,
+    pub proxy_form_param_name: Option<String>,
     /// Session secret registry; each captured value is registered on
     /// materialization so it can be redacted from terminal recordings.
     pub(crate) secret_registry: Option<SecretRegistry>,
@@ -104,7 +112,9 @@ impl CmdCredentialRoute {
                             base64::engine::general_purpose::STANDARD.encode(secret.as_bytes());
                         Zeroizing::new(format!("Basic {}", encoded))
                     }
-                    InjectMode::UrlPath | InjectMode::QueryParam => Zeroizing::new(String::new()),
+                    InjectMode::UrlPath | InjectMode::QueryParam | InjectMode::FormParam => {
+                        Zeroizing::new(String::new())
+                    }
                 };
                 (secret, header_value, Vec::new())
             }
@@ -128,6 +138,8 @@ impl CmdCredentialRoute {
             path_replacement: self.path_replacement.clone(),
             query_param_name: self.query_param_name.clone(),
             proxy_query_param_name: self.proxy_query_param_name.clone(),
+            form_param_name: self.form_param_name.clone(),
+            proxy_form_param_name: self.proxy_form_param_name.clone(),
         };
         if let Some(registry) = &self.secret_registry {
             register_loaded_credential(registry, &self.credential_name, &loaded);
@@ -196,6 +208,8 @@ impl std::fmt::Debug for LoadedCredential {
             .field("path_replacement", &self.path_replacement)
             .field("query_param_name", &self.query_param_name)
             .field("proxy_query_param_name", &self.proxy_query_param_name)
+            .field("form_param_name", &self.form_param_name)
+            .field("proxy_form_param_name", &self.proxy_form_param_name)
             .finish()
     }
 }
@@ -335,6 +349,12 @@ impl CredentialStore {
                                 .as_ref()
                                 .and_then(|p| p.query_param_name.clone())
                                 .or_else(|| route.query_param_name.clone()),
+                            form_param_name: route.form_param_name.clone(),
+                            proxy_form_param_name: route
+                                .proxy
+                                .as_ref()
+                                .and_then(|p| p.form_param_name.clone())
+                                .or_else(|| route.form_param_name.clone()),
                             secret_registry: secret_registry.cloned(),
                         },
                     );
@@ -396,8 +416,10 @@ impl CredentialStore {
                             base64::engine::general_purpose::STANDARD.encode(secret.as_bytes());
                         Zeroizing::new(format!("Basic {}", encoded))
                     }
-                    // For url_path and query_param, header_value is not used
-                    InjectMode::UrlPath | InjectMode::QueryParam => Zeroizing::new(String::new()),
+                    // For url_path, query_param, and form_param, header_value is not used
+                    InjectMode::UrlPath | InjectMode::QueryParam | InjectMode::FormParam => {
+                        Zeroizing::new(String::new())
+                    }
                 };
 
                 let loaded = LoadedCredential {
@@ -429,6 +451,12 @@ impl CredentialStore {
                         .as_ref()
                         .and_then(|p| p.query_param_name.clone())
                         .or_else(|| route.query_param_name.clone()),
+                    form_param_name: route.form_param_name.clone(),
+                    proxy_form_param_name: route
+                        .proxy
+                        .as_ref()
+                        .and_then(|p| p.form_param_name.clone())
+                        .or_else(|| route.form_param_name.clone()),
                 };
                 if let Some(registry) = secret_registry {
                     register_loaded_credential(registry, &normalized_prefix, &loaded);
@@ -1073,6 +1101,8 @@ mod tests {
             path_replacement: None,
             query_param_name: None,
             proxy_query_param_name: None,
+            form_param_name: None,
+            proxy_form_param_name: None,
         };
 
         let debug_output = format!("{:?}", cred);
@@ -1115,6 +1145,7 @@ mod tests {
             path_pattern: None,
             path_replacement: None,
             query_param_name: None,
+            form_param_name: None,
             proxy: None,
             env_var: Some("MY_API_KEY".to_string()),
             phantom_format: None,
@@ -1152,6 +1183,7 @@ mod tests {
             path_pattern: None,
             path_replacement: None,
             query_param_name: None,
+            form_param_name: None,
             proxy: None,
             env_var: None,
             phantom_format: None,
@@ -1318,6 +1350,7 @@ mod tests {
             path_pattern: None,
             path_replacement: None,
             query_param_name: None,
+            form_param_name: None,
             proxy: None,
             env_var: None,
             phantom_format: None,
@@ -1364,6 +1397,7 @@ mod tests {
             path_pattern: None,
             path_replacement: None,
             query_param_name: None,
+            form_param_name: None,
             proxy: None,
             env_var: Some("GH_TOKEN".to_string()),
             phantom_format: None,
@@ -1472,6 +1506,7 @@ mod tests {
             path_pattern: None,
             path_replacement: None,
             query_param_name: None,
+            form_param_name: None,
             proxy: None,
             env_var: None,
             phantom_format: None,
@@ -1513,6 +1548,7 @@ mod tests {
             path_pattern: None,
             path_replacement: None,
             query_param_name: None,
+            form_param_name: None,
             proxy: None,
             env_var: None,
             phantom_format: None,
@@ -1644,6 +1680,7 @@ mod tests {
             path_pattern: None,
             path_replacement: None,
             query_param_name: None,
+            form_param_name: None,
             proxy: None,
             env_var: Some("MY_API_KEY".to_string()),
             phantom_format: None,

@@ -381,28 +381,7 @@ fn run_sign_keyless(args: TrustSignArgs) -> Result<()> {
         return Ok(());
     }
 
-    // Build a tokio runtime for the async Fulcio/Rekor calls
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| nono::NonoError::TrustSigning {
-            path: String::new(),
-            reason: format!("failed to create async runtime: {e}"),
-        })?;
-
-    // Discover OIDC token from ambient environment (GitHub Actions, GitLab CI, etc.)
-    let token = discover_oidc_token(&rt)?;
-    // Extract the claims needed for nono's predicate before moving the
-    // zeroizing token into the signer. Do not retain a duplicate raw JWT.
-    let signer_predicate = build_keyless_predicate(token.expose_secret());
-
-    let context = rt
-        .block_on(sigstore_sign::SigningContext::production())
-        .map_err(|e| nono::NonoError::TrustSigning {
-            path: String::new(),
-            reason: format!("failed to load Sigstore production signing configuration: {e}"),
-        })?;
-    let signer = context.signer(token);
+    let (rt, signer, signer_predicate) = keyless_signer()?;
 
     if multi_subject {
         return rt.block_on(run_sign_multi_keyless(&files, &signer, &signer_predicate));
@@ -453,6 +432,97 @@ fn run_sign_keyless(args: TrustSignArgs) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn sign_pack_subjects(
+    subjects: &[(String, String)],
+    key: Option<&str>,
+    keyref: Option<&str>,
+    keyless: bool,
+) -> Result<String> {
+    let predicate_type = crate::direct_pack::PREDICATE;
+    if keyless {
+        let (rt, signer, predicate) = keyless_signer()?;
+        return rt.block_on(sign_keyless_subjects(
+            subjects,
+            &signer,
+            predicate_type,
+            &predicate,
+        ));
+    }
+    let key_ref = TrustKeyRef::resolve_key(keyref, key)?;
+    let pair = load_signing_key_for_ref(&key_ref)?;
+    let mut statement = trust::new_multi_subject_statement(
+        subjects,
+        serde_json::json!({
+            "version": 1,
+            "signer": { "kind": "keyed", "key_id": trust::key_id_hex(&pair)? }
+        }),
+    );
+    statement.predicate_type = predicate_type.to_owned();
+    trust::sign_statement_bundle(&statement, &pair)
+}
+
+fn keyless_signer() -> Result<(
+    tokio::runtime::Runtime,
+    sigstore_sign::Signer,
+    serde_json::Value,
+)> {
+    // Build a tokio runtime for the async Fulcio/Rekor calls
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| nono::NonoError::TrustSigning {
+            path: String::new(),
+            reason: format!("failed to create async runtime: {e}"),
+        })?;
+
+    // Discover OIDC token from ambient environment (GitHub Actions, GitLab CI, etc.)
+    let token = discover_oidc_token(&rt)?;
+    // Extract the claims needed for nono's predicate before moving the
+    // zeroizing token into the signer. Do not retain a duplicate raw JWT.
+    let signer_predicate = build_keyless_predicate(token.expose_secret());
+
+    let context = rt
+        .block_on(sigstore_sign::SigningContext::production())
+        .map_err(|e| nono::NonoError::TrustSigning {
+            path: String::new(),
+            reason: format!("failed to load Sigstore production signing configuration: {e}"),
+        })?;
+    let signer = context.signer(token);
+
+    Ok((rt, signer, signer_predicate))
+}
+
+async fn sign_keyless_subjects(
+    subjects: &[(String, String)],
+    signer: &sigstore_sign::Signer,
+    predicate_type: &str,
+    predicate: &serde_json::Value,
+) -> Result<String> {
+    let mut attestation = sigstore_sign::Attestation::new(predicate_type, predicate.clone());
+    for (name, digest) in subjects {
+        let digest = sigstore_sign::types::Sha256Hash::from_hex(digest).map_err(|error| {
+            nono::NonoError::TrustSigning {
+                path: name.clone(),
+                reason: error.to_string(),
+            }
+        })?;
+        attestation = attestation.add_subject(name.clone(), digest);
+    }
+    let bundle = signer
+        .sign_attestation(attestation)
+        .await
+        .map_err(|error| nono::NonoError::TrustSigning {
+            path: String::new(),
+            reason: error.to_string(),
+        })?;
+    bundle
+        .to_json_pretty()
+        .map_err(|error| nono::NonoError::TrustSigning {
+            path: String::new(),
+            reason: error.to_string(),
+        })
+}
+
 /// Sign multiple files into a single multi-subject bundle (keyless via Fulcio + Rekor).
 async fn run_sign_multi_keyless(
     files: &[PathBuf],
@@ -461,46 +531,24 @@ async fn run_sign_multi_keyless(
 ) -> Result<()> {
     let cwd = std::env::current_dir().map_err(nono::NonoError::Io)?;
 
-    let mut attestation = sigstore_sign::Attestation::new(
+    let subjects = files
+        .iter()
+        .map(|path| {
+            let name = path
+                .strip_prefix(&cwd)
+                .unwrap_or(path)
+                .display()
+                .to_string();
+            Ok((name, trust::file_digest(path)?))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let bundle_json = sign_keyless_subjects(
+        &subjects,
+        signer,
         trust::NONO_MULTI_SUBJECT_PREDICATE_TYPE,
-        signer_predicate.clone(),
-    );
-
-    for file_path in files {
-        let content = std::fs::read(file_path).map_err(|e| nono::NonoError::TrustSigning {
-            path: file_path.display().to_string(),
-            reason: format!("failed to read file: {e}"),
-        })?;
-        let digest_hex = trust::bytes_digest(&content);
-        let digest_hash = sigstore_sign::types::Sha256Hash::from_hex(&digest_hex).map_err(|e| {
-            nono::NonoError::TrustSigning {
-                path: file_path.display().to_string(),
-                reason: format!("failed to parse digest: {e}"),
-            }
-        })?;
-        let name = file_path
-            .strip_prefix(&cwd)
-            .unwrap_or(file_path)
-            .display()
-            .to_string();
-        attestation = attestation.add_subject(name, digest_hash);
-    }
-
-    let bundle =
-        signer
-            .sign_attestation(attestation)
-            .await
-            .map_err(|e| nono::NonoError::TrustSigning {
-                path: String::new(),
-                reason: format!("keyless signing failed: {e}"),
-            })?;
-
-    let bundle_json = bundle
-        .to_json_pretty()
-        .map_err(|e| nono::NonoError::TrustSigning {
-            path: String::new(),
-            reason: format!("failed to serialize bundle: {e}"),
-        })?;
+        signer_predicate,
+    )
+    .await?;
 
     let bundle_path = trust::multi_subject_bundle_path(&cwd);
     std::fs::write(&bundle_path, &bundle_json).map_err(|e| nono::NonoError::TrustSigning {

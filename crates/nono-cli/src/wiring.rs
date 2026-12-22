@@ -329,16 +329,73 @@ pub fn execute(
     ctx: &WiringContext,
     pack_owned_files: &HashMap<PathBuf, String>,
 ) -> Result<WiringReport> {
+    execute_from(directives, ctx, &ctx.pack_dir, pack_owned_files)
+}
+
+pub(crate) fn execute_from(
+    directives: &[WiringDirective],
+    ctx: &WiringContext,
+    source_root: &Path,
+    pack_owned_files: &HashMap<PathBuf, String>,
+) -> Result<WiringReport> {
     let mut report = WiringReport::default();
     for directive in directives {
-        execute_one(directive, ctx, pack_owned_files, &mut report)?;
+        execute_one(directive, ctx, source_root, pack_owned_files, &mut report)?;
     }
     Ok(report)
+}
+
+pub(crate) fn validate_pack_inputs(root: &Path, directives: &[WiringDirective]) -> Result<()> {
+    for directive in directives {
+        let invalid = |path: &str, expected: &str| {
+            NonoError::PackageInstall(format!("wiring input {path:?} must be {expected}"))
+        };
+        match directive {
+            WiringDirective::JsonMerge { patch, .. }
+                if !read_json(&root.join(patch))?.is_object() =>
+            {
+                return Err(invalid(patch, "a JSON object"));
+            }
+            WiringDirective::YamlMerge { patch, .. }
+                if !read_yaml(&root.join(patch))?.is_object() =>
+            {
+                return Err(invalid(patch, "a YAML mapping"));
+            }
+            WiringDirective::JsonArrayAppend {
+                patch_entries,
+                key_field,
+                ..
+            } => {
+                let values = read_json(&root.join(patch_entries))?;
+                let entries = values
+                    .as_array()
+                    .ok_or_else(|| invalid(patch_entries, "a JSON array"))?;
+                if entries
+                    .iter()
+                    .any(|entry| extract_string_at(entry, key_field).is_none())
+                {
+                    return Err(NonoError::PackageInstall(format!(
+                        "wiring input {patch_entries:?} requires a string at {key_field:?} in every entry"
+                    )));
+                }
+            }
+            WiringDirective::TomlBlock { content, .. } => {
+                fs::read_to_string(root.join(content)).map_err(|error| {
+                    NonoError::PackageInstall(format!(
+                        "cannot read wiring input {content:?} as text: {error}"
+                    ))
+                })?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn execute_one(
     directive: &WiringDirective,
     ctx: &WiringContext,
+    source_root: &Path,
     pack_owned_files: &HashMap<PathBuf, String>,
     report: &mut WiringReport,
 ) -> Result<()> {
@@ -366,7 +423,7 @@ fn execute_one(
             }
         }
         WiringDirective::WriteFile { source, dest } => {
-            let source_path = pack_relative(source, ctx)?;
+            let source_path = pack_relative(source, source_root)?;
             let dest_path = expand_to_path(dest, ctx)?;
             // Conflict policy (security review fix). If the dest
             // exists, decide based on ownership:
@@ -423,7 +480,7 @@ fn execute_one(
         }
         WiringDirective::JsonMerge { file, patch } => {
             let file_path = expand_to_path(file, ctx)?;
-            let patch_path = pack_relative(patch, ctx)?;
+            let patch_path = pack_relative(patch, source_root)?;
             let patch_value = read_pack_json(&patch_path, ctx)?;
             let outcome = merge_json_into_file(&file_path, &patch_value)?;
             if outcome.leaves.iter().any(leaf_changed_disk) || !outcome.created_parents.is_empty() {
@@ -442,7 +499,7 @@ fn execute_one(
             key_field,
         } => {
             let file_path = expand_to_path(file, ctx)?;
-            let entries_path = pack_relative(patch_entries, ctx)?;
+            let entries_path = pack_relative(patch_entries, source_root)?;
             let entries_value = read_pack_json(&entries_path, ctx)?;
             let entries = entries_value.as_array().ok_or_else(|| {
                 NonoError::PackageInstall(format!(
@@ -467,7 +524,7 @@ fn execute_one(
             content,
         } => {
             let file_path = expand_to_path(file, ctx)?;
-            let content_path = pack_relative(content, ctx)?;
+            let content_path = pack_relative(content, source_root)?;
             let raw_body = fs::read_to_string(&content_path).map_err(NonoError::Io)?;
             // Expand `$VAR` placeholders inside the body so packs can
             // declare absolute paths (e.g. `source = "$HOME/.codex/..."`)
@@ -484,7 +541,7 @@ fn execute_one(
         }
         WiringDirective::YamlMerge { file, patch } => {
             let file_path = expand_to_path(file, ctx)?;
-            let patch_path = pack_relative(patch, ctx)?;
+            let patch_path = pack_relative(patch, source_root)?;
             let patch_value = read_pack_yaml(&patch_path, ctx)?;
             let outcome = merge_yaml_into_file(&file_path, &patch_value)?;
             if outcome.leaves.iter().any(leaf_changed_disk) || !outcome.created_parents.is_empty() {
@@ -631,7 +688,7 @@ fn leaf_changed_disk(leaf: &JsonLeaf) -> bool {
 /// Expand `$VAR` placeholders in a string against the closed set of
 /// allowed variables, then return as a path. Refuses unknown variables
 /// and `..` traversal.
-fn expand_to_path(template: &str, ctx: &WiringContext) -> Result<PathBuf> {
+pub(crate) fn expand_to_path(template: &str, ctx: &WiringContext) -> Result<PathBuf> {
     let expanded = expand_vars(template, ctx)?;
     let path = PathBuf::from(&expanded);
     if path
@@ -647,7 +704,7 @@ fn expand_to_path(template: &str, ctx: &WiringContext) -> Result<PathBuf> {
 
 /// Resolve a pack-relative path safely (no escape via `..`, no
 /// absolute paths).
-fn pack_relative(rel: &str, ctx: &WiringContext) -> Result<PathBuf> {
+fn pack_relative(rel: &str, root: &Path) -> Result<PathBuf> {
     let p = Path::new(rel);
     if p.is_absolute() {
         return Err(NonoError::PackageInstall(format!(
@@ -661,7 +718,7 @@ fn pack_relative(rel: &str, ctx: &WiringContext) -> Result<PathBuf> {
             "wiring source contains '..': '{rel}'"
         )));
     }
-    Ok(ctx.pack_dir.join(p))
+    Ok(root.join(p))
 }
 
 fn expand_vars(template: &str, ctx: &WiringContext) -> Result<String> {

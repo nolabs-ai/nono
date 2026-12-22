@@ -109,6 +109,7 @@ fn dispatch_command(
         Commands::Pull(args) => run_command_with_update(update_handle, silent, || {
             package_cmd::run_pull(args, PullReason::Explicit)
         }),
+        Commands::Pack(args) => crate::direct_pack::run(args),
         Commands::Remove(args) => {
             run_command_with_update(update_handle, silent, || package_cmd::run_remove(args))
         }

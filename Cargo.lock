@@ -1671,6 +1671,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
+name = "filetime"
+version = "0.2.30"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1255e7a9f1902190d4c10a75f2f7f495d3d3ce13e9ba26e6c48683a0f4dbed7"
+dependencies = [
+ "cfg-if",
+ "libc",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2802,6 +2812,7 @@ dependencies = [
  "core-foundation",
  "core-foundation-sys",
  "dirs",
+ "flate2",
  "futures-util",
  "globset",
  "ignore",
@@ -2817,6 +2828,7 @@ dependencies = [
  "nono-test-support",
  "proptest",
  "rand",
+ "rcgen",
  "regex",
  "rustls",
  "rustls-native-certs",
@@ -2831,6 +2843,7 @@ dependencies = [
  "sigstore-sign",
  "similar",
  "socket2",
+ "tar",
  "tempfile",
  "tokio",
  "tokio-tungstenite",
@@ -4545,6 +4558,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "tar"
+version = "0.4.47"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "371538b942cd836601a670383ddda29bd103594ebfeec5b0aa66e3de8365287c"
+dependencies = [
+ "filetime",
+ "libc",
 ]
 
 [[package]]

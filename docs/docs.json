@@ -59,7 +59,8 @@
         "group": "Packaging",
         "pages": [
           "cli/features/managing-packs",
-          "cli/features/package-publishing"
+          "cli/features/package-publishing",
+          "cli/features/direct-packs"
         ]
       },
       {

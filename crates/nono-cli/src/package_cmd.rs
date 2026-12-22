@@ -18,12 +18,18 @@ use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 pub fn run_pull(args: PullArgs, reason: PullReason) -> Result<()> {
+    if args.direct.from.is_some() {
+        return crate::direct_pack::pull(args.direct);
+    }
     if args.fetch_only && args.init {
         return Err(NonoError::PackageInstall(
             "--fetch-only cannot be combined with --init".into(),
         ));
     }
-    let package_ref = package::parse_package_ref(&args.package_ref)?;
+    let package_ref =
+        package::parse_package_ref(args.package_ref.as_deref().ok_or_else(|| {
+            NonoError::PackageInstall("expected a registry pack reference or --from".into())
+        })?)?;
     let registry_url = resolve_registry_url(args.registry.as_deref());
     let client = RegistryClient::new(registry_url.clone());
 
@@ -139,6 +145,14 @@ pub fn run_pull(args: PullArgs, reason: PullReason) -> Result<()> {
 }
 
 pub fn run_remove(args: RemoveArgs) -> Result<()> {
+    if crate::direct_pack::is_selector(&args.package_ref) {
+        if args.force {
+            return Err(NonoError::PackageInstall(
+                "--force only applies to registry packs".into(),
+            ));
+        }
+        return crate::direct_pack::remove(&args.package_ref);
+    }
     let package_ref = package::parse_package_ref(&args.package_ref)?;
 
     let lockfile = package::read_lockfile()?;
@@ -244,6 +258,18 @@ fn is_dir_empty(path: &Path) -> bool {
 }
 
 pub fn run_update(args: UpdateArgs) -> Result<()> {
+    if let Some(selector) = args
+        .package_ref
+        .as_deref()
+        .filter(|name| crate::direct_pack::is_selector(name))
+    {
+        if args.force {
+            return Err(NonoError::PackageInstall(
+                "use nono unpin before updating a pinned direct pack".into(),
+            ));
+        }
+        return crate::direct_pack::update(selector, args.dry_run);
+    }
     let lockfile = package::read_lockfile()?;
 
     if lockfile.packages.is_empty() {
@@ -346,7 +372,8 @@ pub fn run_update(args: UpdateArgs) -> Result<()> {
                     eprintln!("  updating {key} {} → {latest}", pkg.version);
                     match run_pull(
                         PullArgs {
-                            package_ref: key.clone(),
+                            package_ref: Some(key.clone()),
+                            direct: Default::default(),
                             registry: args.registry.clone(),
                             force: args.force,
                             init: false,
@@ -419,15 +446,29 @@ pub fn run_list(args: ListArgs) -> Result<()> {
     let lockfile = package::read_lockfile()?;
 
     if args.installed {
+        let direct = crate::direct_pack::list()?;
         if args.json {
-            let json = serde_json::to_string_pretty(&lockfile).map_err(|e| {
-                NonoError::ConfigParse(format!("failed to serialize lockfile: {e}"))
-            })?;
-            println!("{json}");
+            #[derive(serde::Serialize)]
+            struct Installed<'a> {
+                #[serde(flatten)]
+                registry: &'a package::Lockfile,
+                #[serde(skip_serializing_if = "Vec::is_empty")]
+                direct_packs: Vec<crate::direct_pack::InstalledPack>,
+            }
+            let installed = Installed {
+                registry: &lockfile,
+                direct_packs: direct,
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&installed).map_err(|error| {
+                    NonoError::ConfigParse(format!("failed to serialize installed packs: {error}"))
+                })?
+            );
             return Ok(());
         }
 
-        if lockfile.packages.is_empty() {
+        if lockfile.packages.is_empty() && direct.is_empty() {
             println!("No installed nono packs.");
             return Ok(());
         }
@@ -435,6 +476,15 @@ pub fn run_list(args: ListArgs) -> Result<()> {
         for (name, pkg) in lockfile.packages {
             let installed_at = format_timestamp(&pkg.installed_at);
             println!("{name}\t{}\t{installed_at}", pkg.version);
+        }
+        for pack in direct {
+            println!(
+                "{}\t{}\t{}\t{:?}",
+                pack.selector,
+                pack.version.as_deref().unwrap_or(&pack.digest),
+                pack.publisher,
+                pack.source
+            );
         }
         return Ok(());
     }
@@ -445,6 +495,9 @@ pub fn run_list(args: ListArgs) -> Result<()> {
 }
 
 pub fn run_pin(args: PinArgs) -> Result<()> {
+    if crate::direct_pack::is_selector(&args.package_ref) {
+        return crate::direct_pack::pin(&args.package_ref, true);
+    }
     let package_ref = package::parse_package_ref(&args.package_ref)?;
     if package_ref.version.is_some() {
         return Err(NonoError::PackageInstall(
@@ -474,6 +527,9 @@ pub fn run_pin(args: PinArgs) -> Result<()> {
 }
 
 pub fn run_unpin(args: UnpinArgs) -> Result<()> {
+    if crate::direct_pack::is_selector(&args.package_ref) {
+        return crate::direct_pack::pin(&args.package_ref, false);
+    }
     let package_ref = package::parse_package_ref(&args.package_ref)?;
     if package_ref.version.is_some() {
         return Err(NonoError::PackageInstall(
@@ -755,7 +811,7 @@ fn load_manifest(downloads: &[DownloadedArtifact]) -> Result<PackageManifest> {
     })
 }
 
-fn validate_manifest(manifest: &PackageManifest) -> Result<()> {
+pub(crate) fn validate_manifest(manifest: &PackageManifest) -> Result<()> {
     if manifest.has_profile_artifact() && manifest.public_profile_artifact().is_none() {
         return Err(NonoError::PackageInstall(format!(
             "package '{}' has profile artifacts but no public profile named '{}'; \
@@ -938,7 +994,7 @@ fn write_supporting_artifacts(
 /// declared type. All artifacts land inside the pack store; the wiring
 /// interpreter (run after install) is responsible for any agent-facing
 /// placement (symlinks, JSON merges, TOML blocks).
-fn install_manifest_artifact(
+pub(crate) fn install_manifest_artifact(
     staging_root: &Path,
     artifact: &ArtifactEntry,
     source_path: &Path,
@@ -1193,7 +1249,7 @@ fn copy_path(source: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-fn ensure_executable(path: &Path) -> Result<()> {
+pub(crate) fn ensure_executable(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

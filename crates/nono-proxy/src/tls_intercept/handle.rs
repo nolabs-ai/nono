@@ -1409,6 +1409,19 @@ where
     } else {
         body
     };
+    let body = match reverse::transform_body_for_credential(
+        cred,
+        reverse::extract_header_value(&req.header_bytes, "content-type").as_deref(),
+        reverse::extract_header_value(&req.header_bytes, "content-encoding").as_deref(),
+        body,
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            warn!("tls_intercept: form_param body transform failed: {}", e);
+            reverse::send_error_generic(tls_stream, 400, "Bad Request").await?;
+            return Ok(());
+        }
+    };
 
     // --- Build upstream request bytes ---
     let upstream_authority = reverse::format_host_header(UpstreamScheme::Https, ctx.host, ctx.port);
@@ -2916,6 +2929,7 @@ mod tests {
             path_pattern: None,
             path_replacement: None,
             query_param_name: None,
+            form_param_name: None,
             proxy: None,
             env_var: None,
             phantom_format: None,
@@ -2950,6 +2964,7 @@ mod tests {
             path_pattern: None,
             path_replacement: None,
             query_param_name: None,
+            form_param_name: None,
             proxy: None,
             env_var: None,
             phantom_format: None,
@@ -3229,6 +3244,7 @@ mod tests {
                 path_pattern: None,
                 path_replacement: None,
                 query_param_name: None,
+                form_param_name: None,
                 proxy: None,
                 env_var: None,
                 phantom_format: None,
@@ -3290,6 +3306,7 @@ mod tests {
             path_pattern: None,
             path_replacement: None,
             query_param_name: None,
+            form_param_name: None,
             proxy: None,
             env_var: None,
             phantom_format: None,
@@ -3390,6 +3407,7 @@ mod tests {
             path_pattern: None,
             path_replacement: None,
             query_param_name: None,
+            form_param_name: None,
             proxy: None,
             env_var: None,
             phantom_format: None,

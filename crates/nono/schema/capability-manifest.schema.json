@@ -278,12 +278,16 @@
         "query_param_name": {
           "type": "string",
           "description": "Name of the query parameter to inject the credential into. Required when mode is 'query_param'."
+        },
+        "form_param_name": {
+          "type": "string",
+          "description": "Name of the application/x-www-form-urlencoded POST body field to inject the credential into. Required when mode is 'form_param'."
         }
       }
     },
     "InjectMode": {
       "type": "string",
-      "enum": ["header", "url_path", "query_param", "basic_auth"],
+      "enum": ["header", "url_path", "query_param", "basic_auth", "form_param"],
       "description": "Credential injection mode for the reverse proxy."
     },
     "Process": {

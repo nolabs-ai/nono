@@ -483,6 +483,7 @@ fn test_schema_custom_credential_def_matches_rust_model() {
             "path_pattern",
             "path_replacement",
             "query_param_name",
+            "form_param_name",
             "proxy",
             "env_var",
             "phantom_format",

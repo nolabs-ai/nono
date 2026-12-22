@@ -307,6 +307,12 @@ pub struct CustomCredentialDef {
     #[serde(default)]
     pub query_param_name: Option<String>,
 
+    // --- Form param mode fields ---
+    /// Name of the `application/x-www-form-urlencoded` body parameter to
+    /// add/replace with the credential. Only used when inject_mode is "form_param".
+    #[serde(default)]
+    pub form_param_name: Option<String>,
+
     /// Optional overrides for proxy-side phantom token handling.
     ///
     /// When set, these values control how the local proxy validates incoming
@@ -803,6 +809,9 @@ fn validate_custom_credential(name: &str, cred: &CustomCredentialDef) -> Result<
             InjectMode::QueryParam => {
                 validate_query_param_mode(name, cred)?;
             }
+            InjectMode::FormParam => {
+                validate_form_param_mode(name, cred)?;
+            }
             InjectMode::BasicAuth => {
                 // No additional required fields for basic_auth mode
                 // Credential value is expected to be "username:password" format
@@ -927,6 +936,35 @@ fn validate_proxy_override(name: &str, cred: &CustomCredentialDef) -> Result<()>
             {
                 return Err(NonoError::ProfileParse(format!(
                     "proxy.query_param_name '{}' for custom credential '{}' must contain only \
+                     alphanumeric characters, underscores, and hyphens",
+                    param_name, name
+                )));
+            }
+        }
+        InjectMode::FormParam => {
+            let param_name = proxy
+                .form_param_name
+                .as_deref()
+                .or(cred.form_param_name.as_deref())
+                .ok_or_else(|| {
+                    NonoError::ProfileParse(format!(
+                        "proxy.form_param_name is required for custom credential '{}' when effective inject_mode is 'form_param'",
+                        name
+                    ))
+                })?;
+
+            if param_name.is_empty() {
+                return Err(NonoError::ProfileParse(format!(
+                    "proxy.form_param_name for custom credential '{}' cannot be empty",
+                    name
+                )));
+            }
+            if !param_name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                return Err(NonoError::ProfileParse(format!(
+                    "proxy.form_param_name '{}' for custom credential '{}' must contain only \
                      alphanumeric characters, underscores, and hyphens",
                     param_name, name
                 )));
@@ -1229,6 +1267,35 @@ fn validate_query_param_mode(name: &str, cred: &CustomCredentialDef) -> Result<(
     Ok(())
 }
 
+/// Validate form body parameter injection mode fields.
+fn validate_form_param_mode(name: &str, cred: &CustomCredentialDef) -> Result<()> {
+    let param_name = cred.form_param_name.as_ref().ok_or_else(|| {
+        NonoError::ProfileParse(format!(
+            "form_param_name is required for custom credential '{}' with inject_mode 'form_param'",
+            name
+        ))
+    })?;
+
+    if param_name.is_empty() {
+        return Err(NonoError::ProfileParse(format!(
+            "form_param_name for custom credential '{}' cannot be empty",
+            name
+        )));
+    }
+    if !param_name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(NonoError::ProfileParse(format!(
+            "form_param_name '{}' for custom credential '{}' must contain only \
+             alphanumeric characters, underscores, and hyphens",
+            param_name, name
+        )));
+    }
+
+    Ok(())
+}
+
 /// Validate an upstream URL for security.
 ///
 /// HTTP is only allowed for loopback addresses:
@@ -1334,12 +1401,14 @@ fn custom_credential_from_manifest_entry(cred: &nono::manifest::Credential) -> C
         path_pattern,
         path_replacement,
         query_param_name,
+        form_param_name,
     ) = match &cred.inject {
         Some(inject) => {
             let inject_mode = match inject.mode {
                 nono::manifest::InjectMode::Header => InjectMode::Header,
                 nono::manifest::InjectMode::UrlPath => InjectMode::UrlPath,
                 nono::manifest::InjectMode::QueryParam => InjectMode::QueryParam,
+                nono::manifest::InjectMode::FormParam => InjectMode::FormParam,
                 nono::manifest::InjectMode::BasicAuth => InjectMode::BasicAuth,
             };
             (
@@ -1349,11 +1418,13 @@ fn custom_credential_from_manifest_entry(cred: &nono::manifest::Credential) -> C
                 inject.path_pattern.clone(),
                 inject.path_replacement.clone(),
                 inject.query_param_name.clone(),
+                inject.form_param_name.clone(),
             )
         }
         None => (
             InjectMode::Header,
             default_inject_header(),
+            None,
             None,
             None,
             None,
@@ -1381,6 +1452,7 @@ fn custom_credential_from_manifest_entry(cred: &nono::manifest::Credential) -> C
         path_pattern,
         path_replacement,
         query_param_name,
+        form_param_name,
         proxy: None,
         env_var: cred
             .env_var
@@ -6787,6 +6859,7 @@ mod tests {
             path_pattern: None,
             path_replacement: None,
             query_param_name: None,
+            form_param_name: None,
             proxy: None,
             env_var: None,
             phantom_format: None,
@@ -7146,6 +7219,7 @@ mod tests {
             path_pattern: None,
             path_replacement: None,
             query_param_name: None,
+            form_param_name: None,
             proxy: None,
             env_var: None,
             phantom_format: None,
@@ -7313,6 +7387,7 @@ mod tests {
             path_pattern: Some("/bot{}/".to_string()),
             path_replacement: None,
             query_param_name: None,
+            form_param_name: None,
             proxy: None,
             env_var: None,
             phantom_format: None,
@@ -7341,6 +7416,7 @@ mod tests {
             path_pattern: None, // Missing required field
             path_replacement: None,
             query_param_name: None,
+            form_param_name: None,
             proxy: None,
             env_var: None,
             phantom_format: None,
@@ -7371,6 +7447,7 @@ mod tests {
             path_pattern: Some("/bot/token/".to_string()), // No {} placeholder
             path_replacement: None,
             query_param_name: None,
+            form_param_name: None,
             proxy: None,
             env_var: None,
             phantom_format: None,
@@ -7401,6 +7478,7 @@ mod tests {
             path_pattern: Some("/bot{}/".to_string()),
             path_replacement: Some("/v2/bot{}/".to_string()),
             query_param_name: None,
+            form_param_name: None,
             proxy: None,
             env_var: None,
             phantom_format: None,
@@ -7429,6 +7507,7 @@ mod tests {
             path_pattern: Some("/bot{}/".to_string()),
             path_replacement: Some("/v2/bot/fixed/".to_string()), // No {} placeholder
             query_param_name: None,
+            form_param_name: None,
             proxy: None,
             env_var: None,
             phantom_format: None,
@@ -7459,6 +7538,7 @@ mod tests {
             path_pattern: None,
             path_replacement: None,
             query_param_name: Some("key".to_string()),
+            form_param_name: None,
             proxy: None,
             env_var: None,
             phantom_format: None,
@@ -7487,6 +7567,7 @@ mod tests {
             path_pattern: None,
             path_replacement: None,
             query_param_name: None, // Missing required field
+            form_param_name: None,
             proxy: None,
             env_var: None,
             phantom_format: None,
@@ -7517,6 +7598,7 @@ mod tests {
             path_pattern: None,
             path_replacement: None,
             query_param_name: Some("".to_string()), // Empty
+            form_param_name: None,
             proxy: None,
             env_var: None,
             phantom_format: None,
@@ -7535,6 +7617,45 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_form_param_mode_valid_and_invalid() {
+        let mut cred = CustomCredentialDef {
+            redeem_phantoms: Vec::new(),
+            upstream: "https://api.example.com".to_string(),
+            credential_key: Some("example_api_secret".to_string()),
+            auth: None,
+            inject_mode: InjectMode::FormParam,
+            inject_header: "Authorization".to_string(),
+            credential_format: None,
+            path_pattern: None,
+            path_replacement: None,
+            query_param_name: None,
+            form_param_name: Some("api_secret".to_string()),
+            proxy: None,
+            env_var: Some("EXAMPLE_API_SECRET".to_string()),
+            phantom_format: None,
+            endpoint_rules: vec![],
+            endpoint_policy: None,
+            tls_ca: None,
+            tls_client_cert: None,
+            tls_client_key: None,
+            aws_auth: None,
+            spiffe: None,
+            rate_limit: None,
+        };
+        assert!(validate_custom_credential("example_api", &cred).is_ok());
+
+        cred.form_param_name = None;
+        let err = validate_custom_credential("example_api", &cred)
+            .expect_err("missing form_param_name should be rejected");
+        assert!(err.to_string().contains("form_param_name is required"));
+
+        cred.form_param_name = Some("bad name!".to_string());
+        let err = validate_custom_credential("example_api", &cred)
+            .expect_err("invalid form_param_name should be rejected");
+        assert!(err.to_string().contains("must contain only"));
+    }
+
+    #[test]
     fn test_validate_basic_auth_mode_valid() {
         let cred = CustomCredentialDef {
             redeem_phantoms: Vec::new(),
@@ -7547,6 +7668,7 @@ mod tests {
             path_pattern: None,
             path_replacement: None,
             query_param_name: None,
+            form_param_name: None,
             proxy: None,
             env_var: None,
             phantom_format: None,
@@ -7574,6 +7696,7 @@ mod tests {
             path_pattern: None,
             path_replacement: None,
             query_param_name: None,
+            form_param_name: None,
         });
 
         let result = validate_custom_credential("test", &cred);
@@ -7595,6 +7718,7 @@ mod tests {
             path_pattern: None,
             path_replacement: None,
             query_param_name: None,
+            form_param_name: None,
         });
 
         assert!(validate_custom_credential("test", &cred).is_ok());
@@ -7611,6 +7735,7 @@ mod tests {
             path_pattern: None,
             path_replacement: None,
             query_param_name: None,
+            form_param_name: None,
         });
 
         assert!(validate_custom_credential("test", &cred).is_ok());
@@ -7756,6 +7881,7 @@ mod tests {
             path_pattern: None,
             path_replacement: None,
             query_param_name: None,
+            form_param_name: None,
             proxy: None,
             env_var: None,
             phantom_format: None,
@@ -8786,6 +8912,7 @@ mod tests {
                 path_pattern: None,
                 path_replacement: None,
                 query_param_name: None,
+                form_param_name: None,
                 proxy: None,
                 env_var: None,
                 phantom_format: None,
@@ -8814,6 +8941,7 @@ mod tests {
                 path_pattern: None,
                 path_replacement: None,
                 query_param_name: None,
+                form_param_name: None,
                 proxy: None,
                 env_var: None,
                 phantom_format: None,
@@ -8979,6 +9107,7 @@ mod tests {
                 path_pattern: None,
                 path_replacement: None,
                 query_param_name: None,
+                form_param_name: None,
                 proxy: None,
                 env_var: None,
                 phantom_format: None,
@@ -9007,6 +9136,7 @@ mod tests {
                 path_pattern: None,
                 path_replacement: None,
                 query_param_name: None,
+                form_param_name: None,
                 proxy: None,
                 env_var: None,
                 phantom_format: None,
@@ -11541,6 +11671,7 @@ mod tests {
             path_pattern: None,
             path_replacement: None,
             query_param_name: None,
+            form_param_name: None,
             proxy: None,
             endpoint_rules: vec![],
             env_var: Some("EXAMPLE_API_KEY".to_string()),
@@ -11572,6 +11703,7 @@ mod tests {
             path_pattern: None,
             path_replacement: None,
             query_param_name: None,
+            form_param_name: None,
             proxy: None,
             endpoint_rules: vec![],
             env_var: None,
@@ -11606,6 +11738,7 @@ mod tests {
             path_pattern: None,
             path_replacement: None,
             query_param_name: None,
+            form_param_name: None,
             proxy: None,
             endpoint_rules: vec![],
             env_var: Some("EXAMPLE_API_KEY".to_string()),
@@ -11640,6 +11773,7 @@ mod tests {
             path_pattern: None,
             path_replacement: None,
             query_param_name: None,
+            form_param_name: None,
             proxy: None,
             endpoint_rules: vec![],
             env_var: Some("EXAMPLE_API_KEY".to_string()),
@@ -11706,6 +11840,7 @@ mod tests {
             path_pattern: None,
             path_replacement: None,
             query_param_name: None,
+            form_param_name: None,
             proxy: None,
             endpoint_rules: vec![],
             env_var: None,
@@ -12220,6 +12355,7 @@ mod tests {
             path_pattern: None,
             path_replacement: None,
             query_param_name: None,
+            form_param_name: None,
             proxy: None,
             endpoint_rules: vec![],
             env_var: None,
@@ -13033,6 +13169,7 @@ mod tests {
             path_pattern: None,
             path_replacement: None,
             query_param_name: None,
+            form_param_name: None,
             proxy: None,
             env_var: None,
             phantom_format: None,

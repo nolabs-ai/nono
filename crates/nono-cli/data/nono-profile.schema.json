@@ -1209,6 +1209,13 @@
           ],
           "description": "Name of the query parameter to add or replace with the credential. Required when inject_mode is \"query_param\"."
         },
+        "form_param_name": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "null" }
+          ],
+          "description": "Name of the application/x-www-form-urlencoded body parameter to add or replace with the credential. Required when inject_mode is \"form_param\"."
+        },
         "proxy": {
           "oneOf": [
             { "$ref": "#/$defs/ProxyInjectConfig" },
@@ -1326,7 +1333,7 @@
     },
     "InjectMode": {
       "type": "string",
-      "enum": ["header", "url_path", "query_param", "basic_auth"],
+      "enum": ["header", "url_path", "query_param", "form_param", "basic_auth"],
       "description": "Credential injection mode for the reverse proxy.",
       "default": "header"
     },
@@ -1376,6 +1383,13 @@
             { "type": "null" }
           ],
           "description": "Override query parameter name for proxy-side query_param mode. Falls back to parent query_param_name when omitted."
+        },
+        "form_param_name": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "null" }
+          ],
+          "description": "Override form parameter name for proxy-side form_param mode. Falls back to parent form_param_name when omitted."
         }
       }
     },

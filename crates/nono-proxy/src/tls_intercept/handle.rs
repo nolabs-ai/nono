@@ -14,7 +14,7 @@
 use crate::audit;
 use crate::aws::endpoints::SigningRegion;
 use crate::capture::CredentialCaptureBackend;
-use crate::config::EndpointPolicyOutcome;
+use crate::config::{DEFAULT_MAX_REQUEST_BODY_BYTES, EndpointPolicyOutcome};
 use crate::credential::CredentialStore;
 use crate::error::{ProxyError, Result};
 use crate::filter::ProxyFilter;
@@ -284,14 +284,23 @@ struct ParsedRequest {
 }
 
 /// Return the pre-read body if present, otherwise read it from the stream.
-async fn take_or_read_body<S>(stream: &mut S, req: &ParsedRequest) -> Result<Option<Vec<u8>>>
+/// `selected_route_limit` includes the default cap when a route was selected.
+async fn take_or_read_body<S>(
+    stream: &mut S,
+    req: &mut ParsedRequest,
+    selected_route_limit: Option<usize>,
+) -> Result<Option<Vec<u8>>>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    match &req.body {
-        Some(body) => Ok(Some(body.clone())),
-        None => reverse::read_request_body(stream, &req.header_bytes, &req.buffered).await,
+    if let Some(body) = req.body.take() {
+        return Ok(Some(body));
     }
+    let limit = selected_route_limit.unwrap_or(DEFAULT_MAX_REQUEST_BODY_BYTES);
+    if selected_route_limit.is_some() && !handle_expect_continue(stream, req, limit).await? {
+        return Ok(None);
+    }
+    reverse::read_request_body(stream, &req.header_bytes, &req.buffered, limit).await
 }
 
 /// Append the re-framed `Content-Length` line for a serialized intercept
@@ -314,47 +323,31 @@ fn push_content_length(request: &mut String, original_headers: &[u8], body: &[u8
     }
 }
 
-/// Answer `Expect: 100-continue` ourselves and drop the header, since the
-/// proxy consumes the body and re-frames the upstream request. Any other
-/// expectation is refused with 417. Returns `false` once the response was sent.
-async fn handle_expect_continue<S>(stream: &mut S, req: &mut ParsedRequest) -> Result<bool>
+/// Apply the shared buffered-request expectation handling to the parsed request.
+async fn handle_expect_continue<S>(
+    stream: &mut S,
+    req: &mut ParsedRequest,
+    max_request_body_bytes: usize,
+) -> Result<bool>
 where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    S: tokio::io::AsyncWrite + Unpin,
 {
-    let Ok(text) = std::str::from_utf8(&req.header_bytes) else {
-        return Ok(true);
-    };
-    let mut expects = Vec::new();
-    let mut kept = String::with_capacity(text.len());
-    for line in text.split_inclusive('\n') {
-        match line.split_once(':') {
-            Some((name, value)) if name.trim().eq_ignore_ascii_case("expect") => {
-                expects.push(value.trim().to_ascii_lowercase());
-            }
-            _ => kept.push_str(line),
-        }
-    }
-    if expects.is_empty() {
-        return Ok(true);
-    }
-    if expects.iter().any(|v| v != "100-continue") {
-        reverse::send_error_generic(stream, 417, "Expectation Failed").await?;
-        return Ok(false);
-    }
-    // Refuse an oversized upload before inviting it.
-    if reverse::extract_content_length(&req.header_bytes)
-        .is_some_and(|len| len > reverse::MAX_REQUEST_BODY)
+    match reverse::handle_expect_continue(
+        stream,
+        &req.version,
+        &req.header_bytes,
+        &req.buffered,
+        max_request_body_bytes,
+    )
+    .await?
     {
-        reverse::send_error_generic(stream, 413, "Payload Too Large").await?;
-        return Ok(false);
+        Some(std::borrow::Cow::Borrowed(_)) => Ok(true),
+        Some(std::borrow::Cow::Owned(headers)) => {
+            req.header_bytes = headers;
+            Ok(true)
+        }
+        None => Ok(false),
     }
-    // Nothing to wait for when the client already sent (part of) the body.
-    if req.buffered.is_empty() {
-        stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
-        stream.flush().await?;
-    }
-    req.header_bytes = kept.into_bytes();
-    Ok(true)
 }
 
 /// Denial reason for a wildcard-region AWS route whose host yields no valid
@@ -1101,7 +1094,7 @@ where
     let mut aws_headers: Option<Vec<(String, String)>> = None;
     let mut resolved_operation: Option<crate::aws::operation::ResolvedOperation> = None;
     if has_aws_route {
-        if !handle_expect_continue(tls_stream, &mut req).await? {
+        if !handle_expect_continue(tls_stream, &mut req, DEFAULT_MAX_REQUEST_BODY_BYTES).await? {
             return Ok(());
         }
         let strict_ok = super::http1::parse_header_fields(&req.header_bytes).is_ok();
@@ -1109,8 +1102,13 @@ where
         let agent_headers = reverse::filter_headers(&req.header_bytes, "");
         let mut headers = agent_headers.clone();
         headers.retain(|(name, _)| !crate::aws::sign::is_aws_auth_header(name));
-        let Some(body) =
-            reverse::read_request_body(tls_stream, &req.header_bytes, &req.buffered).await?
+        let Some(body) = reverse::read_request_body(
+            tls_stream,
+            &req.header_bytes,
+            &req.buffered,
+            DEFAULT_MAX_REQUEST_BODY_BYTES,
+        )
+        .await?
         else {
             return Ok(());
         };
@@ -1206,6 +1204,12 @@ where
     };
     let service = selected.map(|selected| selected.id);
     let route = selected.map(|selected| selected.route);
+    if let Some(limit) = route.and_then(|r| r.max_request_body_bytes)
+        && req.body.as_ref().is_some_and(|body| body.len() > limit)
+    {
+        reverse::send_request_body_too_large(tls_stream, limit).await?;
+        return Ok(());
+    }
 
     if is_websocket_upgrade
         && (route.is_some_and(|rt| rt.has_spiffe_source())
@@ -1234,7 +1238,7 @@ where
     if route.is_some_and(|rt| rt.has_spiffe_source())
         && let (Some(svc), Some(rt)) = (service, route)
     {
-        return handle_spiffe_intercept_request(tls_stream, ctx, &req, svc, rt, &method, &path)
+        return handle_spiffe_intercept_request(tls_stream, ctx, &mut req, svc, rt, &method, &path)
             .await;
     }
 
@@ -1309,7 +1313,7 @@ where
     if let Some(endpoint) =
         oauth_endpoint.filter(|endpoint| ctx.oauth_capture_store.has_command_store(endpoint))
     {
-        let Some(body) = take_or_read_body(tls_stream, &req).await? else {
+        let Some(body) = take_or_read_body(tls_stream, &mut req, None).await? else {
             return Ok(());
         };
         let content_type = reverse::filter_headers(&req.header_bytes, "")
@@ -1391,18 +1395,19 @@ where
         None
     };
 
-    // --- Read body (Content-Length only; chunked is rare in API requests
-    // and matches the existing reverse-proxy contract). ---
+    // Read the body before filtering headers so a handled Expect header
+    // is not forwarded upstream.
+    let selected_route_limit = route.map(crate::route::LoadedRoute::request_body_limit);
+    let body = match take_or_read_body(tls_stream, &mut req, selected_route_limit).await? {
+        Some(b) => b,
+        None => return Ok(()),
+    };
     let strip_header = cred.map(|c| c.proxy_header_name.as_str()).unwrap_or("");
     let mut filtered_headers = reverse::filter_headers(&req.header_bytes, strip_header);
     if is_oauth_capture_host {
         filtered_headers.retain(|(name, _)| !name.eq_ignore_ascii_case("accept-encoding"));
         filtered_headers.push(("Accept-Encoding".to_string(), "identity".to_string()));
     }
-    let body = match take_or_read_body(tls_stream, &req).await? {
-        Some(b) => b,
-        None => return Ok(()),
-    };
     let body = if let Some(endpoint) = oauth_endpoint {
         ctx.oauth_capture_store
             .rewrite_request_body(endpoint, &body)?
@@ -1612,7 +1617,7 @@ where
 async fn handle_spiffe_intercept_request<S>(
     tls_stream: &mut S,
     ctx: &InterceptCtx<'_>,
-    req: &ParsedRequest,
+    req: &mut ParsedRequest,
     service: &str,
     route: &crate::route::LoadedRoute,
     method: &str,
@@ -1715,12 +1720,12 @@ where
     let inject_value = Some(credential_format.replace("{}", token.as_str()));
     let tls_connector_owned: Option<tokio_rustls::TlsConnector> = None;
 
-    let strip_header = inject_header.as_deref().unwrap_or("");
-    let filtered_headers = reverse::filter_headers(&req.header_bytes, strip_header);
-    let body = match take_or_read_body(tls_stream, req).await? {
+    let body = match take_or_read_body(tls_stream, req, Some(route.request_body_limit())).await? {
         Some(b) => b,
         None => return Ok(()),
     };
+    let strip_header = inject_header.as_deref().unwrap_or("");
+    let filtered_headers = reverse::filter_headers(&req.header_bytes, strip_header);
 
     let upstream_authority = reverse::format_host_header(UpstreamScheme::Https, ctx.host, ctx.port);
     let mut request = Zeroizing::new(format!(
@@ -2932,6 +2937,7 @@ mod tests {
             spiffe: None,
             upgrades: vec![],
             rate_limit: None,
+            max_request_body_bytes: None,
         }
     }
 
@@ -2966,6 +2972,7 @@ mod tests {
             spiffe: None,
             upgrades: vec![],
             rate_limit: None,
+            max_request_body_bytes: None,
         }
     }
 
@@ -3245,6 +3252,7 @@ mod tests {
                 spiffe: None,
                 upgrades: vec![],
                 rate_limit: None,
+                max_request_body_bytes: None,
             }
         }
 
@@ -3312,6 +3320,7 @@ mod tests {
                 burst: 1,
                 max_delay_secs: 0,
             }),
+            max_request_body_bytes: None,
             redeem_phantoms: vec![],
         };
 
@@ -3415,6 +3424,7 @@ mod tests {
             }),
             spiffe: None,
             rate_limit: None,
+            max_request_body_bytes: None,
         }
     }
 
@@ -3823,8 +3833,10 @@ mod tests {
     #[tokio::test]
     async fn take_or_read_body_prefers_pre_read_body() {
         let (_client, mut server) = tokio::io::duplex(64);
-        let req = parsed(b"Content-Length: 5\r\n\r\n", b"", Some(b"hello"));
-        let body = take_or_read_body(&mut server, &req).await.unwrap();
+        let mut req = parsed(b"Content-Length: 5\r\n\r\n", b"", Some(b"hello"));
+        let body = take_or_read_body(&mut server, &mut req, None)
+            .await
+            .unwrap();
         assert_eq!(body.as_deref(), Some(b"hello".as_slice()));
     }
 
@@ -3832,8 +3844,10 @@ mod tests {
     async fn take_or_read_body_reads_stream_when_not_pre_read() {
         let (mut client, mut server) = tokio::io::duplex(64);
         client.write_all(b"world").await.unwrap();
-        let req = parsed(b"Content-Length: 5\r\n\r\n", b"", None);
-        let body = take_or_read_body(&mut server, &req).await.unwrap();
+        let mut req = parsed(b"Content-Length: 5\r\n\r\n", b"", None);
+        let body = take_or_read_body(&mut server, &mut req, None)
+            .await
+            .unwrap();
         assert_eq!(body.as_deref(), Some(b"world".as_slice()));
     }
 
@@ -3876,7 +3890,11 @@ mod tests {
             b"",
             None,
         );
-        assert!(handle_expect_continue(&mut server, &mut req).await.unwrap());
+        assert!(
+            handle_expect_continue(&mut server, &mut req, DEFAULT_MAX_REQUEST_BODY_BYTES)
+                .await
+                .unwrap()
+        );
         drop(server);
         let mut out = Vec::new();
         client.read_to_end(&mut out).await.unwrap();
@@ -3887,10 +3905,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn expect_continue_is_ignored_on_http_1_0() {
+        let (mut client, mut server) = tokio::io::duplex(256);
+        let mut req = parsed(
+            b"Expect: 100-continue\r\nContent-Length: 2\r\n\r\n",
+            b"",
+            None,
+        );
+        req.version = "HTTP/1.0".to_string();
+
+        assert!(
+            handle_expect_continue(&mut server, &mut req, DEFAULT_MAX_REQUEST_BODY_BYTES)
+                .await
+                .unwrap()
+        );
+        drop(server);
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        assert!(response.is_empty());
+        assert_eq!(req.header_bytes, b"Content-Length: 2\r\n\r\n");
+    }
+
+    #[tokio::test]
+    async fn expect_continue_accepts_combined_field_values() {
+        let (mut client, mut server) = tokio::io::duplex(256);
+        let mut req = parsed(
+            b"Expect: 100-Continue, , 100-continue\r\nContent-Length: 2\r\n\r\n",
+            b"",
+            None,
+        );
+
+        assert!(
+            handle_expect_continue(&mut server, &mut req, DEFAULT_MAX_REQUEST_BODY_BYTES)
+                .await
+                .unwrap()
+        );
+        drop(server);
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        assert_eq!(response, b"HTTP/1.1 100 Continue\r\n\r\n");
+        assert_eq!(req.header_bytes, b"Content-Length: 2\r\n\r\n");
+    }
+
+    #[tokio::test]
     async fn expect_continue_skips_100_when_body_already_buffered() {
         let (mut client, mut server) = tokio::io::duplex(256);
         let mut req = parsed(b"Expect: 100-continue\r\n\r\n", b"ab", None);
-        assert!(handle_expect_continue(&mut server, &mut req).await.unwrap());
+        assert!(
+            handle_expect_continue(&mut server, &mut req, DEFAULT_MAX_REQUEST_BODY_BYTES)
+                .await
+                .unwrap()
+        );
         drop(server);
         let mut out = Vec::new();
         client.read_to_end(&mut out).await.unwrap();
@@ -3904,36 +3969,60 @@ mod tests {
 
     #[tokio::test]
     async fn unsupported_expectation_gets_417() {
-        let (mut client, mut server) = tokio::io::duplex(512);
-        let mut req = parsed(b"Expect: something-else\r\n\r\n", b"", None);
-        assert!(!handle_expect_continue(&mut server, &mut req).await.unwrap());
-        drop(server);
-        let mut out = Vec::new();
-        client.read_to_end(&mut out).await.unwrap();
-        assert!(out.starts_with(b"HTTP/1.1 417"));
+        for header in [
+            "Expect: something-else\r\n\r\n",
+            "Expect: 100-continue, something-else\r\n\r\n",
+        ] {
+            let (mut client, mut server) = tokio::io::duplex(512);
+            let mut req = parsed(header.as_bytes(), b"", None);
+            assert!(
+                !handle_expect_continue(&mut server, &mut req, DEFAULT_MAX_REQUEST_BODY_BYTES)
+                    .await
+                    .unwrap()
+            );
+            drop(server);
+            let mut out = Vec::new();
+            client.read_to_end(&mut out).await.unwrap();
+            assert!(out.starts_with(b"HTTP/1.1 417"));
+        }
     }
 
     #[tokio::test]
-    async fn expect_continue_with_oversized_length_gets_413_without_100() {
-        let (mut client, mut server) = tokio::io::duplex(512);
-        let mut req = parsed(
-            b"Expect: 100-continue\r\nContent-Length: 99999999999\r\n\r\n",
-            b"",
-            None,
-        );
-        assert!(!handle_expect_continue(&mut server, &mut req).await.unwrap());
-        drop(server);
-        let mut out = Vec::new();
-        client.read_to_end(&mut out).await.unwrap();
-        assert!(out.starts_with(b"HTTP/1.1 413"));
-        assert!(!String::from_utf8_lossy(&out).contains("100 Continue"));
+    async fn expect_continue_rejects_invalid_or_oversized_lengths_before_100() {
+        for (length, status) in [
+            (
+                (DEFAULT_MAX_REQUEST_BODY_BYTES + 1).to_string(),
+                b"HTTP/1.1 413",
+            ),
+            (format!("{}0", usize::MAX), b"HTTP/1.1 413"),
+            ("invalid".to_string(), b"HTTP/1.1 400"),
+        ] {
+            let (mut client, mut server) = tokio::io::duplex(512);
+            let headers = format!("Expect: 100-continue\r\nContent-Length: {length}\r\n\r\n");
+            let mut req = parsed(headers.as_bytes(), b"", None);
+            assert!(
+                !handle_expect_continue(&mut server, &mut req, DEFAULT_MAX_REQUEST_BODY_BYTES)
+                    .await
+                    .unwrap(),
+                "accepted non-usable Content-Length {length}"
+            );
+            drop(server);
+            let mut out = Vec::new();
+            client.read_to_end(&mut out).await.unwrap();
+            assert!(out.starts_with(status), "{out:?}");
+            assert!(!String::from_utf8_lossy(&out).contains("100 Continue"));
+        }
     }
 
     #[tokio::test]
     async fn no_expect_header_is_a_no_op() {
         let (mut client, mut server) = tokio::io::duplex(64);
         let mut req = parsed(b"Host: x\r\n\r\n", b"", None);
-        assert!(handle_expect_continue(&mut server, &mut req).await.unwrap());
+        assert!(
+            handle_expect_continue(&mut server, &mut req, DEFAULT_MAX_REQUEST_BODY_BYTES)
+                .await
+                .unwrap()
+        );
         assert_eq!(req.header_bytes, b"Host: x\r\n\r\n");
         drop(server);
         let mut out = Vec::new();
@@ -5617,6 +5706,129 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn intercepted_git_upload_uses_the_selected_routes_body_limit() {
+        assert_intercepted_git_upload(false).await;
+    }
+
+    #[tokio::test]
+    async fn intercepted_git_upload_with_default_limit_answers_100_continue() {
+        assert_intercepted_git_upload(true).await;
+    }
+
+    async fn assert_intercepted_git_upload(use_default_limit: bool) {
+        use tokio::io::AsyncReadExt;
+
+        let ca = Arc::new(crate::tls_intercept::ca::EphemeralCa::generate().unwrap());
+        let (port, mut upstream_rx) = spawn_mock_https_upstream(&ca, r#"{"ok":true}"#).await;
+        let connector = https_connector_trusting(ca.cert_pem());
+        let filter = ProxyFilter::allow_all();
+        let session_token = Zeroizing::new("session-tok".to_string());
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("secret");
+        std::fs::write(&secret, "test-git-token").unwrap();
+
+        let configured_limit = DEFAULT_MAX_REQUEST_BODY_BYTES + 1;
+        let git_route = |prefix: &str, path: &str, limit| crate::config::RouteConfig {
+            prefix: prefix.to_string(),
+            upstream: format!("https://localhost:{port}"),
+            credential_key: Some(format!("file://{}", secret.display())),
+            env_var: Some(format!("{}_TOKEN", prefix.to_ascii_uppercase())),
+            inject_header: "Authorization".to_string(),
+            endpoint_rules: vec![crate::config::EndpointRule {
+                method: "POST".to_string(),
+                path: path.into(),
+            }],
+            max_request_body_bytes: limit,
+            ..Default::default()
+        };
+        let configured_path = "/configured/repo/git-receive-pack";
+        let default_path = "/default/repo/git-receive-pack";
+        let routes = [
+            git_route("configured", configured_path, Some(configured_limit)),
+            git_route("default", default_path, None),
+        ];
+        let ctx = InterceptCtx {
+            route_store: Arc::new(RouteStore::load(&routes).await.unwrap()),
+            credential_store: Arc::new(
+                CredentialStore::load_with_diagnostics(&routes, &connector, None)
+                    .await
+                    .unwrap()
+                    .store,
+            ),
+            ..oauth_intercept_ctx(
+                ca,
+                &connector,
+                &filter,
+                &session_token,
+                Arc::new(OAuthCaptureStore::load(&[]).unwrap()),
+                port,
+            )
+        };
+        let headers = |path: &str, length, expect: &str| {
+            format!(
+                "POST {path} HTTP/1.1\r\nHost: localhost:{port}\r\nAuthorization: Bearer client-placeholder\r\nContent-Type: application/x-git-receive-pack-request\r\nContent-Length: {length}\r\n{expect}\r\n"
+            )
+        };
+        let expect = "Expect: 100-continue\r\n";
+        let wait = std::time::Duration::from_secs(20);
+
+        let (upload_path, body_len) = if use_default_limit {
+            (default_path, 3)
+        } else {
+            for request in [
+                headers(default_path, configured_limit, expect),
+                headers(configured_path, configured_limit + 1, expect),
+            ] {
+                let response =
+                    tokio::time::timeout(wait, drive_token_endpoint_request(&ctx, request))
+                        .await
+                        .unwrap();
+                assert!(response.starts_with("HTTP/1.1 413"), "{response:?}");
+            }
+            assert!(matches!(
+                upstream_rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+            (configured_path, configured_limit)
+        };
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let exchange = async {
+            let proxy = async {
+                handle_inner_request(&mut server, &ctx).await.unwrap();
+                drop(server);
+            };
+            let upload = async {
+                client
+                    .write_all(headers(upload_path, body_len, expect).as_bytes())
+                    .await
+                    .unwrap();
+                const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+                let mut response_head = [0; CONTINUE.len()];
+                client.read_exact(&mut response_head).await.unwrap();
+                assert_eq!(response_head, CONTINUE);
+                client.write_all(&vec![b'x'; body_len]).await.unwrap();
+                let mut response = String::new();
+                client.read_to_string(&mut response).await.unwrap();
+                assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+            };
+            tokio::join!(proxy, upload);
+        };
+        tokio::time::timeout(wait, exchange).await.unwrap();
+
+        let upstream = tokio::time::timeout(wait, upstream_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let (head, body) = upstream.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with(&format!("POST {upload_path} HTTP/1.1\r\n")));
+        assert!(head.contains("\r\nAuthorization: Bearer test-git-token\r\n"));
+        assert!(!head.contains("client-placeholder"));
+        assert!(!head.contains("Expect:"));
+        assert_eq!(body.len(), body_len);
+        assert!(body.bytes().all(|byte| byte == b'x'));
     }
 
     #[tokio::test]

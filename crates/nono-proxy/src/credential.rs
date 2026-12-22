@@ -1135,6 +1135,7 @@ mod tests {
             spiffe: None,
             upgrades: vec![],
             rate_limit: None,
+            max_request_body_bytes: None,
         }
     }
 
@@ -1165,6 +1166,7 @@ mod tests {
             spiffe: None,
             upgrades: vec![],
             rate_limit: None,
+            max_request_body_bytes: None,
         }];
         let outcome = CredentialStore::load_with_diagnostics(&routes, &tls, None)
             .await
@@ -1331,6 +1333,7 @@ mod tests {
             spiffe: None,
             upgrades: vec![],
             rate_limit: None,
+            max_request_body_bytes: None,
         }];
         let outcome = CredentialStore::load_with_diagnostics(&routes, &tls, None).await;
         assert!(outcome.is_ok());
@@ -1377,6 +1380,7 @@ mod tests {
             spiffe: None,
             upgrades: vec![],
             rate_limit: None,
+            max_request_body_bytes: None,
         }];
         let store = CredentialStore::load_with_diagnostics(&routes, &tls, None)
             .await
@@ -1485,6 +1489,7 @@ mod tests {
             spiffe: None,
             upgrades: vec![],
             rate_limit: None,
+            max_request_body_bytes: None,
         }];
         let store = CredentialStore::load_with_diagnostics(&routes, &tls, None)
             .await
@@ -1526,6 +1531,7 @@ mod tests {
             spiffe: None,
             upgrades: vec![],
             rate_limit: None,
+            max_request_body_bytes: None,
         }];
         let store = CredentialStore::load_with_diagnostics(&routes, &tls, None)
             .await
@@ -1666,6 +1672,7 @@ mod tests {
             spiffe: None,
             upgrades: vec![],
             rate_limit: None,
+            max_request_body_bytes: None,
         }];
 
         let outcome = CredentialStore::load_with_diagnostics(&routes, &tls, None).await;

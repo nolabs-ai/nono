@@ -439,6 +439,18 @@ impl CredentialStore {
 
             // OAuth2 path
             if let Some(ref oauth2) = route.oauth2 {
+                // This loader is public and can run without RouteStore::load,
+                // so it validates the token request parameters itself.
+                let resource = crate::config::validate_oauth2_config(oauth2, &route.upstream)
+                    .map_err(|e| ProxyError::Config(format!("route '{}': {e}", route.prefix)))?
+                    .map(str::to_string);
+                if let Some(resource) = &resource {
+                    // Validated: no userinfo or query, so safe to log.
+                    debug!(
+                        "OAuth2 route '{}' sends RFC 8707 resource '{resource}'",
+                        route.prefix
+                    );
+                }
                 if let Some(ref assertion) = oauth2.client_assertion {
                     // jwt-bearer grant via SPIFFE JWT-SVID
                     use crate::config::ClientAssertionConfig;
@@ -488,6 +500,7 @@ impl CredentialStore {
                             jwt_source,
                             audience.clone(),
                             oauth2.scope.clone(),
+                            resource,
                             extra_params,
                             tls_connector.clone(),
                         ))
@@ -567,6 +580,7 @@ impl CredentialStore {
                         client_secret,
                         scope: oauth2.scope.clone(),
                         extra_params: sorted_extra_params(&oauth2.extra_params),
+                        resource,
                     };
 
                     match TokenCache::new(config, tls_connector.clone()).await {
@@ -1130,6 +1144,7 @@ mod tests {
                 scope: String::new(),
                 client_assertion: None,
                 extra_params: Default::default(),
+                resource: None,
             }),
             aws_auth: None,
             spiffe: None,
@@ -1590,12 +1605,13 @@ mod tests {
                 scope: "api.read".to_string(),
                 client_assertion: None,
                 extra_params: std::collections::HashMap::from([
-                    ("resource".to_string(), "urn:example:api".to_string()),
+                    ("organization".to_string(), "greendale".to_string()),
                     (
                         "audience".to_string(),
                         "https://api.example.com/".to_string(),
                     ),
                 ]),
+                resource: None,
             }),
             ..Default::default()
         }];
@@ -1612,13 +1628,45 @@ mod tests {
         assert_eq!(
             String::from_utf8(body).unwrap(),
             "grant_type=client_credentials&client_id=test-client&client_secret=test-secret\
-             &scope=api.read&audience=https%3A%2F%2Fapi.example.com%2F&resource=urn%3Aexample%3Aapi"
+             &scope=api.read&audience=https%3A%2F%2Fapi.example.com%2F&organization=greendale"
         );
         let route = outcome.store.get_oauth2("my-api").unwrap();
         assert_eq!(
             route.cache.get_or_refresh().await.as_str(),
             "extra-params-token"
         );
+    }
+
+    #[tokio::test]
+    async fn test_load_oauth2_rejects_extra_params_resource_without_route_store() {
+        // load_with_diagnostics is public and can run without RouteStore::load,
+        // so it must reject a reserved key itself, before any token request.
+        use crate::config::OAuth2Config;
+
+        let routes = vec![RouteConfig {
+            prefix: "human-being-api".to_string(),
+            upstream: "https://api.greendale.example".to_string(),
+            oauth2: Some(OAuth2Config {
+                token_url: "http://127.0.0.1:9/oauth/token".to_string(),
+                client_id: "troy-barnes".to_string(),
+                client_secret: "env://TEST_OAUTH2_UNUSED_SECRET".to_string(),
+                scope: String::new(),
+                client_assertion: None,
+                extra_params: std::collections::HashMap::from([(
+                    "Resource".to_string(),
+                    "urn:greendale:human-being-api".to_string(),
+                )]),
+                resource: Some("upstream".to_string()),
+            }),
+            ..Default::default()
+        }];
+
+        let err = CredentialStore::load_with_diagnostics(&routes, &test_tls_connector(), None)
+            .await
+            .expect_err("extra_params.resource must be rejected")
+            .to_string();
+        assert!(err.contains("human-being-api"), "{err}");
+        assert!(err.contains("use auth.resource"), "{err}");
     }
 
     #[tokio::test]
@@ -1661,6 +1709,7 @@ mod tests {
                 scope: String::new(),
                 client_assertion: None,
                 extra_params: Default::default(),
+                resource: None,
             }),
             aws_auth: None,
             spiffe: None,
@@ -1842,6 +1891,7 @@ mod tests {
             client_secret: Zeroizing::new("test-secret".to_string()),
             scope: String::new(),
             extra_params: Vec::new(),
+            resource: None,
         };
 
         TokenCache::new_from_parts(config, test_tls_connector(), token, ttl)

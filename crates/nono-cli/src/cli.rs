@@ -56,7 +56,8 @@ const COMMAND_HELP: &str = "{about}\n\n\x1b[1mUSAGE\x1b[0m\n  {usage}\n\n{all-ar
   audit      Inspect local audit evidence and delivery
 
 \x1b[1mPACKS\x1b[0m
-  pull       Install a signed nono pack from the registry
+  pull       Install a pack from a registry, folder, or URL
+  pack       Sign, verify, and activate direct packs
   remove     Remove an installed nono pack
   update     Update installed nono packs
   outdated   Show which installed packs have newer versions available
@@ -558,6 +559,7 @@ IN-BAND DETACH:
 
 \x1b[1mUSAGE\x1b[0m
   nono pull <namespace>/<name>[@<version>] [flags]
+  nono pull --from <source> [--as <alias>]
 
 {all-args}
 {after-help}")]
@@ -565,8 +567,18 @@ IN-BAND DETACH:
   nono pull nolabs-ai/claude
   nono pull nolabs-ai/claude@1.2.0 --registry http://localhost:3000
   nono pull nolabs-ai/claude --init
+  nono pull --from ./my-pack --public-key publisher.pem
 ")]
     Pull(PullArgs),
+
+    /// Sign, verify, and manage direct packs
+    #[command(
+        help_template = "{about}\n\nUSAGE\n  nono pack <command>\n\n{all-args}\n{after-help}"
+    )]
+    #[command(
+        after_help = "EXAMPLES\n  nono pack sign ./my-pack --key personal\n  nono pack verify @pack/my-pack\n  nono pack activate @pack/my-pack --wiring"
+    )]
+    Pack(PackArgs),
 
     /// Remove an installed nono pack
     #[command(help_template = "\
@@ -703,7 +715,11 @@ IN-BAND DETACH:
 #[command(disable_help_flag = true)]
 pub struct PullArgs {
     /// Package reference (<namespace>/<name>[@<version>])
-    pub package_ref: String,
+    #[arg(required_unless_present = "from", conflicts_with = "from")]
+    pub package_ref: Option<String>,
+
+    #[command(flatten)]
+    pub direct: DirectPullArgs,
 
     /// Registry base URL
     #[arg(
@@ -749,6 +765,71 @@ pub struct RemoveArgs {
     /// Print help
     #[arg(long, short = 'h', action = clap::ArgAction::Help, help_heading = "OPTIONS")]
     pub help: Option<bool>,
+}
+
+#[derive(clap::Args, Debug, Default)]
+pub struct DirectPullArgs {
+    /// Local directory, HTTPS directory, GitHub folder, or HTTPS tar.gz
+    #[arg(long, value_name = "SOURCE", conflicts_with_all = ["init", "force"])]
+    pub from: Option<String>,
+
+    /// Local alias, defaulting to the pack name
+    #[arg(long = "as", requires = "from")]
+    pub alias: Option<String>,
+
+    /// PEM public key from the publisher
+    #[arg(long, requires = "from", conflicts_with_all = ["signer", "allow_unsigned"])]
+    pub public_key: Option<PathBuf>,
+
+    /// Keyless signer URI with an exact workflow and ref or tag prefix
+    #[arg(long, requires_all = ["from", "issuer"], conflicts_with = "allow_unsigned")]
+    pub signer: Option<String>,
+
+    /// Expected OIDC issuer for --signer
+    #[arg(long, requires = "signer")]
+    pub issuer: Option<String>,
+
+    /// Permit a profile-only unsigned local directory
+    #[arg(long, requires = "from")]
+    pub allow_unsigned: bool,
+
+    /// Approve declared session hooks for this signed snapshot
+    #[arg(long, requires = "from", conflicts_with = "allow_unsigned")]
+    pub allow_hooks: bool,
+}
+
+#[derive(Parser, Debug)]
+pub struct PackArgs {
+    #[command(subcommand)]
+    pub command: PackCommands,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PackCommands {
+    /// Sign the pack manifest and its declared artifacts
+    Sign {
+        directory: PathBuf,
+        #[arg(long, conflicts_with_all = ["keyless", "keyref"])]
+        key: Option<String>,
+        #[arg(long, conflicts_with = "keyless")]
+        keyref: Option<String>,
+        #[arg(long)]
+        keyless: bool,
+    },
+    /// Verify an installed direct pack offline
+    Verify { selector: String },
+    /// Activate a signed pack's agent wiring or project instructions
+    Activate {
+        selector: String,
+        /// Apply the manifest's agent wiring
+        #[arg(long, required_unless_present = "init")]
+        wiring: bool,
+        /// Copy instructions declared for project placement
+        #[arg(long)]
+        init: bool,
+    },
+    /// Reverse activated wiring and project instructions
+    Deactivate { selector: String },
 }
 
 #[derive(Parser, Debug)]
@@ -5391,6 +5472,7 @@ mod tests {
         "policy",
         "profile",
         "pull",
+        "pack",
         "remove",
         "update",
         "outdated",

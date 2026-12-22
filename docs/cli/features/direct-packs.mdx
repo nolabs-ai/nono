@@ -1,0 +1,111 @@
+---
+title: Create and share a direct pack
+description: Sign, share, and use your own nono pack from a folder or release asset
+---
+
+A direct pack uses the same [manifest and artifacts](/cli/features/package-publishing) as a registry pack. You can install it from a local folder, a public HTTPS directory, a GitHub folder, or a `.tar.gz` release asset. Every real run verifies the installed snapshot offline before using its profile.
+
+The [Hello pack demo](https://github.com/SequeI/nono-demo) includes a GitHub Actions workflow and a signed release you can try.
+
+## 1. Create a pack
+
+Run `mkdir -p my-claude` from your project directory.
+
+Create `my-claude/package.json`:
+
+```json
+{
+  "schema_version": 1,
+  "name": "my-claude",
+  "version": "0.1.0",
+  "description": "My Claude profile",
+  "platforms": ["macos", "linux"],
+  "artifacts": [
+    { "type": "profile", "path": "policy.json", "install_as": "my-claude" }
+  ]
+}
+```
+
+Create `my-claude/policy.json`:
+
+```json
+{
+  "meta": { "name": "My Claude profile" },
+  "filesystem": { "read": ["$WORKDIR"] }
+}
+```
+
+Set `install_as` to the manifest's `name` for the public profile. You can include additional profile artifacts for inheritance within the pack. Add each file you want to ship to `artifacts`.
+
+## 2. Sign it
+
+Create a key in your system keystore, then sign the declared files and export the public key. If you already have a nono signing key, use its name and skip key generation.
+
+```bash
+nono trust keygen --id personal
+nono pack sign ./my-claude --key personal
+nono trust export-key --id personal --pem > publisher.pem
+```
+
+Signing writes `my-claude/.nono-pack.bundle`. This sidecar is for pack verification. Instruction-file signatures use their own sidecars. The pack bundle covers `package.json` and every declared artifact by path and digest. Share the public key through a channel your users already trust and keep the private key in your keystore. Re-sign the pack after editing its manifest or artifacts.
+
+On a headless system without a keystore, use the same `--keyref file:///absolute/path/to/publisher.key` for `trust keygen`, `pack sign`, and `trust export-key`. Store the private key outside the pack folder.
+
+For a CI workflow with ambient OIDC, run `nono pack sign ./my-claude --keyless`. On GitHub Actions, grant the signing job `id-token: write`. Add `contents: write` if the job commits the bundle or publishes a release. Share the expected workflow identity and issuer with users who install it. [Runnable example workflow](https://github.com/SequeI/nono-demo/blob/main/.github/workflows/publish-pack.yml)
+
+## 3. Pull and run it
+
+Install from your local folder:
+
+```bash
+nono pull --from ./my-claude --public-key publisher.pem
+nono pack verify @pack/my-claude
+nono run --profile @pack/my-claude -- claude
+```
+
+Use `nono profile show @pack/my-claude` to review the resolved profile before running it.
+
+Use `--as my-alias` to choose another local name. An alias stays tied to its source and publisher. Use a second alias if you want to try the same pack from a different URL. To extend the installed profile from your user profile, set:
+
+```json
+{ "extends": ["@pack/my-claude"] }
+```
+
+To share it, publish the same signed files under a static HTTPS directory or commit them to a public GitHub folder. Use a URL without credentials or query parameters. When a GitHub branch name contains a slash, use the commit SHA in the link.
+
+```bash
+nono pull --from https://packs.example.com/my-claude/ --public-key publisher.pem
+nono pull --from https://github.com/acme/packs/tree/main/my-claude --public-key publisher.pem
+```
+
+For a release, archive the manifest, declared files, and bundle. For this two-file example:
+
+```bash
+COPYFILE_DISABLE=1 tar -czf my-claude.tar.gz -C my-claude package.json policy.json .nono-pack.bundle
+nono pull --from https://github.com/acme/packs/releases/download/v0.1.0/my-claude.tar.gz \
+  --public-key publisher.pem
+```
+
+Upload `my-claude.tar.gz` as a release asset before sharing the URL. Include the manifest, the bundle, and exactly the declared files with their pack-relative paths. GitHub labels its generated repository snapshots **Source code**. Use the uploaded pack asset.
+
+For the keyless variant, pin the workflow and issuer set by the author. The example uses a workflow run on the `main` branch.
+
+```bash
+nono pull --from https://github.com/acme/packs/tree/main/my-claude \
+  --signer 'https://github.com/acme/packs/.github/workflows/sign-pack.yml@refs/heads/main' \
+  --issuer https://token.actions.githubusercontent.com
+```
+
+An interactive keyless pull can display the verified signer and ask you to confirm it. Compare it with the identity the author shared. If a release workflow signs on tags, use the expected tag ref or pin a specific tag prefix such as `@refs/tags/my-claude-v*` in the workflow identity. A change outside the pinned issuer, repository, workflow, and ref requires a new alias.
+
+## Develop, activate, and update
+
+- **Develop locally.** Pass `--allow-unsigned` instead of a publisher flag for a local folder with profiles using only `meta` and `filesystem`. nono records that snapshot's digest. Pull again with the flag to approve edited files.
+- **Review host effects.** Pulling stages the pack. For a signed pack, use `nono pack activate @pack/my-claude --wiring` to review and apply wiring, or `--init` to copy instructions with `"placement": "project"` into the current directory. Session hooks run with your host user privileges and require `--allow-hooks` on the pull for that snapshot. Inspect the profile and hook script before approving it.
+- **Manage installs.** Use `nono list --installed` to see packs and `nono update @pack/my-claude --dry-run` to compare with the saved source. Drop `--dry-run` to review and install the update. Run `nono pack deactivate @pack/my-claude` before updating an activated pack. Use `nono pin @pack/my-claude` to hold a snapshot and `nono unpin @pack/my-claude` to allow a replacement. Use `nono remove @pack/my-claude` to reverse recorded wiring and remove the alias.
+
+Deactivation reverses wiring and project copies. To clear hook approval for the same snapshot, remove the pack and pull it again using the default hook setting.
+
+## If verification fails
+
+Check that `.nono-pack.bundle`, the manifest, and the declared files are from the same signed snapshot. Ask the author to re-sign if they changed a file or omitted the bundle. If the signer differs from your pin, confirm the new publisher through a trusted channel before pulling under a new alias. A failed pull keeps the previous install available.

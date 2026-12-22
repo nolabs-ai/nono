@@ -95,6 +95,11 @@ impl Collector {
         }
         let mut references = Vec::new();
         for name in raw.extends.unwrap_or_default() {
+            if crate::direct_pack::is_selector(&name) {
+                return Err(NonoError::ProfileInheritance(
+                    "direct packs are not supported in policy bundles".into(),
+                ));
+            }
             // Prefix match, not equality: a named alternative such as
             // `@platform/codex` is just as device-specific as `@platform`, and
             // an equality check would let it through into an exported bundle

@@ -698,7 +698,7 @@ impl CapabilitySetExt for CapabilitySet {
         // Resolve policy groups from the already-finalized profile.
         let loaded_policy = match &args.managed_profile {
             Some(managed) => managed.policy.clone(),
-            None => policy::load_embedded_policy()?,
+            None => policy::profile_policy(profile)?,
         };
         let groups = profile.groups.include.clone();
         let mut resolved = policy::resolve_groups(&loaded_policy, &groups, &mut caps)?;

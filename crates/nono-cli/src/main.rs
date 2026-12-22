@@ -27,6 +27,7 @@ mod credential_runtime;
 mod deprecation_warnings;
 mod device_key;
 mod diagnostic;
+mod direct_pack;
 mod exec_strategy;
 mod execution_runtime;
 #[cfg(unix)]

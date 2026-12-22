@@ -142,6 +142,7 @@ fn cli_verbosity(cli: &Cli) -> u8 {
         | Commands::Remote(_)
         | Commands::Platform(_)
         | Commands::Pull(_)
+        | Commands::Pack(_)
         | Commands::Remove(_)
         | Commands::Update(_)
         | Commands::Search(_)

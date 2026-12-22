@@ -135,7 +135,8 @@ fn write_field<W: Write>(out: &mut W, label: &str, value: &str, label_w: usize) 
 fn run_pull(pack_ref: &str) -> Result<()> {
     package_cmd::run_pull(
         PullArgs {
-            package_ref: pack_ref.to_string(),
+            package_ref: Some(pack_ref.to_string()),
+            direct: Default::default(),
             registry: None,
             force: true,
             init: false,

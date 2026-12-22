@@ -1697,7 +1697,9 @@ pub(crate) fn prepare_profile_save_from_patch(
     let mut new_profile = patch.clone();
     let extends = compared_profile
         .filter(|name| {
-            (profile::is_valid_profile_name(name) || profile::is_registry_ref(name))
+            (profile::is_valid_profile_name(name)
+                || profile::is_registry_ref(name)
+                || crate::direct_pack::is_selector(name))
                 && *name != profile_name
         })
         .map(|name| vec![name.to_string()]);

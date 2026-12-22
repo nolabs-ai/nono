@@ -3141,8 +3141,8 @@ pub struct Profile {
     #[serde(default)]
     pub skipdirs: Vec<String>,
     /// Pack dependencies verified at launch before sandbox is applied.
-    /// Each entry is a `<namespace>/<name>` reference to an installed pack.
-    #[serde(default)]
+    /// Each entry is an installed registry reference or a direct pack alias.
+    #[serde(default, serialize_with = "serialize_pack_references")]
     pub packs: Vec<String>,
     /// Binary path or command name to run when no trailing `-- <command>` is given.
     /// Resolved via `PATH` lookup or canonicalized if absolute. Only honoured
@@ -3344,8 +3344,25 @@ impl<'de> Deserialize<'de> for Profile {
         D: Deserializer<'de>,
     {
         let raw = ProfileDeserialize::deserialize(deserializer)?;
+        for pack in &raw.packs {
+            crate::direct_pack::validate_profile_reference(pack).map_err(D::Error::custom)?;
+        }
         Ok(raw.into())
     }
+}
+
+fn serialize_pack_references<S>(
+    packs: &[String],
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.collect_seq(
+        packs
+            .iter()
+            .map(|key| crate::direct_pack::public_reference(key)),
+    )
 }
 
 /// Check whether a profile name is loaded from a user file rather than the built-in set.
@@ -3375,6 +3392,11 @@ pub fn load_profile_extends(name_or_path: &str) -> Option<Vec<String>> {
     // for the same file. Drains still run, populating canonical state;
     // only stderr emission and counter increments are suppressed.
     let _suppress = crate::deprecation_warnings::WarningSuppressionGuard::begin();
+    if crate::direct_pack::is_selector(name_or_path) {
+        return crate::direct_pack::profile(name_or_path)
+            .ok()
+            .and_then(|(profile, _)| profile.extends);
+    }
 
     // Direct file path
     if is_file_path_ref(name_or_path) {
@@ -3513,6 +3535,9 @@ where
 /// Load the selected source without inheritance or finalization. Keep source
 /// identity and package provenance shared by local and platform-layered loads.
 fn load_profile_source(name_or_path: &str) -> Result<Option<ResolvedBase>> {
+    if crate::direct_pack::is_selector(name_or_path) {
+        return load_base_profile_raw(name_or_path, None, None).map(Some);
+    }
     // A reserved platform base named on its own reads as a profile that only
     // extends it. Inspection then resolves it through the verified advisory
     // assignment, and any other load reports why it cannot, rather than
@@ -3588,6 +3613,7 @@ pub(crate) fn is_registry_ref(s: &str) -> bool {
     let path_part = s.split_once('@').map_or(s, |(p, _)| p);
     let parts: Vec<&str> = path_part.split('/').collect();
     parts.len() == 2
+        && !crate::direct_pack::is_selector(s)
         && !s.starts_with('.')
         && !s.starts_with('~')
         && !s.starts_with('/')
@@ -3600,7 +3626,9 @@ pub(crate) fn is_registry_ref(s: &str) -> bool {
 /// (contains path separators or has a recognized profile file extension)
 /// rather than a simple profile name or registry reference.
 pub(crate) fn is_file_path_ref(s: &str) -> bool {
-    !is_registry_ref(s) && (s.contains('/') || s.ends_with(".json") || s.ends_with(".jsonc"))
+    !is_registry_ref(s)
+        && !crate::direct_pack::is_selector(s)
+        && (s.contains('/') || s.ends_with(".json") || s.ends_with(".jsonc"))
 }
 
 /// Stamp store provenance onto a profile's session hooks, and expand $PACK_DIR vars
@@ -3706,7 +3734,10 @@ pub(crate) fn load_raw_profile_from_path(path: &Path) -> Result<Profile> {
 
 /// Resolve inheritance and apply implicit default-group merging for a raw profile.
 pub(crate) fn finalize_profile(profile: Profile) -> Result<Profile> {
-    finalize_profile_with_policy(profile, &crate::policy::load_embedded_policy()?)
+    let mut profile = apply_platform_overrides(profile)?;
+    crate::direct_pack::pin_profile_packs(&mut profile.packs)?;
+    let policy = crate::policy::profile_policy(&profile)?;
+    finalize_profile_with_policy(profile, &policy)
 }
 
 #[allow(deprecated)]
@@ -3849,6 +3880,11 @@ fn parse_file_backed_profile(path: &Path) -> Result<(Profile, PathBuf)> {
         path: path.to_path_buf(),
         source: e,
     })?;
+    if crate::direct_pack::generation_context(&source_path)? {
+        return Err(NonoError::ProfileParse(
+            "use @pack/<alias> to load a direct pack profile".into(),
+        ));
+    }
     let profile = parse_profile_file(&source_path)?;
     Ok((profile, source_path))
 }
@@ -4308,6 +4344,15 @@ fn finalize_platform_layer(
     policy: &crate::policy::Policy,
 ) -> Result<bundle::ManagedProfile> {
     let profile = apply_platform_overrides(profile)?;
+    if profile
+        .packs
+        .iter()
+        .any(|key| crate::direct_pack::is_selector(key))
+    {
+        return Err(NonoError::ProfileInheritance(
+            "direct packs are not supported in platform policy".into(),
+        ));
+    }
     let policy = crate::policy::advisory_policy(policy, &profile.packs)?;
     let mut profile = finalize_profile_with_policy(profile, &policy)?;
     // The verified bundle was stripped before merging. Only session hooks
@@ -4335,6 +4380,10 @@ fn load_base_profile_raw(
     context_dir: Option<&Path>,
     source_file: Option<&Path>,
 ) -> Result<ResolvedBase> {
+    if crate::direct_pack::is_selector(name) {
+        let (profile, path) = crate::direct_pack::profile(name)?;
+        return Ok(ResolvedBase::Sibling(profile, path));
+    }
     if name.starts_with('@') {
         // `@` names are a reserved namespace for built-in extenders, never files,
         // siblings or packs. Only `@platform` and `@platform/<selector>` exist
@@ -4362,7 +4411,19 @@ fn load_base_profile_raw(
     // 0. Sibling in the same directory as the child profile, `.jsonc` first
     //    like user profiles. Skip the source file itself to avoid
     //    self-references (e.g. `.nono/codex.json` extending "codex").
-    if let Some(dir) = context_dir {
+    let direct_context = context_dir
+        .map(crate::direct_pack::generation_context)
+        .transpose()?
+        .unwrap_or(false);
+    if direct_context {
+        if let Some((profile, path)) = context_dir
+            .map(|dir| crate::direct_pack::sibling(dir, name, source_file))
+            .transpose()?
+            .flatten()
+        {
+            return Ok(ResolvedBase::Sibling(profile, path));
+        }
+    } else if let Some(dir) = context_dir {
         for ext in ["jsonc", "json"] {
             let sibling_path = dir.join(format!("{name}.{ext}"));
             if !sibling_path.is_file() {
@@ -4398,7 +4459,7 @@ fn load_base_profile_raw(
 
     // 1. User profiles take precedence.
     let profile_path = resolve_user_profile_path(name)?;
-    if profile_path.exists() {
+    if !direct_context && profile_path.exists() {
         let (profile, source_path) = parse_file_backed_profile(&profile_path)?;
         return Ok(ResolvedBase::Sibling(profile, source_path));
     }
@@ -5206,6 +5267,14 @@ pub fn list_profiles() -> Vec<String> {
         if !profiles.contains(&name) {
             profiles.push(name);
         }
+    }
+    if let Ok(direct) = crate::direct_pack::list() {
+        profiles.extend(
+            direct
+                .into_iter()
+                .filter(|pack| pack.has_profile)
+                .map(|pack| pack.selector),
+        );
     }
 
     profiles.sort();

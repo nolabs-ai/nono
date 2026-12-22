@@ -1937,6 +1937,21 @@ pub(crate) fn prepare_sandbox(args: &SandboxArgs, silent: bool) -> Result<Prepar
     // Grant read access to pack directories declared by the profile
     if let Some(ref profile) = loaded_profile {
         for pack_ref in &profile.packs {
+            if crate::direct_pack::is_selector(pack_ref) {
+                if let Some(assets) = crate::direct_pack::assets(pack_ref)? {
+                    if caps.fs_capabilities().iter().any(|cap| {
+                        cap.access.contains(nono::AccessMode::Write)
+                            && (assets.starts_with(&cap.resolved)
+                                || cap.resolved.starts_with(&assets))
+                    }) {
+                        return Err(NonoError::PackageInstall(
+                            "a writable grant overlaps the active direct pack assets".into(),
+                        ));
+                    }
+                    caps.add_fs(FsCapability::new_dir(assets, nono::AccessMode::Read)?);
+                }
+                continue;
+            }
             let parts: Vec<&str> = pack_ref.splitn(2, '/').collect();
             if parts.len() == 2
                 && let Ok(pack_dir) = crate::package::package_install_dir(parts[0], parts[1])

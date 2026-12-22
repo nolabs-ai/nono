@@ -114,7 +114,7 @@ fn install_profile_hooks(_profile_name: Option<&str>, profile: &profile::Profile
 /// 2. Verify artifact SHA-256 digests against the lockfile
 /// 3. Re-verify Sigstore bundles from the stored `.nono-trust.bundle` file
 fn verify_profile_packs(packs: &[String], profile: &profile::Profile) -> crate::Result<()> {
-    let lockfile = if packs.is_empty() {
+    let lockfile = if packs.iter().all(|key| crate::direct_pack::is_selector(key)) {
         package::Lockfile::default()
     } else {
         package::read_lockfile()?
@@ -205,6 +205,15 @@ fn verify_profile_packs_with_lock(
     }
 
     for pack_ref in packs {
+        if crate::direct_pack::is_selector(pack_ref) {
+            if require_installed {
+                return Err(nono::NonoError::PackageInstall(
+                    "direct packs are not supported in platform policy".into(),
+                ));
+            }
+            crate::direct_pack::check_generation(pack_ref, profile)?;
+            continue;
+        }
         let parts: Vec<&str> = pack_ref.splitn(2, '/').collect();
         if parts.len() != 2 {
             return Err(nono::NonoError::PackageInstall(format!(

@@ -2469,6 +2469,9 @@ pub(crate) fn package_group_documents()
 }
 
 fn read_package_groups(key: &str) -> Result<std::collections::BTreeMap<String, serde_json::Value>> {
+    if crate::direct_pack::is_selector(key) {
+        return crate::direct_pack::groups(key);
+    }
     let (namespace, name) = key
         .split_once('/')
         .ok_or_else(|| NonoError::PackageInstall(format!("invalid package key '{key}'")))?;
@@ -2483,6 +2486,21 @@ fn read_package_groups(key: &str) -> Result<std::collections::BTreeMap<String, s
     serde_json::from_str(&content).map_err(|error| {
         NonoError::ConfigParse(format!("failed to parse {}: {error}", path.display()))
     })
+}
+
+pub(crate) fn profile_policy(profile: &crate::profile::Profile) -> Result<Policy> {
+    let policy = load_embedded_policy()?;
+    let direct: Vec<_> = profile
+        .packs
+        .iter()
+        .filter(|key| crate::direct_pack::is_selector(key))
+        .cloned()
+        .collect();
+    if direct.is_empty() {
+        Ok(policy)
+    } else {
+        advisory_policy(&policy, &direct)
+    }
 }
 
 /// Extend the verified policy with groups from the packs selected for this launch.

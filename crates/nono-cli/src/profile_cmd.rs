@@ -60,7 +60,7 @@ fn cmd_init(args: ProfileInitArgs) -> Result<()> {
     // If the name looks like an org/pack reference, check whether it matches
     // an installed pack before falling through to the generic name-validation
     // error — this gives the user actionable guidance.
-    if profile::is_registry_ref(&args.name) {
+    if profile::is_registry_ref(&args.name) || crate::direct_pack::is_selector(&args.name) {
         let short_name = args
             .name
             .split_once('/')
@@ -340,6 +340,9 @@ fn build_skeleton(args: &ProfileInitArgs) -> serde_json::Value {
 /// Check whether a bare user/built-in profile or a fully-qualified installed
 /// package profile exists.
 fn profile_exists(name: &str) -> bool {
+    if crate::direct_pack::is_selector(name) {
+        return crate::direct_pack::profile(name).is_ok();
+    }
     if profile::builtin::get_builtin(name).is_some() {
         return true;
     }
@@ -354,8 +357,8 @@ fn profile_exists(name: &str) -> bool {
 /// Explain the accepted inheritance sources for `cmd_init --extends`.
 fn extends_target_not_found_message(name: &str) -> String {
     format!(
-        "Base profile '{name}' not found (built-in, user, or fully-qualified installed package). \
-         Package profiles must use `<namespace>/<pack>`."
+        "Base profile '{name}' not found. Use an installed registry reference `<namespace>/<pack>`, \
+         a direct pack selector `@pack/<alias>`, or the name of a user or built-in profile."
     )
 }
 
@@ -680,6 +683,9 @@ fn expand_paths_json(paths: &[String]) -> serde_json::Value {
 /// with a built-in name shadows the built-in. Fully-qualified package names
 /// are a separate namespace.
 fn profile_source(name: &str) -> &'static str {
+    if crate::direct_pack::is_selector(name) {
+        return "direct pack";
+    }
     let builtin_names = profile::builtin::list_builtin();
     let is_pack = profile::list_pack_store_profiles()
         .iter()
@@ -706,6 +712,12 @@ pub(crate) fn cmd_list(args: ProfileListArgs) -> Result<()> {
     let pack_profiles: std::collections::HashSet<String> = profile::list_pack_store_profiles()
         .into_iter()
         .map(|(name, _)| name)
+        .chain(
+            all_names
+                .iter()
+                .filter(|name| crate::direct_pack::is_selector(name))
+                .cloned(),
+        )
         .collect();
 
     let mut builtin_profiles: Vec<(String, Result<Profile>)> = Vec::new();
@@ -2567,7 +2579,13 @@ pub(crate) fn cmd_validate(args: ProfileValidateArgs) -> Result<()> {
     // dedupe or state walking required.
     let guard = crate::deprecation_warnings::WarningCounterGuard::begin();
     let inspection = Inspection::default();
-    let (profile, assigned_policy) = match inspection.path(&target_path) {
+    let inspected = match target_path.to_str() {
+        Some(name) if !args.draft && crate::direct_pack::is_selector(name) => {
+            inspection.named(name, &[])
+        }
+        _ => inspection.path(&target_path),
+    };
+    let (profile, assigned_policy) = match inspected {
         Ok((p, policy)) => (Some(p), policy),
         Err(e) => {
             let label = classify_profile_error(&e);
@@ -2576,7 +2594,7 @@ pub(crate) fn cmd_validate(args: ProfileValidateArgs) -> Result<()> {
         }
     };
     let deprecation_count = guard.finish();
-    let pol = policy_for_inspection(assigned_policy.as_ref())?;
+    let pol = policy_for_inspection(assigned_policy.as_ref(), profile.as_ref())?;
 
     if let Some(ref profile) = profile {
         // Step 2: Check group references
@@ -2756,7 +2774,7 @@ pub(crate) fn cmd_promote(args: ProfilePromoteArgs) -> Result<()> {
     let (resolved_profile, assigned_policy) = inspection.draft(raw_profile)?;
     validate_promote_profile(
         &resolved_profile,
-        policy_for_inspection(assigned_policy.as_ref())?.as_ref(),
+        policy_for_inspection(assigned_policy.as_ref(), Some(&resolved_profile))?.as_ref(),
     )?;
 
     let target_exists = regular_file_exists(&target_path, "target profile")?;
@@ -3081,10 +3099,16 @@ fn emit_deprecation_summary(count: usize) {
 // Profile → Manifest compilation
 // ---------------------------------------------------------------------------
 
-fn policy_for_inspection(assigned: Option<&policy::Policy>) -> Result<Cow<'_, policy::Policy>> {
+fn policy_for_inspection<'a>(
+    assigned: Option<&'a policy::Policy>,
+    profile: Option<&Profile>,
+) -> Result<Cow<'a, policy::Policy>> {
     match assigned {
         Some(policy) => Ok(Cow::Borrowed(policy)),
-        None => policy::load_embedded_policy().map(Cow::Owned),
+        None => match profile {
+            Some(profile) => policy::profile_policy(profile).map(Cow::Owned),
+            None => policy::load_embedded_policy().map(Cow::Owned),
+        },
     }
 }
 
@@ -3156,7 +3180,7 @@ fn resolve_to_manifest(
     // commands. Groups are the primary source of system read paths, deny
     // rules, and dangerous command blocks. Without this, the exported
     // manifest is weaker than the profile.
-    let loaded_policy = policy_for_inspection(assigned_policy)?;
+    let loaded_policy = policy_for_inspection(assigned_policy, Some(prof))?;
     let mut scratch_caps = nono::CapabilitySet::new();
     let resolved_groups =
         policy::resolve_groups(&loaded_policy, &prof.groups.include, &mut scratch_caps)?;

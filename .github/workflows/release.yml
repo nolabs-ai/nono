@@ -19,8 +19,33 @@ env:
   RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
 
 jobs:
+  release-licenses:
+    if: github.repository == 'nolabs-ai/nono'
+    name: Generate third-party licences
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
+
+      - name: Generate licence bundle
+        run: |
+          cargo install --locked --version 0.9.3 --features cli cargo-about
+          python3 scripts/generate-third-party-licenses.py
+
+      - name: Upload licence bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-licenses
+          path: target/release-licenses/THIRD_PARTY_LICENSES.txt
+          if-no-files-found: error
+
   build:
     if: github.repository == 'nolabs-ai/nono'
+    needs: release-licenses
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -73,13 +98,13 @@ jobs:
 
       - name: Build
         if: matrix.target != 'aarch64-unknown-linux-gnu'
-        run: cargo build --release --target ${{ matrix.target }} -p nono-cli
+        run: cargo build --locked --release --target ${{ matrix.target }} -p nono-cli
         env:
           NONO_INSTALL_SOURCE: github_release
 
       - name: Build (cross aarch64-unknown-linux-gnu)
         if: matrix.target == 'aarch64-unknown-linux-gnu'
-        run: cross build --release --target aarch64-unknown-linux-gnu -p nono-cli
+        run: cross build --locked --release --target aarch64-unknown-linux-gnu -p nono-cli
         env:
           NONO_INSTALL_SOURCE: github_release
 
@@ -187,32 +212,29 @@ jobs:
             security delete-keychain "$KEYCHAIN_PATH"
           fi
 
-      - name: Package
+      - name: Download licence bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-licenses
+          path: target/release-licenses
+
+      - name: Package tarball
         shell: bash
         run: |
-          cd target/${{ matrix.target }}/release
-          tar czvf ../../../nono-${{ env.RELEASE_TAG }}-${{ matrix.target }}.tar.gz ${{ matrix.artifact }}
-          cd ../../..
+          COPYFILE_DISABLE=1 tar -czf "nono-${RELEASE_TAG}-${{ matrix.target }}.tar.gz" \
+            -C "$PWD/target/${{ matrix.target }}/release" "${{ matrix.artifact }}" \
+            -C "$PWD" LICENSE \
+            -C "$PWD/target/release-licenses" THIRD_PARTY_LICENSES.txt
 
-      - name: Install cargo-deb
-        if: runner.os == 'Linux' && (matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-gnu')
-        run: cargo install cargo-deb
-
-      - name: Build .deb (x86_64)
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
+      - name: Build .deb
+        if: runner.os == 'Linux' && matrix.target != 'x86_64-unknown-linux-musl'
         run: |
-          VERSION="${{ env.RELEASE_TAG }}"
-          VERSION="${VERSION#v}"
+          cargo install --locked --version 3.8.0 cargo-deb
+          package_dir="$PWD/target/${{ matrix.target }}/debian"
+          mkdir -p "$package_dir"
           cd crates/nono-cli
-          cargo deb --deb-version "$VERSION"
-
-      - name: Build .deb (aarch64)
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
-        run: |
-          VERSION="${{ env.RELEASE_TAG }}"
-          VERSION="${VERSION#v}"
-          cd crates/nono-cli
-          cargo deb --target aarch64-unknown-linux-gnu --no-build --deb-version "$VERSION"
+          cargo deb --variant github-release --target "${{ matrix.target }}" --no-build \
+            --deb-version "${RELEASE_TAG#v}" --output "$package_dir/"
 
       - name: Build .rpm
         if: runner.os == 'Linux' && matrix.target != 'x86_64-unknown-linux-musl'
@@ -223,17 +245,14 @@ jobs:
 
       - name: Prepare upload
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
           mkdir -p artifact_staging
-          cp "nono-${{ env.RELEASE_TAG }}-${{ matrix.target }}.tar.gz" artifact_staging/
-          if [ "${{ matrix.target }}" = "x86_64-unknown-linux-gnu" ] && [ -d target/debian ]; then
-            cp target/debian/*.deb artifact_staging/
-          fi
-          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ] && [ -d target/aarch64-unknown-linux-gnu/debian ]; then
-            cp target/aarch64-unknown-linux-gnu/debian/*.deb artifact_staging/
-          fi
-          if [ -d "target/rpm/${{ matrix.target }}/RPMS" ]; then
-            find "target/rpm/${{ matrix.target }}/RPMS" -name "*.rpm" -exec cp {} artifact_staging/ \;
+          cp "nono-${RELEASE_TAG}-${TARGET}.tar.gz" artifact_staging/
+          if [[ "$TARGET" == *-unknown-linux-gnu ]]; then
+            cp "target/${TARGET}/debian/"*.deb artifact_staging/
+            cp "target/rpm/${TARGET}/RPMS/"*/*.rpm artifact_staging/
           fi
 
       - name: Upload artifact
@@ -264,6 +283,7 @@ jobs:
             artifacts/**/*.tar.gz
             artifacts/**/*.deb
             artifacts/**/*.rpm
+            artifacts/THIRD_PARTY_LICENSES.txt
 
   release:
     name: Create Release
@@ -287,7 +307,8 @@ jobs:
           find . -name "*.tar.gz" -exec mv {} . \;
           find . -name "*.deb" -exec mv {} . \;
           find . -name "*.rpm" -exec mv {} . \;
-          sha256sum -- *.tar.gz *.deb *.rpm > SHA256SUMS.txt
+          mv release-licenses/THIRD_PARTY_LICENSES.txt .
+          sha256sum -- *.tar.gz *.deb *.rpm THIRD_PARTY_LICENSES.txt > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release
@@ -300,6 +321,7 @@ jobs:
             artifacts/*.tar.gz
             artifacts/*.deb
             artifacts/*.rpm
+            artifacts/THIRD_PARTY_LICENSES.txt
             artifacts/SHA256SUMS.txt
 
   update-nix-hashes:

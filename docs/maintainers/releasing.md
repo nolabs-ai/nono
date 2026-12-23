@@ -56,3 +56,17 @@ git push origin vX.Y.Z
 ```
 
 Pushing the tag starts the Release workflow.
+
+The workflow generates one `THIRD_PARTY_LICENSES.txt` from the locked CLI
+dependencies for the release targets in `about.toml`. It includes the bundle
+in the tarballs, Debian packages, and RPMs, and publishes it as a release asset.
+For local package builds, generate the bundle first:
+
+```bash
+cargo install --locked --version 0.9.3 --features cli cargo-about
+python3 scripts/generate-third-party-licenses.py
+```
+
+The bundle is written to `target/release-licenses/THIRD_PARTY_LICENSES.txt`.
+Pass `--variant github-release` to `cargo deb` to include it in a local
+Debian package.

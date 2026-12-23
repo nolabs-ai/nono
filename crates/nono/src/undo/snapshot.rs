@@ -215,6 +215,7 @@ impl SnapshotManager {
     /// the list of changes that would be applied. Useful for dry-run previews.
     pub fn compute_restore_diff(&self, manifest: &SnapshotManifest) -> Result<Vec<Change>> {
         self.validate_manifest_paths(manifest)?;
+        let recorded = self.recorded_paths()?;
         let current = self.walk_current()?;
         let current_files = current.files;
         let mut changes = Vec::new();
@@ -243,7 +244,7 @@ impl SnapshotManager {
         }
 
         for (path, state) in &current_files {
-            if !manifest.files.contains_key(path) {
+            if !manifest.files.contains_key(path) && recorded.contains(path) {
                 changes.push(Change {
                     path: path.clone(),
                     change_type: ChangeType::Deleted,
@@ -255,7 +256,7 @@ impl SnapshotManager {
         }
 
         for path in &current.symlinks {
-            if Self::symlink_needs_cleanup(manifest, path) {
+            if Self::symlink_needs_cleanup(manifest, path) && recorded.contains(path) {
                 changes.push(Change {
                     path: path.clone(),
                     change_type: ChangeType::Deleted,
@@ -275,18 +276,42 @@ impl SnapshotManager {
         !manifest.symlinks.contains(path) && !manifest.files.contains_key(path)
     }
 
+    /// Paths recorded by any snapshot of this session.
+    ///
+    /// Restore removes only these. Anything else was skipped by the session's
+    /// exclusion filter or appeared after its last snapshot, so there is no
+    /// stored copy to bring it back from.
+    fn recorded_paths(&self) -> Result<HashSet<PathBuf>> {
+        let mut paths = HashSet::new();
+        for number in 0..=u32::MAX {
+            let file = self
+                .session_dir
+                .join("snapshots")
+                .join(format!("{number:03}.json"));
+            if !file.exists() {
+                break;
+            }
+            let manifest = self.load_manifest(number)?;
+            paths.extend(manifest.files.into_keys());
+            paths.extend(manifest.symlinks);
+        }
+        Ok(paths)
+    }
+
     /// Restore filesystem to the state captured by the given manifest.
     ///
     /// For each file in the manifest: restores content from object store
-    /// via atomic temp+rename. Deletes files that exist on disk but aren't
-    /// in the manifest, and unlinks symlinks the session created. Symlinks
-    /// recorded in the manifest are left in place; a link the session deleted
-    /// is not recreated, since manifests do not store link targets.
+    /// via atomic temp+rename. Deletes files that aren't in the manifest and
+    /// unlinks symlinks that aren't in it, but only where another snapshot of
+    /// the session recorded them. Symlinks recorded in the manifest are left in
+    /// place; a link the session deleted is not recreated, since manifests do
+    /// not store link targets.
     ///
     /// All manifest paths are validated to be within tracked directories
     /// before any writes occur.
     pub fn restore_to(&self, manifest: &SnapshotManifest) -> Result<Vec<Change>> {
         self.validate_manifest_paths(manifest)?;
+        let recorded = self.recorded_paths()?;
         let current = self.walk_current()?;
         let current_files = current.files;
         let mut applied_changes = Vec::new();
@@ -350,7 +375,7 @@ impl SnapshotManager {
 
         // Delete files not in the manifest (created during session)
         for path in current_files.keys() {
-            if !manifest.files.contains_key(path) {
+            if !manifest.files.contains_key(path) && recorded.contains(path) {
                 if let Err(e) = fs::remove_file(path) {
                     tracing::warn!("Failed to remove {}: {}", path.display(), e);
                 } else {
@@ -369,7 +394,7 @@ impl SnapshotManager {
         // itself and never follows it, so the target is untouched, but the
         // path leading to it still has to be free of symlinked components.
         for path in &current.symlinks {
-            if !Self::symlink_needs_cleanup(manifest, path) {
+            if !Self::symlink_needs_cleanup(manifest, path) || !recorded.contains(path) {
                 continue;
             }
             if let Err(e) = self.validate_restore_target(path) {
@@ -1267,6 +1292,8 @@ mod tests {
         fs::write(tracked.join("new.txt"), b"new file").expect("create");
         fs::remove_file(tracked.join("file2.txt")).expect("delete");
 
+        manager.create_incremental(&baseline).expect("incremental");
+
         // Restore to baseline
         let applied = manager.restore_to(&baseline).expect("restore");
         assert!(!applied.is_empty());
@@ -1281,6 +1308,54 @@ mod tests {
 
         // new.txt should be deleted
         assert!(!tracked.join("new.txt").exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn restore_keeps_files_that_no_snapshot_recorded() {
+        let (dir, tracked) = setup_test_dir();
+        let session_dir = dir.path().join("session");
+        fs::create_dir_all(&session_dir).expect("create session dir");
+        fs::write(tracked.join(".gitignore"), b".env\n").expect("write gitignore");
+        fs::write(tracked.join(".env"), b"API_KEY=example").expect("write env");
+        fs::create_dir_all(tracked.join("dist")).expect("create dist");
+        fs::write(tracked.join("dist/app.js"), b"built").expect("write build output");
+        std::os::unix::fs::symlink("app.js", tracked.join("dist/link.js")).expect("symlink");
+
+        let config = ExclusionConfig {
+            use_gitignore: true,
+            exclude_patterns: vec!["dist".to_string()],
+            exclude_globs: Vec::new(),
+            force_include: Vec::new(),
+        };
+        let filter = ExclusionFilter::new(config, &tracked).expect("filter");
+        let mut session = SnapshotManager::new(
+            session_dir.clone(),
+            vec![tracked.clone()],
+            filter,
+            WalkBudget::default(),
+        )
+        .expect("manager");
+        let baseline = session.create_baseline().expect("baseline");
+        fs::write(tracked.join("file1.txt"), b"edited").expect("edit");
+        let (last, _) = session.create_incremental(&baseline).expect("incremental");
+
+        // A later restore does not have the session's exclusion filter.
+        let manager = make_manager(&session_dir, &tracked);
+
+        assert!(
+            manager
+                .compute_restore_diff(&last)
+                .expect("diff")
+                .is_empty()
+        );
+        assert!(manager.restore_to(&last).expect("restore").is_empty());
+
+        let applied = manager.restore_to(&baseline).expect("restore");
+        assert_eq!(applied.len(), 1, "only file1.txt changed: {applied:?}");
+        assert!(tracked.join(".env").exists());
+        assert!(tracked.join("dist/app.js").exists());
+        assert!(fs::symlink_metadata(tracked.join("dist/link.js")).is_ok());
     }
 
     #[test]
@@ -1364,6 +1439,7 @@ mod tests {
         std::os::unix::fs::symlink(dir.path().join("missing.txt"), &dangling)
             .expect("create dangling symlink");
 
+        manager.create_incremental(&baseline).expect("incremental");
         let applied = manager.restore_to(&baseline).expect("restore");
 
         for link in [&planted, &dangling] {
@@ -1430,6 +1506,7 @@ mod tests {
         let planted = tracked.join("planted-link");
         std::os::unix::fs::symlink(&outside, &planted).expect("create symlink");
 
+        manager.create_incremental(&baseline).expect("incremental");
         let diff = manager
             .compute_restore_diff(&baseline)
             .expect("compute diff");

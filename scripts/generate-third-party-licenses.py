@@ -10,7 +10,11 @@ from textwrap import fill
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "target" / "release-licenses" / "THIRD_PARTY_LICENSES.txt"
-CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
+CRATES_IO_SOURCES = {
+    "registry+https://github.com/rust-lang/crates.io-index",
+    "registry+https://index.crates.io",
+    "sparse+https://index.crates.io",
+}
 NOTICE_NAME = re.compile(
     r"(?:NOTICE|THIRD[-_]PARTY[-_]NOTICES?)(?:\.(?:txt|md|rst))?", re.I
 )
@@ -27,7 +31,8 @@ def crate_label(package):
 
 
 def corresponding_source(package):
-    if package["source"] == CRATES_IO:
+    source = package["source"]
+    if source and source.rstrip("/") in CRATES_IO_SOURCES:
         name, version = package["name"], package["version"]
         return f"https://static.crates.io/crates/{name}/{name}-{version}.crate"
     raise ValueError(
@@ -100,12 +105,19 @@ def render(report):
             root / name for name in ADDITIONAL_LICENCE_FILES.get(package["name"], ())
         )
         for path in sorted(notices):
+            relative_path = path.relative_to(root).as_posix()
+            try:
+                notice = path.read_text(encoding="utf-8").rstrip()
+            except (OSError, UnicodeError) as error:
+                raise ValueError(
+                    f"Cannot include upstream notice {relative_path} for {crate_label(package)}: {error}"
+                ) from error
             lines.extend(
                 [
                     "",
-                    f"{crate_label(package)} — {path.relative_to(root).as_posix()}",
+                    f"{crate_label(package)} — {relative_path}",
                     "",
-                    path.read_text(encoding="utf-8").rstrip(),
+                    notice,
                 ]
             )
     return "\n".join(lines) + "\n"

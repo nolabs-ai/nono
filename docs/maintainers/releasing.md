@@ -41,6 +41,7 @@ git push origin release/vX.Y.Z
 ```
 
 Open a PR titled `chore: release vX.Y.Z`; this starts the release PR checks.
+The checks generate `THIRD_PARTY_LICENSES.txt` before tagging.
 Compare it with previous releases, review the changelog and version changes,
 and merge only when the checks are green and the coordinators agree.
 

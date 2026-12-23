@@ -13,6 +13,22 @@ env:
 
 # Only run on chore: release v* PRs.
 jobs:
+  release-licenses:
+    name: Generate third-party licences
+    if: "startsWith(github.event.pull_request.title, 'chore: release v')"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
+
+      - name: Generate licence bundle
+        run: |
+          cargo install --locked --version 0.9.3 --features cli cargo-about
+          python3 scripts/generate-third-party-licenses.py
+          test -s target/release-licenses/THIRD_PARTY_LICENSES.txt
+
   build:
     name: Build ${{ matrix.target }}
     if: "startsWith(github.event.pull_request.title, 'chore: release v')"

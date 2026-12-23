@@ -142,7 +142,7 @@ nono rollback restore 20260214-143022-12345 --snapshot 0
 nono rollback restore 20260214-143022-12345 --dry-run
 ```
 
-Restoration uses atomic rename per file to prevent partial restores.
+Restoration uses atomic rename per file to prevent partial restores. Restore only removes files that one of the session's snapshots recorded, so excluded and `.gitignore`d files, and files you added after the session ended, are left in place.
 
 ### `nono rollback verify`
 

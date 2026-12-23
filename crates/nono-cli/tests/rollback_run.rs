@@ -128,3 +128,43 @@ fn cleanup_dry_run_exits_zero() {
         .output()
         .assert_success("nono rollback cleanup --dry-run exits 0 with no sessions");
 }
+
+/// `nono rollback restore` must leave alone the files the snapshots skipped:
+/// gitignored ones and `--rollback-exclude` matches.
+#[test]
+fn restore_keeps_gitignored_and_excluded_files() {
+    let t = nono_test!("rollback-keeps-excluded");
+    // `t.workspace()` is under `target/`, which the built-in exclusions skip.
+    let project = tempfile::tempdir().expect("tempdir");
+    let workspace = project.path();
+    fs::write(workspace.join(".gitignore"), ".env\n").expect("write gitignore");
+    fs::write(workspace.join(".env"), "API_KEY=example").expect("write env");
+    fs::create_dir(workspace.join("dist")).expect("create dist");
+    fs::write(workspace.join("dist/app.js"), "built").expect("write build output");
+    fs::write(workspace.join("notes.txt"), "original").expect("write notes");
+
+    let run = t
+        .command()
+        .args(["run", "--rollback", "--no-rollback-prompt"])
+        .args(["--rollback-exclude", "dist", "--allow"])
+        .arg(workspace)
+        .current_dir(workspace)
+        .args(["--", "/bin/sh", "-c", "echo edited > notes.txt"])
+        .output()
+        .expect("spawn nono run");
+    assert!(run.status.success(), "nono run failed: {run:?}");
+
+    let listed = t.rollback().list().json();
+    let session_id = listed[0]["session_id"].as_str().expect("one session");
+    let restore = t
+        .command()
+        .args(["rollback", "restore", session_id, "--snapshot", "0"])
+        .output()
+        .expect("spawn nono rollback restore");
+    assert!(restore.status.success(), "restore failed: {restore:?}");
+
+    let read = |name: &str| fs::read_to_string(workspace.join(name)).ok();
+    assert_eq!(read("notes.txt").as_deref(), Some("original"));
+    assert_eq!(read(".env").as_deref(), Some("API_KEY=example"));
+    assert_eq!(read("dist/app.js").as_deref(), Some("built"));
+}

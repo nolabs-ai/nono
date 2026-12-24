@@ -24,6 +24,13 @@ assets = [
     ["../../LICENSE", "usr/share/doc/nono/LICENSE", "644"],
 ]
 
+[package.metadata.deb.variants.github-release]
+name = "nono-cli"
+merge-assets.by.src = [
+    ["../../LICENSE", "usr/share/doc/nono-cli/LICENSE", "644"],
+    ["../../target/release-licenses/THIRD_PARTY_LICENSES.txt", "usr/share/doc/nono-cli/THIRD_PARTY_LICENSES.txt", "644"],
+]
+
 [[bin]]
 name = "nono"
 path = "src/main.rs"

@@ -24,6 +24,7 @@ PACKAGE_NAME="nono-cli"
 VERSION="${1#v}"
 TARGET="$2"
 BINARY="${3:-${ROOT}/target/${TARGET}/release/nono}"
+LICENSE_BUNDLE="${ROOT}/target/release-licenses/THIRD_PARTY_LICENSES.txt"
 
 case "${TARGET}" in
     x86_64-unknown-linux-gnu)
@@ -41,6 +42,11 @@ esac
 
 if [[ ! -f "${BINARY}" ]]; then
     echo "Error: binary not found: ${BINARY}" >&2
+    exit 1
+fi
+
+if [[ ! -s "${LICENSE_BUNDLE}" ]]; then
+    echo "Error: licence bundle missing or empty. Run python3 scripts/generate-third-party-licenses.py first." >&2
     exit 1
 fi
 
@@ -66,6 +72,7 @@ mkdir -p "${SOURCES_DIR}" "${SPECS_DIR}" "${SOURCE_ROOT}"
 install -m 0755 "${BINARY}" "${SOURCE_ROOT}/nono"
 install -m 0644 "${ROOT}/README.md" "${SOURCE_ROOT}/README.md"
 install -m 0644 "${ROOT}/LICENSE" "${SOURCE_ROOT}/LICENSE"
+install -m 0644 "${LICENSE_BUNDLE}" "${SOURCE_ROOT}/THIRD_PARTY_LICENSES.txt"
 
 tar -C "${SOURCE_PARENT}" -czf "${SOURCES_DIR}/${PACKAGE_NAME}-${RPM_VERSION}.tar.gz" "${PACKAGE_NAME}-${RPM_VERSION}"
 
@@ -106,7 +113,7 @@ install -Dm0755 nono %{buildroot}/usr/bin/nono
 %files
 /usr/bin/nono
 %doc README.md
-%license LICENSE
+%license LICENSE THIRD_PARTY_LICENSES.txt
 EOF
 
 rpmbuild \

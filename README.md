@@ -93,6 +93,17 @@ nix run "github:nolabs-ai/nono?ref=$(curl -fsSL https://api.github.com/repos/nol
 
 **Other platforms** — Debian/Ubuntu, Fedora, Arch, RHEL, openSUSE, WSL2: [see install instructions](https://nono.sh/docs/cli/getting_started/installation).
 
+#### Third-party licence notices
+
+The CLI tarballs, Debian packages, and RPMs include `THIRD_PARTY_LICENSES.txt`.
+A standalone copy is also available on the [release page](https://github.com/nolabs-ai/nono/releases).
+The shell installer saves it under `/usr/local/share/doc/nono/` or
+`~/.local/share/doc/nono/`, depending on the default install location.
+With a custom `NONO_INSTALL_DIR`, it saves the file alongside the binary as
+`nono-THIRD_PARTY_LICENSES.txt`.
+Container images include `LICENSE` and `THIRD_PARTY_LICENSES.txt` under
+`/usr/share/licenses/nono/`.
+
 ## Run it!
 
 Search for an agent in the registry, then run it:

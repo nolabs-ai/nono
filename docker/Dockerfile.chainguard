@@ -1,11 +1,14 @@
 FROM cgr.dev/chainguard/rust:latest-dev AS builder
 
 USER root
-RUN apk add --no-cache build-base pkgconf
+RUN apk add --no-cache build-base pkgconf python3
+RUN cargo install --locked --version 0.9.3 --features cli cargo-about
 
 WORKDIR /build
 COPY . .
-RUN cargo build --release -p nono-cli
+RUN cargo build --locked --release -p nono-cli && \
+    python3 scripts/generate-third-party-licenses.py \
+        --target "$(rustc -vV | sed -n 's/^host: //p')"
 
 # The default build uses the pure-Rust zbus Secret Service backend, so the
 # binary has no libdbus runtime dependency.
@@ -16,5 +19,6 @@ LABEL org.opencontainers.image.description="Capability-based sandboxing for untr
 LABEL org.opencontainers.image.licenses="Apache-2.0"
 
 COPY --from=builder /build/target/release/nono /usr/bin/nono
+COPY --from=builder /build/LICENSE /build/target/release-licenses/THIRD_PARTY_LICENSES.txt /usr/share/licenses/nono/
 
 ENTRYPOINT ["/usr/bin/nono"]

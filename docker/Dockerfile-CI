@@ -12,6 +12,7 @@ RUN groupadd -r nono && useradd -r -m -g nono -s /bin/bash nono && \
     rm -rf /var/lib/apt/lists/*
 
 COPY nono-${TARGETARCH} /usr/bin/nono
+COPY LICENSE THIRD_PARTY_LICENSES.txt /usr/share/licenses/nono/
 
 WORKDIR /work
 USER nono

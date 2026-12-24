@@ -41,6 +41,7 @@ git push origin release/vX.Y.Z
 ```
 
 Open a PR titled `chore: release vX.Y.Z`; this starts the release PR checks.
+The checks generate `THIRD_PARTY_LICENSES.txt` before tagging.
 Compare it with previous releases, review the changelog and version changes,
 and merge only when the checks are green and the coordinators agree.
 
@@ -56,3 +57,21 @@ git push origin vX.Y.Z
 ```
 
 Pushing the tag starts the Release workflow.
+
+The workflow generates one `THIRD_PARTY_LICENSES.txt` from the locked CLI
+dependencies for the release targets in `about.toml`. It includes the bundle
+in the tarballs, Debian packages, and RPMs, and publishes it as a release asset.
+The Image Build workflow generates its own bundle for the two Linux GNU
+targets and copies it with `LICENSE` into `/usr/share/licenses/nono/` in both
+images.
+
+For local package builds, generate the bundle first:
+
+```bash
+cargo install --locked --version 0.9.3 --features cli cargo-about
+python3 scripts/generate-third-party-licenses.py
+```
+
+The bundle is written to `target/release-licenses/THIRD_PARTY_LICENSES.txt`.
+Pass `--variant github-release` to `cargo deb` to include it in a local
+Debian package.

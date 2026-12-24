@@ -14,7 +14,7 @@
 # Build with:
 #   docker buildx build -f docker/Dockerfile-musl-cross -t nono-musl-cross .
 
-# Force x86_64 so musl-gcc is native and understands -m64 (passed by ring/aws-lc-rs).
+# Use an x86_64 builder so musl-gcc targets x86_64 and accepts AWS-LC's -m64 flag.
 # On Apple Silicon Docker runs ARM64 by default; without this, musl-gcc rejects -m64.
 FROM --platform=linux/amd64 rust:1-bookworm AS builder
 
@@ -32,7 +32,7 @@ RUN rustup target add x86_64-unknown-linux-musl
 
 # cc-rs looks for "x86_64-linux-musl-gcc" by convention, but Debian's
 # musl-tools only ships "musl-gcc". Point cc-rs and the cargo linker at it
-# explicitly so ring, aws-lc-rs, and other C-using crates find the compiler.
+# explicitly so AWS-LC and other crates with native code find the compiler.
 ENV CC_x86_64_unknown_linux_musl=musl-gcc
 ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
 

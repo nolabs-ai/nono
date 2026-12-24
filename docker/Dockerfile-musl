@@ -14,9 +14,7 @@
 
 FROM rust:alpine3.21 AS builder
 
-# cmake + clang — required by aws-lc-rs to compile AWS-LC crypto library
-# perl + make   — required by ring's build script
-# g++           — required by aws-lc-rs cmake build
+# Native build tools for the Rust dependencies, including AWS-LC.
 RUN apk add --no-cache \
     cmake \
     clang \

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Generate the third-party notices shipped with nono-cli release artifacts."""
 
+import argparse
 import json
 import re
 import subprocess
@@ -70,7 +71,7 @@ def render(report):
         title,
         "=" * len(title),
         "",
-        "This bundle covers Cargo dependencies of the macOS and Linux nono CLI release builds.",
+        "This bundle covers Cargo dependencies of the nono CLI.",
         "The licence texts and upstream notices follow the dependency list.",
         "",
     ]
@@ -124,18 +125,29 @@ def render(report):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--target", action="append", default=[])
+    parser.add_argument("--no-default-features", action="store_true")
+    args = parser.parse_args()
+
+    command = [
+        "cargo",
+        "about",
+        "generate",
+        "--locked",
+        "--fail",
+        "--format",
+        "json",
+        "--manifest-path",
+        "crates/nono-cli/Cargo.toml",
+    ]
+    for target in args.target:
+        command.extend(["--target", target])
+    if args.no_default_features:
+        command.append("--no-default-features")
+
     result = subprocess.run(
-        [
-            "cargo",
-            "about",
-            "generate",
-            "--locked",
-            "--fail",
-            "--format",
-            "json",
-            "--manifest-path",
-            "crates/nono-cli/Cargo.toml",
-        ],
+        command,
         cwd=ROOT,
         check=True,
         stdout=subprocess.PIPE,

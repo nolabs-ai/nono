@@ -61,6 +61,10 @@ Pushing the tag starts the Release workflow.
 The workflow generates one `THIRD_PARTY_LICENSES.txt` from the locked CLI
 dependencies for the release targets in `about.toml`. It includes the bundle
 in the tarballs, Debian packages, and RPMs, and publishes it as a release asset.
+The Image Build workflow generates its own bundle for the two Linux GNU
+targets and copies it with `LICENSE` into `/usr/share/licenses/nono/` in both
+images.
+
 For local package builds, generate the bundle first:
 
 ```bash

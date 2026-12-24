@@ -101,6 +101,8 @@ The shell installer saves it under `/usr/local/share/doc/nono/` or
 `~/.local/share/doc/nono/`, depending on the default install location.
 With a custom `NONO_INSTALL_DIR`, it saves the file alongside the binary as
 `nono-THIRD_PARTY_LICENSES.txt`.
+Container images include `LICENSE` and `THIRD_PARTY_LICENSES.txt` under
+`/usr/share/licenses/nono/`.
 
 ## Run it!
 

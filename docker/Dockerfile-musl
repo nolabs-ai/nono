@@ -23,16 +23,23 @@ RUN apk add --no-cache \
     pkgconfig \
     perl \
     make \
-    g++
+    g++ \
+    python3
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    cargo install --locked --version 0.9.3 --features cli cargo-about
 
 WORKDIR /build
 COPY . .
 
 # Alpine is musl-native: build for the host target, no --target flag needed.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/build/target \
-    cargo build --release -p nono-cli --no-default-features && \
-    cp target/release/nono /usr/local/bin/nono
+    --mount=type=cache,target=/build/target,sharing=locked \
+    cargo build --locked --release -p nono-cli --no-default-features && \
+    cp target/release/nono /usr/local/bin/nono && \
+    python3 scripts/generate-third-party-licenses.py --no-default-features \
+        --target "$(rustc -vV | sed -n 's/^host: //p')" && \
+    cp target/release-licenses/THIRD_PARTY_LICENSES.txt .
 
 FROM alpine:3.21
 
@@ -45,6 +52,7 @@ RUN addgroup -S nono && adduser -S -G nono -s /sbin/nologin nono && \
     mkdir /work
 
 COPY --from=builder /usr/local/bin/nono /usr/bin/nono
+COPY --from=builder /build/LICENSE /build/THIRD_PARTY_LICENSES.txt /usr/share/licenses/nono/
 
 WORKDIR /work
 USER nono

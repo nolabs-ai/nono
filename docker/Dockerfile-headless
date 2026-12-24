@@ -12,16 +12,22 @@
 FROM rust:1-bookworm AS builder
 
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends pkg-config && \
+    apt-get install -y --no-install-recommends pkg-config python3 && \
     rm -rf /var/lib/apt/lists/*
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    cargo install --locked --version 0.9.3 --features cli cargo-about
 
 WORKDIR /build
 COPY . .
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/build/target \
-    cargo build --release -p nono-cli --no-default-features && \
-    cp target/release/nono /usr/local/bin/nono
+    --mount=type=cache,target=/build/target,sharing=locked \
+    cargo build --locked --release -p nono-cli --no-default-features && \
+    cp target/release/nono /usr/local/bin/nono && \
+    python3 scripts/generate-third-party-licenses.py --no-default-features \
+        --target "$(rustc -vV | sed -n 's/^host: //p')" && \
+    cp target/release-licenses/THIRD_PARTY_LICENSES.txt .
 
 FROM debian:bookworm-slim
 
@@ -36,6 +42,7 @@ RUN groupadd -r nono && useradd -r -m -g nono -s /usr/sbin/nologin nono && \
     rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /usr/local/bin/nono /usr/bin/nono
+COPY --from=builder /build/LICENSE /build/THIRD_PARTY_LICENSES.txt /usr/share/licenses/nono/
 
 WORKDIR /work
 USER nono

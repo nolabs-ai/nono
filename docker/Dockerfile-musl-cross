@@ -25,10 +25,13 @@ RUN apt-get update && \
         musl-tools \
         cmake \
         clang \
-        pkg-config && \
+        pkg-config \
+        python3 && \
     rm -rf /var/lib/apt/lists/*
 
 RUN rustup target add x86_64-unknown-linux-musl
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    cargo install --locked --version 0.9.3 --features cli cargo-about
 
 # cc-rs looks for "x86_64-linux-musl-gcc" by convention, but Debian's
 # musl-tools only ships "musl-gcc". Point cc-rs and the cargo linker at it
@@ -40,10 +43,13 @@ WORKDIR /build
 COPY . .
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/build/target \
-    cargo build --release -p nono-cli --no-default-features \
+    --mount=type=cache,target=/build/target,sharing=locked \
+    cargo build --locked --release -p nono-cli --no-default-features \
         --target x86_64-unknown-linux-musl && \
-    cp target/x86_64-unknown-linux-musl/release/nono /usr/local/bin/nono
+    cp target/x86_64-unknown-linux-musl/release/nono /usr/local/bin/nono && \
+    python3 scripts/generate-third-party-licenses.py --no-default-features \
+        --target x86_64-unknown-linux-musl && \
+    cp target/release-licenses/THIRD_PARTY_LICENSES.txt .
 
 FROM --platform=linux/amd64 alpine:3.21
 
@@ -56,6 +62,7 @@ RUN addgroup -S nono && adduser -S -G nono -s /sbin/nologin nono && \
     mkdir /work
 
 COPY --from=builder /usr/local/bin/nono /usr/bin/nono
+COPY --from=builder /build/LICENSE /build/THIRD_PARTY_LICENSES.txt /usr/share/licenses/nono/
 
 WORKDIR /work
 USER nono

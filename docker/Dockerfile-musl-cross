@@ -33,11 +33,9 @@ RUN rustup target add x86_64-unknown-linux-musl
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     cargo install --locked --version 0.9.3 --features cli cargo-about
 
-# cc-rs looks for "x86_64-linux-musl-gcc" by convention, but Debian's
-# musl-tools only ships "musl-gcc". Point cc-rs and the cargo linker at it
-# explicitly so AWS-LC and other crates with native code find the compiler.
+# Debian's musl-tools ships musl-gcc for cc-rs to compile native dependencies.
+# Keep Rust's default linker for the static PIE executable.
 ENV CC_x86_64_unknown_linux_musl=musl-gcc
-ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
 
 WORKDIR /build
 COPY . .

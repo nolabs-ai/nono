@@ -26,14 +26,14 @@ RUN apk add --no-cache \
     g++ \
     python3
 
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     cargo install --locked --version 0.9.3 --features cli cargo-about
 
 WORKDIR /build
 COPY . .
 
 # Alpine is musl-native: build for the host target, no --target flag needed.
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/build/target,sharing=locked \
     cargo build --locked --release -p nono-cli --no-default-features && \
     cp target/release/nono /usr/local/bin/nono && \

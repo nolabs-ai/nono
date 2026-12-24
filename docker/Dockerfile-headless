@@ -15,13 +15,13 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends pkg-config python3 && \
     rm -rf /var/lib/apt/lists/*
 
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     cargo install --locked --version 0.9.3 --features cli cargo-about
 
 WORKDIR /build
 COPY . .
 
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/build/target,sharing=locked \
     cargo build --locked --release -p nono-cli --no-default-features && \
     cp target/release/nono /usr/local/bin/nono && \

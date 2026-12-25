@@ -339,8 +339,11 @@ mount namespace of its own, without the default masks or the private `/tmp`:
 - Each listed path is bound onto itself with `MOUNT_ATTR_RDONLY`,
   recursively, before Landlock applies. The entry wins over every grant and
   every re-bind at or beneath it.
-- Each directory that lies above a listed path and strictly beneath a
-  writable grant is *pinned*: bound onto itself with unchanged access. A
+- Each directory that lies above a listed path and strictly beneath any
+  writable grant is *pinned*: bound onto itself with unchanged access. The
+  root of a grant needs a pin only if another grant makes its parent
+  writable, and then it lies strictly beneath that grant and gets one.
+  Otherwise Landlock refuses to rename it, as its parent is not writable. A
   mount point cannot be renamed or removed, so the workload cannot move the
   directory aside and create a replacement. The visible cost is `EXDEV` for
   `rename` and `link` across a pin.
@@ -583,7 +586,11 @@ meaning. The library additions are new API only.
   - *Working directories and descriptors* obtained before the bind refer to
     the writable mount beneath it. The child and mediated commands enter
     their working directory again afterwards, and the bootstrap scrubs
-    every descriptor except stdio.
+    every descriptor except stdio. Stdio is checked instead: nono refuses to
+    start when stdin, stdout or stderr is a protected file or any directory.
+    The open mode does not matter, because `/proc/self/fd/N` opens a file
+    again, for writing, on the mount it came from, and `..` leads from one
+    directory to the others.
   - *Host changes.* When the host unlinks or renames over a protected path,
     the kernel detaches the mount and the new file is writable. The Phase 2
     mount watch covers read-only paths and pins, and ends the session. An

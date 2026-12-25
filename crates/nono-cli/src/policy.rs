@@ -4022,6 +4022,33 @@ mod tests {
         }
     }
 
+    /// `/dev/pts` holds the terminals of every session of the user. A session's
+    /// own terminal is covered by `/dev/tty` and by `/dev/stdin`, `/dev/stdout`
+    /// and `/dev/stderr`, which are resolved in the sandboxed child.
+    #[test]
+    fn test_no_group_grants_all_pseudo_terminals() {
+        let policy = load_embedded_policy().expect("embedded policy must parse");
+        for (name, group) in &policy.groups {
+            let Some(allow) = group.allow.as_ref() else {
+                continue;
+            };
+            if group.platform.as_deref() == Some("macos") {
+                continue;
+            }
+            for path in allow
+                .read
+                .iter()
+                .chain(&allow.write)
+                .chain(&allow.readwrite)
+            {
+                assert!(
+                    !["/dev", "/dev/pts"].contains(&path.trim_end_matches('/')),
+                    "group '{name}' must not grant '{path}': it exposes other sessions' terminals"
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_linux_compat_groups_expose_expected_paths() {
         let policy = load_embedded_policy().expect("embedded policy must parse");

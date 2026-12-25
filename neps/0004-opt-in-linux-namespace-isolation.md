@@ -33,6 +33,9 @@ Partially implemented as of 2026-11-11:
 - Phase 2 mount masks and private `/tmp` (`linux.isolate.mounts`,
   `extra_masks`), with the effective isolation set recorded in sandbox state
   and reported by `nono why`.
+- Read-only paths (`linux.isolate.read_only`,
+  [#2310](https://github.com/nolabs-ai/nono/issues/2310)): a proposed
+  amendment, not yet accepted.
 - Pending: SOCKS5, packaged AppArmor support and external-namespace
   detection.
   Reverse forwarding remains deferred; WSL2 support remains unverified.
@@ -321,6 +324,40 @@ not prevent nested user/mount namespaces inside the sandbox (the #1980
 use case) — a workload-created namespace is subject to the same Landlock
 rules it already inherited, so nesting does not weaken enforcement.
 
+**Read-only paths (`user` + `mnt`; proposed amendment, #2310).**
+
+Landlock only adds access, so a path beneath a writable directory cannot be
+made read-only. Agents need exactly that: they must write their own
+configuration directory, while a few files in it (settings, hooks, plugins)
+decide what a later session, possibly an unsandboxed one, executes.
+`.git/hooks` and `.git/config` in a writable repository are the same case
+(#2157).
+
+`isolate.read_only` lists such paths. It uses the Phase 2 mechanism, in a
+mount namespace of its own, without the default masks or the private `/tmp`:
+
+- Each listed path is bound onto itself with `MOUNT_ATTR_RDONLY`,
+  recursively, before Landlock applies. The entry wins over every grant and
+  every re-bind at or beneath it.
+- Each directory that lies above a listed path and strictly beneath any
+  writable grant is *pinned*: bound onto itself with unchanged access. The
+  root of a grant needs a pin only if another grant makes its parent
+  writable, and then it lies strictly beneath that grant and gets one.
+  Otherwise Landlock refuses to rename it, as its parent is not writable. A
+  mount point cannot be renamed or removed, so the workload cannot move the
+  directory aside and create a replacement. The visible cost is `EXDEV` for
+  `rename` and `link` across a pin.
+- A path that does not exist, or that is reached through a symlink in a
+  writable directory, is a startup error. Skipping it would leave a path the
+  workload can create or repoint.
+- Mediated commands (`command_policies`) run outside the session's
+  namespaces, so they join its mount namespace whenever `read_only` is set.
+  Together with `mounts` they would lose the paths only they are granted, so
+  that combination is a configuration error for now.
+
+This is a per-path write denial for Linux. A typed, cross-platform
+`deny_write`, as discussed in #2310, could lower to it.
+
 **Parallel track (not namespace work): Landlock ABI currency.**
 
 The `landlock` crate nono already ships (0.4.7) exposes ABI V7
@@ -406,20 +443,21 @@ existing `linux.af_unix_mediation` precedent):
       "ipc": true,            // may also be set without network
       "uts": true,
       "mounts": true,         // Phase 2: user+mnt, default mask list
-      "extra_masks": ["/opt/corp/agent.sock"]  // Phase 2: additive only
+      "extra_masks": ["/opt/corp/agent.sock"], // Phase 2: additive only
+      "read_only": ["$HOME/.agent/hooks"]      // read-only paths; does not need mounts
     }
   }
 }
 ```
 
 Current CLI: `--isolate net,loopback,ipc,uts,mounts` (comma list).
-`extra_masks` is profile-only.
+`extra_masks` and `read_only` are profile-only.
 
 **Merge semantics.** The boolean `isolate` fields merge like `network.block`:
 logical OR across every profile layer, packs and the CLI. Any layer can turn
 a namespace on and no layer can turn it off, so `extends` can never strip
-isolation that a base requested. `extra_masks` merges by deduplicated
-append. There is no `--no-isolate`. An operator who does not want a pack's
+isolation that a base requested. `extra_masks` and `read_only` merge by
+deduplicated append. There is no `--no-isolate`. An operator who does not want a pack's
 isolation does not use that pack.
 `nono why` and the startup diagnostics report the effective isolation set
 and, when a namespace was requested but unavailable, which layer refused
@@ -543,6 +581,27 @@ meaning. The library additions are new API only.
   affects syscall mediation. Symlinked `$XDG_RUNTIME_DIR` and bind-mount
   interactions with granted paths need dedicated tests on both plain and
   symlink-heavy layouts.
+- **Read-only paths** (proposed amendment, #2310). The boundary is the mount,
+  so it holds only while every way to the file goes through it:
+  - *Working directories and descriptors* obtained before the bind refer to
+    the writable mount beneath it. The child and mediated commands enter
+    their working directory again afterwards, and the bootstrap scrubs
+    every descriptor except stdio. Stdio is checked instead: nono refuses to
+    start when stdin, stdout or stderr is a protected file or any directory.
+    The open mode does not matter, because `/proc/self/fd/N` opens a file
+    again, for writing, on the mount it came from, and `..` leads from one
+    directory to the others.
+  - *Host changes.* When the host unlinks or renames over a protected path,
+    the kernel detaches the mount and the new file is writable. The Phase 2
+    mount watch covers read-only paths and pins, and ends the session. An
+    atomic rename leaves the same window of milliseconds as for masks.
+  - *Supervisor-opened paths* (`capability_elevation`) would bypass the
+    mount, so the combination is rejected.
+  - *Aliases* that exist before the session, such as a hard link or a second
+    bind mount in a writable grant, are not covered. The workload cannot
+    create one: `link` across the mount fails.
+  - *Other processes' roots* (`/proc/<pid>/root`) are out of reach, because
+    the workload has no `ptrace` access outside its user namespace.
 - **Library/CLI boundary.** Mechanism (`NamespaceSpec`, probe, apply) in
   `nono`; every policy decision (default masks, mode interactions, UX,
   bridge wiring) in `nono-cli`/`nono-proxy`. The library never hardcodes a
@@ -557,8 +616,8 @@ meaning. The library additions are new API only.
   is reachable only from inside the child's netns. That is a tighter
   boundary than the host loopback listener, which any host process can
   reach.
-- **Profile trust.** `extra_masks` is additive-only; no profile layer may
-  remove a default mask. A pack cannot use `isolate` to widen anything:
+- **Profile trust.** `extra_masks` and `read_only` are additive-only; no
+  profile layer may remove a default mask or a protected path. A pack cannot use `isolate` to widen anything:
   every field only narrows, and OR-merge semantics mean no layer can
   remove isolation a base requested.
 - **What this does not fix.** Proxy-layer (L7) policy bugs become *more*

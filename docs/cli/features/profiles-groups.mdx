@@ -706,6 +706,14 @@ Groups use a structured allow/deny taxonomy:
 
 - **`system_write_linux`** — Linux paths requiring write for temp files and devices ([source](https://github.com/nolabs-ai/nono/blob/main/crates/nono-cli/data/policy.json#L309))
 
+<Note>
+  On Linux, no group grants `/dev/pts`, which holds the terminals of all your
+  sessions. A sandboxed program can still use the terminal it runs in. A profile
+  that grants `/dev/ptmx`, for programs that create terminals, needs
+  `/dev/pts` too: add it to `filesystem.allow`. This also gives access to your
+  other terminals.
+</Note>
+
 - **`linux_runtime_state`** — Linux runtime state paths for host session and service integration ([source](https://github.com/nolabs-ai/nono/blob/main/crates/nono-cli/data/policy.json#L267))
 
 - **`linux_sysfs_read`** — Linux sysfs paths for kernel and device state inspection ([source](https://github.com/nolabs-ai/nono/blob/main/crates/nono-cli/data/policy.json#L277))

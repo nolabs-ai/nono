@@ -258,7 +258,6 @@
           "/dev/stdout",
           "/dev/stderr",
           "/dev/fd",
-          "/dev/pts",
           "/proc/self",
           "/proc/cpuinfo",
           "/proc/meminfo",
@@ -324,7 +323,6 @@
           "/dev/stdout",
           "/dev/stderr",
           "/dev/fd",
-          "/dev/pts",
           "/proc/self/fd",
           "$TMPDIR"
         ]

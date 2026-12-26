@@ -562,6 +562,11 @@ mod tests {
         let resolved = resolve_network_profile(&policy, "minimal").unwrap();
         // Minimal only has llm_apis
         assert!(resolved.hosts.contains(&"api.openai.com".to_string()));
+        assert!(
+            resolved
+                .hosts
+                .contains(&"api.trustedrouter.com".to_string())
+        );
         // Should not have package registries
         assert!(!resolved.hosts.contains(&"registry.npmjs.org".to_string()));
     }

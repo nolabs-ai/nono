@@ -2330,6 +2330,13 @@ fn wait_for_child_with_pty(
             service_off_thread_prompts(Some(pty));
         }
 
+        // Drain reparented orphans on Linux (e.g. when running as PID 1 of a
+        // PID namespace); if the primary child was among them, return its status.
+        #[cfg(target_os = "linux")]
+        if let Some(status) = reap_reparented_orphans(child) {
+            return Ok(status);
+        }
+
         match waitpid(child, Some(WaitPidFlag::WNOHANG)) {
             Ok(WaitStatus::StillAlive) => {
                 // Like the supervisor loops, the startup timeout applies only
@@ -2374,6 +2381,54 @@ fn startup_timeout_should_terminate(pty_interactive: Option<bool>) -> bool {
 }
 
 /// Wait for child process, handling EINTR from signals.
+///
+/// On Linux, also drains reparented orphans (for example when `nono run` is
+/// PID 1 of a PID namespace or a child subreaper) so detached descendants do
+/// not linger as zombies until `child` exits. Children registered in
+/// [`crate::owned_children`] are left for their owning supervisor threads.
+#[cfg(target_os = "linux")]
+fn wait_for_child(child: Pid) -> Result<WaitStatus> {
+    loop {
+        if let Some(status) = reap_reparented_orphans(child) {
+            return Ok(status);
+        }
+
+        match waitpid(child, Some(WaitPidFlag::WNOHANG)) {
+            Ok(WaitStatus::StillAlive) => {}
+            Ok(WaitStatus::Stopped(_, _) | WaitStatus::Continued(_)) => {}
+            Ok(status) => return Ok(status),
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(e) => {
+                return Err(NonoError::SandboxInit(format!("waitpid() failed: {}", e)));
+            }
+        }
+
+        // Block until any child (either `child` or a reparented orphan) exits,
+        // leaving its status intact (`WNOWAIT`) so `reap_reparented_orphans`
+        // can inspect `owned_children` under its lock before reaping.
+        match waitid(Id::All, WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT) {
+            Ok(WaitStatus::Exited(pid, _) | WaitStatus::Signaled(pid, _, _)) => {
+                // If the only exited child belongs to another thread via
+                // `owned_children`, yield briefly instead of spinning while
+                // that thread collects it.
+                if pid != child
+                    && u32::try_from(pid.as_raw())
+                        .is_ok_and(|raw| crate::owned_children::lock().contains(&raw))
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            Ok(_) => {}
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(e) => {
+                return Err(NonoError::SandboxInit(format!("waitid() failed: {}", e)));
+            }
+        }
+    }
+}
+
+/// Wait for child process, handling EINTR from signals.
+#[cfg(not(target_os = "linux"))]
 fn wait_for_child(child: Pid) -> Result<WaitStatus> {
     loop {
         match waitpid(child, Some(WaitPidFlag::empty())) {
@@ -7108,6 +7163,83 @@ mod orphan_reap_tests {
                     reap_reparented_orphans(pid),
                     Some(WaitStatus::Exited(pid, 5))
                 );
+            },
+        );
+    }
+
+    #[test]
+    // `wait_for_child` reaps the primary child directly via waitpid/waitid.
+    #[allow(clippy::zombie_processes)]
+    fn wait_for_child_reaps_orphans_while_primary_runs() {
+        isolated("wait_for_child_reaps_orphans_while_primary_runs", || {
+            // Become a subreaper so detached grandchildren reparent to this
+            // isolated test process just like PID 1 in a PID namespace.
+            // SAFETY: PR_SET_CHILD_SUBREAPER takes a plain integer flag.
+            let ret = unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
+            assert_eq!(
+                ret,
+                0,
+                "PR_SET_CHILD_SUBREAPER failed: {}",
+                std::io::Error::last_os_error()
+            );
+
+            // Spawn a direct child that creates a short-lived detached
+            // grandchild, records the grandchild's PID, and polls until the
+            // grandchild disappears from /proc (meaning our `wait_for_child`
+            // reaped it while the direct child was still running).
+            let script = r#"
+                orphan_pid_file=$(mktemp)
+                sh -c 'sleep 0.05 & echo $! > "$1"' _ "$orphan_pid_file"
+                orphan_pid=$(cat "$orphan_pid_file")
+                rm -f "$orphan_pid_file"
+                i=0
+                while [ "$i" -lt 40 ]; do
+                    if [ ! -e "/proc/$orphan_pid" ]; then
+                        exit 0
+                    fi
+                    sleep 0.05
+                    i=$((i + 1))
+                done
+                exit 42
+            "#;
+            let primary = Command::new("sh")
+                .args(["-c", script])
+                .spawn()
+                .expect("spawn primary child");
+            let pid = Pid::from_raw(i32::try_from(primary.id()).expect("pid fits i32"));
+
+            let status = wait_for_child(pid).expect("wait_for_child");
+            assert_eq!(
+                status,
+                WaitStatus::Exited(pid, 0),
+                "reparented orphan should be reaped while primary child is still running"
+            );
+        });
+    }
+
+    #[test]
+    // `wait_for_child` reaps `primary`; `owned` is reaped via `owned.wait()`.
+    #[allow(clippy::zombie_processes)]
+    fn wait_for_child_leaves_owned_children_to_their_owner() {
+        isolated(
+            "wait_for_child_leaves_owned_children_to_their_owner",
+            || {
+                let mut owned =
+                    crate::owned_children::spawn(Command::new("sh").args(["-c", "exit 9"]))
+                        .expect("spawn owned child");
+                wait_until_terminated(owned.id());
+
+                let primary = Command::new("sh")
+                    .args(["-c", "sleep 0.1; exit 4"])
+                    .spawn()
+                    .expect("spawn primary child");
+                let pid = Pid::from_raw(i32::try_from(primary.id()).expect("pid fits i32"));
+
+                let status = wait_for_child(pid).expect("wait_for_child");
+                assert_eq!(status, WaitStatus::Exited(pid, 4));
+
+                let owned_status = owned.wait().expect("owner still reaps its child");
+                assert_eq!(owned_status.code(), Some(9));
             },
         );
     }

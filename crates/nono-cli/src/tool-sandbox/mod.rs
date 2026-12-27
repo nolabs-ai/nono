@@ -642,6 +642,8 @@ mod admit_command_cwd_tests {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use self::audit_context::ToolSandboxAuditContext;
+#[cfg(target_os = "linux")]
+pub(crate) use self::policy::argv_matcher_matches;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use self::policy::*;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -30,7 +30,7 @@ use nono::supervisor::remote::{
 };
 use nono::supervisor::{ApprovalDecision, ApprovalRequest, AuditEntry};
 use nono::{NonoError, Result};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -133,11 +133,21 @@ pub trait PolicySource: Send + Sync {
     fn policy(&self, identity: &Identity, request: &RemotePolicyRequest) -> Result<ServedBundle>;
 }
 
+/// An approval decision together with the backend name recorded in the audit log.
+#[derive(Debug, Clone)]
+pub struct Decided {
+    /// The approval decision returned to the guest.
+    pub decision: ApprovalDecision,
+    /// Name of the backend recorded in the audit log for this decision.
+    pub backend: String,
+}
+
 /// Who answers a VM's approval requests.
 pub trait Decider: Send + Sync {
     /// Decide `request` for `identity`, whose session enforces `policy`.
-    /// `backend` is the approval backend the policy names for the request,
-    /// when it names one.
+    /// `backend` is the approval backend the guest named for the request,
+    /// when it named one; treat it as untrusted context unless verified
+    /// against the host's own policy.
     fn decide(
         &self,
         identity: &Identity,
@@ -146,7 +156,27 @@ pub trait Decider: Send + Sync {
         request: &ApprovalRequest,
     ) -> ApprovalDecision;
 
-    /// Name recorded in the audit log.
+    /// Decide `request` and return the backend name that answered it for the
+    /// audit log.
+    ///
+    /// Implementers that dispatch across multiple named backends should
+    /// override this method so each audit entry records the answering backend
+    /// rather than the fallback [`Self::name`].
+    fn decide_named(
+        &self,
+        identity: &Identity,
+        policy: &RemoteAssignment,
+        backend: Option<&str>,
+        request: &ApprovalRequest,
+    ) -> Decided {
+        Decided {
+            decision: self.decide(identity, policy, backend, request),
+            backend: self.name().to_string(),
+        }
+    }
+
+    /// Fallback name recorded in the audit log when no per-decision backend
+    /// name is supplied.
     fn name(&self) -> &str;
 }
 
@@ -320,15 +350,11 @@ impl VmHost {
     /// Returns an error when the connection ends abnormally or the guest
     /// breaks the protocol; the connection is then closed.
     pub fn handle_connection<S: Read + Write>(&self, mut stream: S) -> Result<()> {
-        let mut unacknowledged = HashSet::new();
+        let mut unacknowledged = HashMap::new();
         let result = self.exchange(&mut stream, &mut unacknowledged);
-        for request_id in unacknowledged {
+        for (request_id, backend) in unacknowledged {
             self.audit(|audit| {
-                audit.record_decision_acknowledgement(
-                    request_id.clone(),
-                    false,
-                    self.decider.name().to_string(),
-                )
+                audit.record_decision_acknowledgement(request_id.clone(), false, backend.clone())
             });
         }
         result
@@ -337,7 +363,7 @@ impl VmHost {
     fn exchange<S: Read + Write>(
         &self,
         stream: &mut S,
-        unacknowledged: &mut HashSet<String>,
+        unacknowledged: &mut HashMap<String, String>,
     ) -> Result<()> {
         loop {
             let payload = match read_frame(stream, MAX_DECISION_MESSAGE_SIZE) {
@@ -353,8 +379,8 @@ impl VmHost {
                     self.serve_policy(stream, &request)?;
                 }
                 IncomingGuestMessage::Tagged(GuestMessage::ApprovalRequest(request)) => {
-                    let response = self.decide(&request);
-                    unacknowledged.insert(response.request_id.clone());
+                    let (response, backend) = self.decide(&request);
+                    unacknowledged.insert(response.request_id.clone(), backend);
                     write_message(
                         stream,
                         &HostMessage::ApprovalResponse(response),
@@ -364,12 +390,12 @@ impl VmHost {
                 IncomingGuestMessage::Tagged(GuestMessage::Ack(RemoteApprovalAck {
                     request_id,
                 })) => {
-                    if unacknowledged.remove(&request_id) {
+                    if let Some(backend) = unacknowledged.remove(&request_id) {
                         self.audit(|audit| {
                             audit.record_decision_acknowledgement(
                                 request_id.clone(),
                                 true,
-                                self.decider.name().to_string(),
+                                backend.clone(),
                             )
                         });
                     }
@@ -532,36 +558,56 @@ impl VmHost {
         })
     }
 
-    fn decide(&self, request: &RemoteApprovalRequest) -> RemoteApprovalResponse {
+    fn decide(&self, request: &RemoteApprovalRequest) -> (RemoteApprovalResponse, String) {
         let started = Instant::now();
         let identity = Identity {
             vm: self.vm.clone(),
             session: request.session.clone(),
         };
         let claimed = request.policy_version.as_deref();
-        let mut decision = match self.session_policy(&identity, claimed) {
-            Some(policy) if Some(policy.content_digest.as_str()) == claimed => self.decider.decide(
-                &identity,
-                &policy,
-                request.backend.as_deref(),
-                &request.request,
-            ),
-            Some(_) => ApprovalDecision::Denied {
-                reason: "request carries a policy version this session was not given".to_string(),
+        let Decided {
+            mut decision,
+            backend,
+        } = match self.session_policy(&identity, claimed) {
+            Some(policy) if Some(policy.content_digest.as_str()) == claimed => {
+                self.decider.decide_named(
+                    &identity,
+                    &policy,
+                    request.backend.as_deref(),
+                    &request.request,
+                )
+            }
+            Some(_) => Decided {
+                decision: ApprovalDecision::Denied {
+                    reason: "request carries a policy version this session was not given"
+                        .to_string(),
+                },
+                backend: self.decider.name().to_string(),
             },
-            None => ApprovalDecision::Denied {
-                reason: "no policy was served to this session".to_string(),
+            None => Decided {
+                decision: ApprovalDecision::Denied {
+                    reason: "no policy was served to this session".to_string(),
+                },
+                backend: self.decider.name().to_string(),
             },
         };
-        if !self.record_decision(&request.request, &decision, started) {
+        let backend = if backend.is_empty() {
+            self.decider.name().to_string()
+        } else {
+            backend
+        };
+        if !self.record_decision(&request.request, &decision, &backend, started) {
             decision = ApprovalDecision::Denied {
                 reason: "the host could not audit this decision".to_string(),
             };
         }
-        RemoteApprovalResponse {
-            request_id: request.request.request_id().to_string(),
-            decision,
-        }
+        (
+            RemoteApprovalResponse {
+                request_id: request.request.request_id().to_string(),
+                decision,
+            },
+            backend,
+        )
     }
 
     /// Answer a version 1 or 2 guest, which fetches no policy: there is no
@@ -575,7 +621,7 @@ impl VmHost {
         let decision = ApprovalDecision::Denied {
             reason: "the guest fetched no policy from this host".to_string(),
         };
-        self.record_decision(&request.request, &decision, started);
+        self.record_decision(&request.request, &decision, self.decider.name(), started);
         let request_id = request.request.request_id().to_string();
         write_message(
             stream,
@@ -606,13 +652,14 @@ impl VmHost {
         &self,
         request: &ApprovalRequest,
         decision: &ApprovalDecision,
+        backend: &str,
         started: Instant,
     ) -> bool {
         let entry = AuditEntry {
             timestamp: SystemTime::now(),
             request: request.clone(),
             decision: decision.clone(),
-            backend: self.decider.name().to_string(),
+            backend: backend.to_string(),
             duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         };
         self.audit(|audit| audit.record_capability_decision(entry))
@@ -1201,6 +1248,129 @@ mod tests {
         assert_eq!(
             content_digest_of(&bundle.manifest),
             bundle.assignment.content_digest
+        );
+    }
+
+    #[test]
+    fn audit_records_per_decision_backend_name() {
+        struct PerBackendDecider;
+
+        impl Decider for PerBackendDecider {
+            fn decide(
+                &self,
+                _: &Identity,
+                _: &RemoteAssignment,
+                _: Option<&str>,
+                _: &ApprovalRequest,
+            ) -> ApprovalDecision {
+                ApprovalDecision::Denied {
+                    reason: "unexpected fallback".into(),
+                }
+            }
+
+            fn decide_named(
+                &self,
+                _: &Identity,
+                _: &RemoteAssignment,
+                _: Option<&str>,
+                request: &ApprovalRequest,
+            ) -> Decided {
+                match request {
+                    ApprovalRequest::Capability { path, .. }
+                        if path.starts_with("/srv/allowed") =>
+                    {
+                        Decided {
+                            decision: ApprovalDecision::Granted,
+                            backend: "strict_cap".into(),
+                        }
+                    }
+                    _ => Decided {
+                        decision: ApprovalDecision::Denied {
+                            reason: "denied by net".into(),
+                        },
+                        backend: "strict_net".into(),
+                    },
+                }
+            }
+
+            fn name(&self) -> &str {
+                "profile"
+            }
+        }
+
+        let audit_dir = tempfile::tempdir().expect("audit dir");
+        let policy = Arc::new(Static(Mutex::new(bundle(1))));
+        let host = Arc::new(
+            VmHost::new(
+                "vm-1".into(),
+                audit_dir.path().to_path_buf(),
+                policy as Arc<dyn PolicySource>,
+                Arc::new(PerBackendDecider),
+            )
+            .expect("host"),
+        );
+
+        let (mut guest, served) = connect(&host);
+        let digest = fetch(&mut guest, None).assignment.content_digest;
+
+        assert!(ask(&mut guest, "r-cap", "/srv/allowed/a.txt", &digest).is_granted());
+        ack(&mut guest, "r-cap");
+        assert!(ask(&mut guest, "r-deny", "/etc/shadow", &digest).is_denied());
+        // Leave r-deny unacknowledged so disconnect records its backend too.
+        drop(guest);
+        served.join().expect("host thread").expect("clean close");
+
+        let verified = nono::audit::verify_audit_log(audit_dir.path(), None).expect("verify");
+        assert!(verified.records_verified, "audit chain must verify");
+
+        let mut decision_backends: BTreeMap<String, String> = BTreeMap::new();
+        let mut ack_backends: BTreeMap<String, (bool, String)> = BTreeMap::new();
+        let log_text =
+            std::fs::read_to_string(audit_dir.path().join(nono::audit::AUDIT_EVENTS_FILENAME))
+                .expect("audit log");
+        for line in log_text.lines() {
+            let record: serde_json::Value = serde_json::from_str(line).expect("record");
+            let event = &record["event"];
+            match event["type"].as_str() {
+                Some("capability_decision") => {
+                    let id = event["entry"]["request"]["request_id"]
+                        .as_str()
+                        .expect("request_id")
+                        .to_string();
+                    let backend = event["entry"]["backend"]
+                        .as_str()
+                        .expect("backend")
+                        .to_string();
+                    decision_backends.insert(id, backend);
+                }
+                Some("decision_acknowledgement") => {
+                    let id = event["request_id"]
+                        .as_str()
+                        .expect("request_id")
+                        .to_string();
+                    let acknowledged = event["acknowledged"].as_bool().expect("acknowledged");
+                    let decider = event["decider"].as_str().expect("decider").to_string();
+                    ack_backends.insert(id, (acknowledged, decider));
+                }
+                _ => {}
+            }
+        }
+
+        assert_eq!(
+            decision_backends.get("r-cap").map(String::as_str),
+            Some("strict_cap")
+        );
+        assert_eq!(
+            decision_backends.get("r-deny").map(String::as_str),
+            Some("strict_net")
+        );
+        assert_eq!(
+            ack_backends.get("r-cap"),
+            Some(&(true, "strict_cap".to_string()))
+        );
+        assert_eq!(
+            ack_backends.get("r-deny"),
+            Some(&(false, "strict_net".to_string()))
         );
     }
 }

@@ -549,7 +549,7 @@ fn env_matchers_match(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn argv_matcher_matches(
+pub(crate) fn argv_matcher_matches(
     matcher: &crate::command_policy::ArgvMatcherConfig,
     args: &[String],
 ) -> bool {

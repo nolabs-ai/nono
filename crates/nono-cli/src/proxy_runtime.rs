@@ -2228,7 +2228,7 @@ impl Drop for ScopedEnvVars {
     }
 }
 
-fn endpoint_policy_to_proxy_policy(
+pub(crate) fn endpoint_policy_to_proxy_policy(
     config: &CommandPoliciesConfig,
     policy: &EndpointPolicyConfig,
 ) -> ProxyEndpointPolicyConfig {
@@ -2842,7 +2842,7 @@ fn synthesize_credential_provider_proxy_config(
     }))
 }
 
-fn provider_route_prefix(route_name: &str, index: usize, total: usize) -> String {
+pub(crate) fn provider_route_prefix(route_name: &str, index: usize, total: usize) -> String {
     if total <= 1 {
         route_name.to_string()
     } else {

@@ -111,6 +111,60 @@ pub struct ReverseProxyCtx<'a> {
     pub approval_backends: Option<crate::approval::ApprovalBackendRegistry>,
     /// Optional supervisor capture backend for command-backed credentials.
     pub credential_capture_backend: Option<Arc<dyn CredentialCaptureBackend>>,
+    /// Optional external/enterprise upstream proxy configuration.
+    pub external_proxy: Option<&'a crate::config::ExternalProxyConfig>,
+    /// Host bypass matcher for the external upstream proxy.
+    pub bypass_matcher: Option<&'a crate::external::BypassMatcher>,
+}
+
+/// Resolve whether a reverse-proxy upstream request should chain through
+/// the configured external/enterprise proxy.
+///
+/// Returns `Ok(Some(proxy_addr))` when `external_proxy` is configured and
+/// `upstream_host` does not match `bypass_matcher`, `Ok(None)` when the
+/// request should connect directly, or `Err(ProxyError::ExternalProxy(_))`
+/// (after writing a 502 response and recording an audit denial) when
+/// unsupported external-proxy authentication is configured.
+async fn resolve_reverse_external_proxy<'a>(
+    ctx: &'a ReverseProxyCtx<'a>,
+    upstream_host: &str,
+    service: &str,
+    event_ctx: &audit::EventContext<'_>,
+    stream: &mut TcpStream,
+) -> Result<Option<&'a str>> {
+    let Some(ext) = ctx.external_proxy else {
+        return Ok(None);
+    };
+    if ctx
+        .bypass_matcher
+        .is_some_and(|matcher| !matcher.is_empty() && matcher.matches(upstream_host))
+    {
+        debug!(
+            "reverse_proxy: bypassing external proxy for upstream host {}",
+            upstream_host
+        );
+        return Ok(None);
+    }
+    if ext.auth.is_some() {
+        let msg = "external proxy authentication is configured but not yet \
+             implemented; remove the auth section from the external proxy \
+             config or wait for a future release";
+        let deny_ctx = audit::EventContext {
+            denial_category: Some(nono::undo::NetworkAuditDenialCategory::UpstreamConnectFailed),
+            ..event_ctx.clone()
+        };
+        audit::log_denied(
+            ctx.audit_log,
+            audit::ProxyMode::Reverse,
+            &deny_ctx,
+            service,
+            0,
+            msg,
+        );
+        send_error(stream, 502, "Bad Gateway").await?;
+        return Err(ProxyError::ExternalProxy(msg.to_string()));
+    }
+    Ok(Some(ext.address.as_str()))
 }
 
 /// Handle a non-CONNECT HTTP request (reverse proxy mode).
@@ -588,6 +642,88 @@ pub async fn handle_reverse_proxy(
     };
 
     let upstream_authority = format_host_header(upstream_scheme, &upstream_host, upstream_port);
+
+    if let Some(proxy_addr) =
+        resolve_reverse_external_proxy(ctx, &upstream_host, &service, &success_ctx, stream).await?
+    {
+        let mut request = Zeroizing::new(format!(
+            "{} {} HTTP/1.1\r\nHost: {}\r\n",
+            method, upstream_path_full, upstream_authority
+        ));
+        if let Some(cred) = cred {
+            inject_credential_for_mode(cred, &mut request);
+        }
+        let injected_header_names = injected_credential_header_names(cred);
+        for (name, value) in &filtered_headers {
+            if injected_header_names
+                .iter()
+                .any(|header| name.eq_ignore_ascii_case(header))
+            {
+                continue;
+            }
+            if name.contains(['\r', '\n']) || value.contains(['\r', '\n']) {
+                warn!("dropping header with CRLF in name or value: {:?}", name);
+                continue;
+            }
+            request.push_str(name);
+            request.push_str(": ");
+            request.push_str(value);
+            request.push_str("\r\n");
+        }
+        request.push_str("Connection: close\r\n");
+        if should_reframe_with_content_length(remaining_header) {
+            request.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        }
+        request.push_str("\r\n");
+
+        let connector = route.tls_connector.as_ref().unwrap_or(ctx.tls_connector);
+        let upstream_spec = UpstreamSpec {
+            scheme: upstream_scheme,
+            host: &upstream_host,
+            port: upstream_port,
+            strategy: UpstreamStrategy::ExternalProxy {
+                proxy_addr,
+                proxy_auth_header: None,
+            },
+            tls_connector: connector,
+        };
+        let audit_ctx = AuditCtx {
+            log: ctx.audit_log,
+            mode: audit::ProxyMode::Reverse,
+            event_ctx: success_ctx.clone(),
+            target: &service,
+            method: &method,
+            path: &upstream_path,
+        };
+        if let Err(e) = forward::forward_request_closing_inbound(
+            stream,
+            request.as_bytes(),
+            &body,
+            upstream_spec,
+            audit_ctx,
+        )
+        .await
+        {
+            warn!("Upstream connection failed: {}", e);
+            send_error(stream, 502, "Bad Gateway").await?;
+            let deny_ctx = audit::EventContext {
+                denial_category: Some(
+                    nono::undo::NetworkAuditDenialCategory::UpstreamConnectFailed,
+                ),
+                ..success_ctx
+            };
+            audit::log_denied(
+                ctx.audit_log,
+                audit::ProxyMode::Reverse,
+                &deny_ctx,
+                &service,
+                0,
+                &e.to_string(),
+            );
+        }
+        return Ok(());
+    }
+
     let scheme_str = match upstream_scheme {
         UpstreamScheme::Https => "https",
         UpstreamScheme::Http => "http",
@@ -899,6 +1035,18 @@ async fn handle_spiffe_route(
     }
     request.push_str("\r\n");
 
+    let strategy =
+        match resolve_reverse_external_proxy(ctx, &upstream_host, service, &success_ctx, stream)
+            .await?
+        {
+            Some(proxy_addr) => UpstreamStrategy::ExternalProxy {
+                proxy_addr,
+                proxy_auth_header: None,
+            },
+            None => UpstreamStrategy::Direct {
+                resolved_addrs: &check.resolved_addrs,
+            },
+        };
     let default_connector = route
         .tls_connector
         .as_ref()
@@ -909,9 +1057,7 @@ async fn handle_spiffe_route(
         scheme: upstream_scheme,
         host: &upstream_host,
         port: upstream_port,
-        strategy: UpstreamStrategy::Direct {
-            resolved_addrs: &check.resolved_addrs,
-        },
+        strategy,
         tls_connector: connector,
     };
     let audit_ctx = AuditCtx {
@@ -1498,7 +1644,102 @@ async fn handle_oauth2_like(
         None => return Ok(()),
     };
 
+    let (auth_mechanism, injection_mode) = if spiffe_context.is_some() {
+        (
+            nono::undo::NetworkAuditAuthMechanism::SpiffeOAuthAssertion,
+            nono::undo::NetworkAuditInjectionMode::OAuth2,
+        )
+    } else {
+        (
+            nono::undo::NetworkAuditAuthMechanism::PhantomHeader,
+            nono::undo::NetworkAuditInjectionMode::OAuth2,
+        )
+    };
+    let success_event = audit::EventContext {
+        route_id: Some(service),
+        auth_mechanism: Some(auth_mechanism),
+        auth_outcome: Some(nono::undo::NetworkAuditAuthOutcome::Succeeded),
+        managed_credential_active: Some(true),
+        injection_mode: Some(injection_mode),
+        spiffe_context,
+        ..audit::EventContext::default()
+    };
+
     let upstream_authority = format_host_header(upstream_scheme, &upstream_host, upstream_port);
+
+    if let Some(proxy_addr) =
+        resolve_reverse_external_proxy(ctx, &upstream_host, service, &success_event, stream).await?
+    {
+        let mut request = Zeroizing::new(format!(
+            "{} {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n",
+            method,
+            upstream_path_full,
+            upstream_authority,
+            access_token.as_str()
+        ));
+        for (name, value) in &filtered_headers {
+            if name.contains(['\r', '\n']) || value.contains(['\r', '\n']) {
+                warn!("dropping header with CRLF in name or value: {:?}", name);
+                continue;
+            }
+            request.push_str(name);
+            request.push_str(": ");
+            request.push_str(value);
+            request.push_str("\r\n");
+        }
+        request.push_str("Connection: close\r\n");
+        if should_reframe_with_content_length(remaining_header) {
+            request.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        }
+        request.push_str("\r\n");
+
+        let connector = route.tls_connector.as_ref().unwrap_or(ctx.tls_connector);
+        let upstream_spec = UpstreamSpec {
+            scheme: upstream_scheme,
+            host: &upstream_host,
+            port: upstream_port,
+            strategy: UpstreamStrategy::ExternalProxy {
+                proxy_addr,
+                proxy_auth_header: None,
+            },
+            tls_connector: connector,
+        };
+        let audit_ctx = AuditCtx {
+            log: ctx.audit_log,
+            mode: audit::ProxyMode::Reverse,
+            event_ctx: success_event.clone(),
+            target: service,
+            method,
+            path: upstream_path,
+        };
+        if let Err(e) = forward::forward_request_closing_inbound(
+            stream,
+            request.as_bytes(),
+            &body,
+            upstream_spec,
+            audit_ctx,
+        )
+        .await
+        {
+            warn!("Upstream connection failed: {}", e);
+            send_error(stream, 502, "Bad Gateway").await?;
+            audit::log_denied(
+                ctx.audit_log,
+                audit::ProxyMode::Reverse,
+                &audit::EventContext {
+                    denial_category: Some(
+                        nono::undo::NetworkAuditDenialCategory::UpstreamConnectFailed,
+                    ),
+                    ..success_event
+                },
+                service,
+                0,
+                &e.to_string(),
+            );
+        }
+        return Ok(());
+    }
+
     let scheme_str = match upstream_scheme {
         UpstreamScheme::Https => "https",
         UpstreamScheme::Http => "http",
@@ -1527,27 +1768,6 @@ async fn handle_oauth2_like(
         .unwrap_or(ctx.default_tls_config);
     ctx.upstream_pool
         .pin_host(&upstream_host, &check.resolved_addrs);
-
-    let (auth_mechanism, injection_mode) = if spiffe_context.is_some() {
-        (
-            nono::undo::NetworkAuditAuthMechanism::SpiffeOAuthAssertion,
-            nono::undo::NetworkAuditInjectionMode::OAuth2,
-        )
-    } else {
-        (
-            nono::undo::NetworkAuditAuthMechanism::PhantomHeader,
-            nono::undo::NetworkAuditInjectionMode::OAuth2,
-        )
-    };
-    let success_event = audit::EventContext {
-        route_id: Some(service),
-        auth_mechanism: Some(auth_mechanism),
-        auth_outcome: Some(nono::undo::NetworkAuditAuthOutcome::Succeeded),
-        managed_credential_active: Some(true),
-        injection_mode: Some(injection_mode),
-        spiffe_context,
-        ..audit::EventContext::default()
-    };
 
     match pool_forward(ctx.upstream_pool, tls_config, req, stream).await {
         Ok(status) => {
@@ -2966,6 +3186,8 @@ mod tests {
                 audit_log: None,
                 approval_backends: None,
                 credential_capture_backend: Some(Arc::new(FailingCaptureBackend)),
+                external_proxy: None,
+                bypass_matcher: None,
             };
             handle_reverse_proxy(
                 &format!("{method} /capture/mcp HTTP/1.1"),
@@ -4342,5 +4564,464 @@ mod tests {
             transform_path_for_mode(&InjectMode::Header, &cleaned, None, None, None, &credential)
                 .unwrap();
         assert_eq!(transformed, "/api/v1/pods?limit=100");
+    }
+
+    /// Spawn a loopback HTTP/1.1 upstream that reads one request and returns
+    /// 200 OK with the received `Authorization` header value in the body.
+    async fn spawn_auth_echo_upstream() -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&received);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let recorded = Arc::clone(&recorded);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    loop {
+                        match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                buf.extend_from_slice(&tmp[..n]);
+                                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let req_text = String::from_utf8_lossy(&buf).into_owned();
+                    let auth = req_text
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("authorization")
+                                .then(|| v.trim().to_string())
+                        })
+                        .unwrap_or_else(|| "NONE".to_string());
+                    recorded.lock().unwrap().push(auth.clone());
+                    let body = format!("auth={auth}");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (port, received)
+    }
+
+    /// Spawn a real TCP CONNECT proxy that logs every `CONNECT` request line
+    /// and relays bytes bidirectionally to the target.
+    async fn spawn_logging_connect_proxy() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&log);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut client, _)) = listener.accept().await else {
+                    break;
+                };
+                let recorded = Arc::clone(&recorded);
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut b = [0u8; 1];
+                    loop {
+                        match client.read(&mut b).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) => {
+                                head.push(b[0]);
+                                if head.ends_with(b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let head_str = String::from_utf8_lossy(&head);
+                    let first_line = head_str.lines().next().unwrap_or("").trim().to_string();
+                    recorded.lock().unwrap().push(first_line.clone());
+                    let mut parts = first_line.split_whitespace();
+                    let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
+                        return;
+                    };
+                    if method != "CONNECT" {
+                        let _ = client
+                            .write_all(b"HTTP/1.1 405 Method Not Allowed\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    let Ok(mut upstream) = TcpStream::connect(target).await else {
+                        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+                        return;
+                    };
+                    if client
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                });
+            }
+        });
+        (format!("127.0.0.1:{}", addr.port()), log)
+    }
+
+    fn test_tls_parts() -> (Arc<rustls::ClientConfig>, TlsConnector) {
+        let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+        let tls_config = Arc::new(cfg);
+        let connector = TlsConnector::from(Arc::clone(&tls_config));
+        (tls_config, connector)
+    }
+
+    fn test_header_credential(real_token: &str) -> LoadedCredential {
+        LoadedCredential {
+            inject_mode: InjectMode::Header,
+            proxy_inject_mode: InjectMode::Header,
+            raw_credential: Zeroizing::new(real_token.to_string()),
+            header_name: "Authorization".to_string(),
+            proxy_header_name: "Authorization".to_string(),
+            header_value: Zeroizing::new(format!("Bearer {real_token}")),
+            extra_headers: Vec::new(),
+            path_pattern: None,
+            proxy_path_pattern: None,
+            path_replacement: None,
+            query_param_name: None,
+            proxy_query_param_name: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_reverse_proxy_credential_route_chains_through_external_proxy() {
+        let (upstream_port, seen_auth) = spawn_auth_echo_upstream().await;
+        let (ext_addr, connect_log) = spawn_logging_connect_proxy().await;
+        let (tls_config, connector) = test_tls_parts();
+
+        let route: crate::config::RouteConfig = serde_json::from_value(serde_json::json!({
+            "prefix": "repro",
+            "upstream": format!("http://127.0.0.1:{upstream_port}"),
+            "inject_header": "Authorization",
+            "credential_format": "Bearer {}"
+        }))
+        .unwrap();
+        let route_store = RouteStore::load(&[route]).await.unwrap();
+        let mut cred_store = CredentialStore::empty();
+        cred_store.insert_for_test(
+            "repro".to_string(),
+            test_header_credential("real-secret-42"),
+        );
+
+        let session_token = Zeroizing::new("phantom-session-tok".to_string());
+        let filter = ProxyFilter::allow_all();
+        let pool = crate::pool::UpstreamPool::new(Arc::clone(&tls_config), false);
+        let ext_cfg = crate::config::ExternalProxyConfig {
+            address: ext_addr,
+            auth: None,
+            bypass_hosts: Vec::new(),
+        };
+        let bypass = crate::external::BypassMatcher::new(&[]);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, server) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept(),
+        );
+        let mut client = client.unwrap();
+        let (mut server, _) = server.unwrap();
+        let ctx = ReverseProxyCtx {
+            route_store: &route_store,
+            credential_store: &cred_store,
+            session_token: &session_token,
+            require_auth: true,
+            filter: &filter,
+            tls_connector: &connector,
+            default_tls_config: &tls_config,
+            upstream_pool: &pool,
+            audit_log: None,
+            approval_backends: None,
+            credential_capture_backend: None,
+            external_proxy: Some(&ext_cfg),
+            bypass_matcher: Some(&bypass),
+        };
+        handle_reverse_proxy(
+            "GET /repro/v1/items HTTP/1.1",
+            &mut server,
+            b"Host: localhost\r\nAuthorization: Bearer phantom-session-tok\r\n\r\n",
+            &ctx,
+            &[],
+        )
+        .await
+        .unwrap();
+        drop(server);
+
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp:?}");
+        assert!(resp.contains("auth=Bearer real-secret-42"), "resp={resp:?}");
+        assert!(!resp.contains("phantom-session-tok"), "resp={resp:?}");
+
+        let connects = connect_log.lock().unwrap().clone();
+        assert_eq!(
+            connects,
+            vec![format!("CONNECT 127.0.0.1:{upstream_port} HTTP/1.1")]
+        );
+        assert_eq!(
+            seen_auth.lock().unwrap().as_slice(),
+            &["Bearer real-secret-42".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_reverse_proxy_credential_route_respects_external_proxy_bypass() {
+        let (upstream_port, seen_auth) = spawn_auth_echo_upstream().await;
+        let (ext_addr, connect_log) = spawn_logging_connect_proxy().await;
+        let (tls_config, connector) = test_tls_parts();
+
+        let route: crate::config::RouteConfig = serde_json::from_value(serde_json::json!({
+            "prefix": "repro",
+            "upstream": format!("http://127.0.0.1:{upstream_port}"),
+            "inject_header": "Authorization",
+            "credential_format": "Bearer {}"
+        }))
+        .unwrap();
+        let route_store = RouteStore::load(&[route]).await.unwrap();
+        let mut cred_store = CredentialStore::empty();
+        cred_store.insert_for_test(
+            "repro".to_string(),
+            test_header_credential("real-secret-99"),
+        );
+
+        let session_token = Zeroizing::new("phantom-session-tok".to_string());
+        let filter = ProxyFilter::allow_all();
+        let pool = crate::pool::UpstreamPool::new(Arc::clone(&tls_config), false);
+        let ext_cfg = crate::config::ExternalProxyConfig {
+            address: ext_addr,
+            auth: None,
+            bypass_hosts: vec!["127.0.0.1".to_string()],
+        };
+        let bypass = crate::external::BypassMatcher::new(&ext_cfg.bypass_hosts);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, server) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept(),
+        );
+        let mut client = client.unwrap();
+        let (mut server, _) = server.unwrap();
+        let ctx = ReverseProxyCtx {
+            route_store: &route_store,
+            credential_store: &cred_store,
+            session_token: &session_token,
+            require_auth: true,
+            filter: &filter,
+            tls_connector: &connector,
+            default_tls_config: &tls_config,
+            upstream_pool: &pool,
+            audit_log: None,
+            approval_backends: None,
+            credential_capture_backend: None,
+            external_proxy: Some(&ext_cfg),
+            bypass_matcher: Some(&bypass),
+        };
+        handle_reverse_proxy(
+            "GET /repro/v1/items HTTP/1.1",
+            &mut server,
+            b"Host: localhost\r\nAuthorization: Bearer phantom-session-tok\r\n\r\n",
+            &ctx,
+            &[],
+        )
+        .await
+        .unwrap();
+        drop(server);
+
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp:?}");
+        assert!(resp.contains("auth=Bearer real-secret-99"), "resp={resp:?}");
+        assert!(
+            connect_log.lock().unwrap().is_empty(),
+            "bypass host must not touch external proxy"
+        );
+        assert_eq!(
+            seen_auth.lock().unwrap().as_slice(),
+            &["Bearer real-secret-99".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_oauth2_like_chains_through_external_proxy() {
+        let (upstream_port, seen_auth) = spawn_auth_echo_upstream().await;
+        let (ext_addr, connect_log) = spawn_logging_connect_proxy().await;
+        let (tls_config, connector) = test_tls_parts();
+
+        let upstream_url = format!("http://127.0.0.1:{upstream_port}");
+        let route_cfg: crate::config::RouteConfig = serde_json::from_value(serde_json::json!({
+            "prefix": "oauthsvc",
+            "upstream": upstream_url,
+            "inject_header": "Authorization"
+        }))
+        .unwrap();
+        let route_store = RouteStore::load(&[route_cfg]).await.unwrap();
+        let loaded_route = route_store.get("oauthsvc").unwrap();
+        let cred_store = CredentialStore::empty();
+
+        let session_token = Zeroizing::new("phantom-oauth-tok".to_string());
+        let filter = ProxyFilter::allow_all();
+        let pool = crate::pool::UpstreamPool::new(Arc::clone(&tls_config), false);
+        let ext_cfg = crate::config::ExternalProxyConfig {
+            address: ext_addr,
+            auth: None,
+            bypass_hosts: Vec::new(),
+        };
+        let bypass = crate::external::BypassMatcher::new(&[]);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, server) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept(),
+        );
+        let mut client = client.unwrap();
+        let (mut server, _) = server.unwrap();
+        let ctx = ReverseProxyCtx {
+            route_store: &route_store,
+            credential_store: &cred_store,
+            session_token: &session_token,
+            require_auth: true,
+            filter: &filter,
+            tls_connector: &connector,
+            default_tls_config: &tls_config,
+            upstream_pool: &pool,
+            audit_log: None,
+            approval_backends: None,
+            credential_capture_backend: None,
+            external_proxy: Some(&ext_cfg),
+            bypass_matcher: Some(&bypass),
+        };
+        handle_oauth2_like(
+            Zeroizing::new("real-oauth-bearer".to_string()),
+            None,
+            &upstream_url,
+            "Authorization",
+            loaded_route,
+            "oauthsvc",
+            "/v1/token-check",
+            "GET",
+            &mut server,
+            b"Host: localhost\r\nAuthorization: Bearer phantom-oauth-tok\r\n\r\n",
+            &[],
+            &ctx,
+        )
+        .await
+        .unwrap();
+        drop(server);
+
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp:?}");
+        assert!(
+            resp.contains("auth=Bearer real-oauth-bearer"),
+            "resp={resp:?}"
+        );
+        assert_eq!(
+            connect_log.lock().unwrap().as_slice(),
+            &[format!("CONNECT 127.0.0.1:{upstream_port} HTTP/1.1")]
+        );
+        assert_eq!(
+            seen_auth.lock().unwrap().as_slice(),
+            &["Bearer real-oauth-bearer".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn reverse_proxy_external_proxy_with_auth_fails_closed_with_502() {
+        let (upstream_port, _) = spawn_auth_echo_upstream().await;
+        let (ext_addr, connect_log) = spawn_logging_connect_proxy().await;
+        let (tls_config, connector) = test_tls_parts();
+
+        let route: crate::config::RouteConfig = serde_json::from_value(serde_json::json!({
+            "prefix": "repro",
+            "upstream": format!("http://127.0.0.1:{upstream_port}"),
+            "inject_header": "Authorization"
+        }))
+        .unwrap();
+        let route_store = RouteStore::load(&[route]).await.unwrap();
+        let mut cred_store = CredentialStore::empty();
+        cred_store.insert_for_test("repro".to_string(), test_header_credential("real-secret"));
+
+        let session_token = Zeroizing::new("phantom-session-tok".to_string());
+        let filter = ProxyFilter::allow_all();
+        let pool = crate::pool::UpstreamPool::new(Arc::clone(&tls_config), false);
+        let ext_cfg = crate::config::ExternalProxyConfig {
+            address: ext_addr,
+            auth: Some(crate::config::ExternalProxyAuth {
+                keyring_account: "corp_proxy".to_string(),
+                scheme: "basic".to_string(),
+            }),
+            bypass_hosts: Vec::new(),
+        };
+        let bypass = crate::external::BypassMatcher::new(&[]);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, server) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept(),
+        );
+        let mut client = client.unwrap();
+        let (mut server, _) = server.unwrap();
+        let ctx = ReverseProxyCtx {
+            route_store: &route_store,
+            credential_store: &cred_store,
+            session_token: &session_token,
+            require_auth: true,
+            filter: &filter,
+            tls_connector: &connector,
+            default_tls_config: &tls_config,
+            upstream_pool: &pool,
+            audit_log: None,
+            approval_backends: None,
+            credential_capture_backend: None,
+            external_proxy: Some(&ext_cfg),
+            bypass_matcher: Some(&bypass),
+        };
+        let err = handle_reverse_proxy(
+            "GET /repro/v1/items HTTP/1.1",
+            &mut server,
+            b"Host: localhost\r\nAuthorization: Bearer phantom-session-tok\r\n\r\n",
+            &ctx,
+            &[],
+        )
+        .await
+        .unwrap_err();
+        drop(server);
+
+        assert!(
+            matches!(err, ProxyError::ExternalProxy(_)),
+            "expected ExternalProxy error, got {err:?}"
+        );
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).await.unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 502 Bad Gateway"),
+            "resp={resp:?}"
+        );
+        assert!(
+            connect_log.lock().unwrap().is_empty(),
+            "must fail closed without contacting external proxy"
+        );
     }
 }

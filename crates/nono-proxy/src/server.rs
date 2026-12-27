@@ -2239,6 +2239,8 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
             audit_log: state.audit_log.as_ref(),
             approval_backends: state.approval_backends.clone(),
             credential_capture_backend: state.credential_capture_backend.clone(),
+            external_proxy: state.config.external_proxy.as_ref(),
+            bypass_matcher: Some(&state.bypass_matcher),
         };
         reverse::handle_reverse_proxy(first_line, &mut stream, &header_bytes, &ctx, &buffered).await
     } else {
@@ -2377,6 +2379,8 @@ async fn handle_forward_http(
             audit_log: state.audit_log.as_ref(),
             approval_backends: state.approval_backends.clone(),
             credential_capture_backend: state.credential_capture_backend.clone(),
+            external_proxy: state.config.external_proxy.as_ref(),
+            bypass_matcher: Some(&state.bypass_matcher),
         };
         return reverse::handle_reverse_proxy(first_line, stream, header_bytes, &ctx, buffered)
             .await;
@@ -9166,6 +9170,145 @@ mod tests {
             "session-denied CONNECT should 403, got: {status}"
         );
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        handle.shutdown();
+    }
+
+    /// Spawn a logging CONNECT proxy that relays tunnelled TCP traffic to the
+    /// requested `host:port` target.
+    async fn spawn_relaying_external_proxy()
+    -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = std::sync::Arc::clone(&log);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut client, _)) = listener.accept().await else {
+                    break;
+                };
+                let recorded = std::sync::Arc::clone(&recorded);
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    loop {
+                        match client.read(&mut byte).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) => {
+                                head.push(byte[0]);
+                                if head.ends_with(b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let head_str = String::from_utf8_lossy(&head);
+                    let first_line = head_str.lines().next().unwrap_or("").trim().to_string();
+                    recorded.lock().unwrap().push(first_line.clone());
+                    let mut parts = first_line.split_whitespace();
+                    let (Some("CONNECT"), Some(target)) = (parts.next(), parts.next()) else {
+                        let _ = client
+                            .write_all(b"HTTP/1.1 405 Method Not Allowed\r\n\r\n")
+                            .await;
+                        return;
+                    };
+                    let Ok(mut upstream) = tokio::net::TcpStream::connect(target).await else {
+                        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+                        return;
+                    };
+                    if client
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                });
+            }
+        });
+        (format!("127.0.0.1:{}", addr.port()), log)
+    }
+
+    /// Issue #2482: reverse-proxy routes must chain through the configured
+    /// `external_proxy` instead of dialing the upstream directly.
+    #[tokio::test]
+    async fn reverse_proxy_route_chains_through_external_proxy() {
+        let origin_addr = spawn_multi_origin().await;
+        let (ext_addr, connect_log) = spawn_relaying_external_proxy().await;
+
+        let config = ProxyConfig {
+            allowed_hosts: vec!["127.0.0.1".to_string()],
+            routes: vec![declarative_route(&format!(
+                "http://127.0.0.1:{}",
+                origin_addr.port()
+            ))],
+            require_auth: false,
+            external_proxy: Some(crate::config::ExternalProxyConfig {
+                address: ext_addr,
+                auth: None,
+                bypass_hosts: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        let handle = start(config).await.unwrap();
+
+        let status = unauthenticated_reverse_request(handle.port).await;
+        assert!(
+            status.starts_with("HTTP/1.1 200"),
+            "expected 200 through external proxy, got: {status:?}"
+        );
+        assert_eq!(
+            connect_log.lock().unwrap().as_slice(),
+            &[format!("CONNECT 127.0.0.1:{} HTTP/1.1", origin_addr.port())]
+        );
+
+        let events = handle.drain_audit_events();
+        assert!(
+            events
+                .iter()
+                .any(|e| e.decision == nono::undo::NetworkAuditDecision::Allow
+                    && e.target == "svc"
+                    && e.status == Some(200)),
+            "expected Allow L7 audit event for svc, got: {events:?}"
+        );
+
+        handle.shutdown();
+    }
+
+    /// Issue #2482: reverse-proxy routes whose upstream host matches
+    /// `external_proxy.bypass_hosts` must connect directly without touching the
+    /// external proxy.
+    #[tokio::test]
+    async fn reverse_proxy_route_respects_external_proxy_bypass_hosts() {
+        let origin_addr = spawn_multi_origin().await;
+        let (ext_addr, connect_log) = spawn_relaying_external_proxy().await;
+
+        let config = ProxyConfig {
+            allowed_hosts: vec!["127.0.0.1".to_string()],
+            routes: vec![declarative_route(&format!(
+                "http://127.0.0.1:{}",
+                origin_addr.port()
+            ))],
+            require_auth: false,
+            external_proxy: Some(crate::config::ExternalProxyConfig {
+                address: ext_addr,
+                auth: None,
+                bypass_hosts: vec!["127.0.0.1".to_string()],
+            }),
+            ..Default::default()
+        };
+        let handle = start(config).await.unwrap();
+
+        let status = unauthenticated_reverse_request(handle.port).await;
+        assert!(
+            status.starts_with("HTTP/1.1 200"),
+            "expected 200 via bypass direct route, got: {status:?}"
+        );
+        assert!(
+            connect_log.lock().unwrap().is_empty(),
+            "bypass host must not send CONNECT to external proxy"
+        );
 
         handle.shutdown();
     }

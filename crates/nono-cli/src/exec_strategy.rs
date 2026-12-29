@@ -708,7 +708,7 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
             // inherited value was not, so assemble `KEY=VALUE` from raw bytes.
             let replacement =
                 env_sanitization::rewrite_workdir_env_var(k, config.host_pwd, child_pwd);
-            let value_bytes = replacement.map_or_else(|| v.as_bytes(), OsStr::as_bytes);
+            let value_bytes = replacement.map_or(v.as_bytes(), OsStr::as_bytes);
             let mut kv = Vec::with_capacity(k.len() + 1 + value_bytes.len());
             kv.extend_from_slice(k.as_bytes());
             kv.push(b'=');

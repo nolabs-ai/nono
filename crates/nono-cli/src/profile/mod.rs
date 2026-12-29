@@ -317,10 +317,11 @@ pub struct CustomCredentialDef {
 
     /// Explicit environment variable name for the phantom token (e.g., "OPENAI_API_KEY").
     ///
-    /// When set, the proxy uses this as the SDK API key env var instead of
-    /// deriving it from `credential_key.to_uppercase()`. Required when
-    /// `credential_key` is a URI manager reference (`op://`, `bw://`,
-    /// `apple-password://`, or `file://`).
+    /// When set, the proxy uses this as the SDK API key env var instead of the
+    /// value derived from `credential_key`. Required when `credential_key` is a
+    /// URI manager reference that does not name a host env var (`op://`,
+    /// `bw://`, `apple-password://`, `keyring://`, `file://`, or `cmd://`).
+    /// Optional for `env://NAME`, whose destination defaults to `NAME`.
     #[serde(default)]
     pub env_var: Option<String>,
 
@@ -579,15 +580,13 @@ fn validate_credential_key(context_name: &str, key: &str) -> Result<()> {
     }
 }
 
-/// Env var names nono sets itself; a formatted phantom must not overwrite them.
+/// Env var names nono sets itself; neither a formatted phantom nor an
+/// implicitly derived `env://` destination may overwrite them.
 fn is_reserved_phantom_env_var(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    upper.starts_with("NONO_")
-        || matches!(
-            upper.as_str(),
-            "HTTP_PROXY" | "HTTPS_PROXY" | "NO_PROXY" | "ALL_PROXY" | "NODE_USE_ENV_PROXY"
-        )
-        || upper.ends_with("_BASE_URL")
+    nono_proxy::config::is_reserved_proxy_env_var(
+        name,
+        &nono_proxy::config::default_intercept_ca_env_vars(),
+    )
 }
 
 /// Validate `phantom_format`: template shape, compatible auth mode, and a
@@ -607,19 +606,23 @@ fn validate_phantom_format(name: &str, cred: &CustomCredentialDef) -> Result<()>
              (not valid with 'aws_auth' or 'redeem_phantoms' alone)"
         )));
     }
-    let env_name = match (&cred.env_var, &cred.credential_key) {
-        (Some(ev), _) => Some(ev.clone()),
-        (None, Some(key)) if !key.contains("://") => Some(key.to_uppercase()),
+    let env_name = nono_proxy::config::derive_env_var_name(
+        cred.env_var.as_deref(),
+        cred.credential_key.as_deref(),
+    )
+    .map_err(|e| NonoError::ProfileParse(format!("custom credential '{name}': {e}")))?;
+    let env_name = match env_name {
+        Some(ev) => Some(ev),
         // Matches the proxy's derivation for OAuth2 jwt-bearer assertion routes.
-        (None, None)
-            if cred
+        None if cred.credential_key.is_none()
+            && cred
                 .auth
                 .as_ref()
                 .is_some_and(|a| a.client_assertion.is_some()) =>
         {
             Some(format!("{}_API_KEY", name.to_uppercase()))
         }
-        _ => None,
+        None => None,
     };
     let Some(ev) = env_name else {
         return Err(NonoError::ProfileParse(format!(
@@ -765,6 +768,26 @@ fn validate_custom_credential(name: &str, cred: &CustomCredentialDef) -> Result<
                  cmd://); set it to the SDK API key env var name (e.g., \"OPENAI_API_KEY\")",
                 name
             )));
+        }
+
+        // An env://NAME source derives NAME as the phantom destination. Reject
+        // an implicit destination that targets an env var nono manages itself;
+        // the author can still supply an explicit `env_var` outside nono's
+        // namespace.
+        if cred.env_var.is_none() && nono::keystore::is_env_uri(key) {
+            let derived =
+                nono_proxy::config::derive_env_var_name(None, Some(key)).map_err(|e| {
+                    NonoError::ProfileParse(format!("custom credential '{}': {}", name, e))
+                })?;
+            if let Some(ev) = derived
+                && is_reserved_phantom_env_var(&ev)
+            {
+                return Err(NonoError::ProfileParse(format!(
+                    "custom credential '{}': env:// credential derives reserved env var '{}'; \
+                     choose a different source variable or set an explicit 'env_var'",
+                    name, ev
+                )));
+            }
         }
     }
 
@@ -7619,6 +7642,94 @@ mod tests {
     // ============================================================================
     // env_var validation tests
     // ============================================================================
+
+    #[test]
+    fn test_validate_env_var_optional_for_env_uri() {
+        let mut cred = header_cred_builder();
+        cred.credential_key = Some("env://MY_API_KEY".to_string());
+        cred.env_var = None;
+        assert!(
+            validate_custom_credential("my_api", &cred).is_ok(),
+            "env:// credentials derive the destination variable from the URI"
+        );
+    }
+
+    #[test]
+    fn test_validate_env_var_optional_for_env_uri_with_phantom_format() {
+        let mut cred = header_cred_builder();
+        cred.credential_key = Some("env://MY_API_KEY".to_string());
+        cred.env_var = None;
+        cred.phantom_format = Some("ghp_{}".to_string());
+        assert!(
+            validate_custom_credential("my_api", &cred).is_ok(),
+            "env:// derivation supplies the destination for phantom_format"
+        );
+    }
+
+    #[test]
+    fn test_validate_env_var_explicit_override_for_env_uri() {
+        let mut cred = header_cred_builder();
+        cred.credential_key = Some("env://MY_API_KEY".to_string());
+        cred.env_var = Some("MY_PHANTOM".to_string());
+        assert!(validate_custom_credential("my_api", &cred).is_ok());
+    }
+
+    #[test]
+    fn test_validate_env_uri_derived_reserved_names_rejected() {
+        for name in [
+            "NONO_PROXY_TOKEN",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "OPENAI_BASE_URL",
+            "openai_base_url",
+            "SSL_CERT_FILE",
+            "ssl_cert_file",
+        ] {
+            let mut cred = header_cred_builder();
+            cred.credential_key = Some(format!("env://{name}"));
+            cred.env_var = None;
+            let err = validate_custom_credential("my_api", &cred)
+                .expect_err("reserved derived env:// destination should be rejected");
+            assert!(
+                err.to_string().contains("reserved env var"),
+                "expected reserved env var error for {name}, got: {err}"
+            );
+
+            cred.phantom_format = Some("ghp_{}".to_string());
+            assert!(
+                validate_custom_credential("my_api", &cred).is_err(),
+                "{name} should also be rejected with phantom_format"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_env_uri_derived_malformed_or_dangerous_rejected() {
+        for key in ["env://", "env://BAD-NAME", "env://LD_PRELOAD", "env://PATH"] {
+            let mut cred = header_cred_builder();
+            cred.credential_key = Some(key.to_string());
+            cred.env_var = None;
+            assert!(
+                validate_custom_credential("my_api", &cred).is_err(),
+                "{key} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_env_uri_explicit_reserved_destination_rules() {
+        // Explicit unformatted reserved destinations keep today's allowance.
+        let mut cred = header_cred_builder();
+        cred.credential_key = Some("env://MY_API_KEY".to_string());
+        cred.env_var = Some("HTTPS_PROXY".to_string());
+        assert!(validate_custom_credential("my_api", &cred).is_ok());
+
+        // A formatted phantom still may not target a reserved variable.
+        cred.phantom_format = Some("ghp_{}".to_string());
+        let err = validate_custom_credential("my_api", &cred)
+            .expect_err("phantom_format targeting reserved env var should be rejected");
+        assert!(err.to_string().contains("reserved env var"));
+    }
 
     #[test]
     fn test_validate_env_var_with_op_uri_requires_env_var() {

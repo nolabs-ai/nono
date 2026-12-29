@@ -215,6 +215,7 @@ pub fn resolve_credentials(
         }
     }
 
+    let intercept_ca_env_vars = nono_proxy::config::default_intercept_ca_env_vars();
     let mut routes = Vec::new();
 
     for name in &all_names {
@@ -223,9 +224,36 @@ pub fn resolve_credentials(
         // in profile/mod.rs::validate_profile_custom_credentials(), so we don't
         // need to re-validate here.
         if let Some(cred) = custom_credentials.get(name) {
+            // `env://NAME` with no explicit `env_var` derives `NAME` as its
+            // phantom destination. Validate the derived name here and leave
+            // `env_var` unset, so the proxy derives the same name and its
+            // startup validation can also check runtime TLS CA env names.
+            let env_var = cred.env_var.clone();
+            if env_var.is_none()
+                && let Some(key) = cred.credential_key.as_deref()
+                && nono::keystore::is_env_uri(key)
+            {
+                let derived = nono_proxy::config::derive_env_var_name(None, Some(key))
+                    .map_err(|e| {
+                        NonoError::ConfigParse(format!("custom credential '{}': {}", name, e))
+                    })?
+                    .ok_or_else(|| {
+                        NonoError::ConfigParse(format!(
+                            "custom credential '{}' could not derive an env var from '{}'",
+                            name, key
+                        ))
+                    })?;
+                if nono_proxy::config::is_reserved_proxy_env_var(&derived, &intercept_ca_env_vars) {
+                    return Err(NonoError::ConfigParse(format!(
+                        "custom credential '{}': env:// credential derives reserved env var '{}'",
+                        name, derived
+                    )));
+                }
+            }
+
             // Validate env_var against dangerous variable blocklist
-            if let Some(ref env_var) = cred.env_var {
-                nono::validate_destination_env_var(env_var).map_err(|e| {
+            if let Some(ref env_var_name) = env_var {
+                nono::validate_destination_env_var(env_var_name).map_err(|e| {
                     NonoError::ConfigParse(format!(
                         "custom credential '{}' has invalid env_var: {}",
                         name, e
@@ -247,7 +275,7 @@ pub fn resolve_credentials(
                 path_replacement: cred.path_replacement.clone(),
                 query_param_name: cred.query_param_name.clone(),
                 proxy: cred.proxy.clone(),
-                env_var: cred.env_var.clone(),
+                env_var,
                 phantom_format: cred.phantom_format.clone(),
                 endpoint_rules: cred.endpoint_rules.clone(),
                 endpoint_policy: cred.endpoint_policy.clone(),
@@ -320,11 +348,8 @@ pub fn resolve_credentials(
         // We already validated existence above, so this else branch won't be hit
     }
 
-    nono_proxy::server::validate_phantom_formats(
-        &routes,
-        &nono_proxy::config::default_intercept_ca_env_vars(),
-    )
-    .map_err(|e| NonoError::ConfigParse(e.to_string()))?;
+    nono_proxy::server::validate_phantom_formats(&routes, &intercept_ca_env_vars)
+        .map_err(|e| NonoError::ConfigParse(e.to_string()))?;
 
     Ok(routes)
 }
@@ -1094,6 +1119,88 @@ mod tests {
         custom.insert("two".to_string(), phantom_cred("TWO_TOKEN", None));
         let names = vec!["one".to_string(), "two".to_string()];
         assert!(resolve_credentials(&policy, &names, &custom).is_err());
+    }
+
+    #[test]
+    fn test_resolve_credentials_accepts_env_uri_without_env_var() {
+        let policy = load_network_policy(embedded_network_policy_json()).expect("policy loads");
+        let mut custom = HashMap::new();
+        let mut cred = phantom_cred("UNUSED", None);
+        cred.credential_key = Some("env://MY_API_KEY".to_string());
+        cred.env_var = None;
+        custom.insert("my_api".to_string(), cred);
+
+        let routes =
+            resolve_credentials(&policy, &["my_api".to_string()], &custom).expect("resolves");
+        assert_eq!(routes.len(), 1);
+        // The proxy derives MY_API_KEY from the env:// URI during startup.
+        assert_eq!(routes[0].env_var, None);
+        assert_eq!(
+            routes[0].credential_key.as_deref(),
+            Some("env://MY_API_KEY")
+        );
+    }
+
+    #[test]
+    fn test_resolve_credentials_keeps_explicit_env_var_for_env_uri_source() {
+        let policy = load_network_policy(embedded_network_policy_json()).expect("policy loads");
+        let mut custom = HashMap::new();
+        let mut cred = phantom_cred("MY_PHANTOM", None);
+        cred.credential_key = Some("env://MY_API_KEY".to_string());
+        custom.insert("my_api".to_string(), cred);
+
+        let routes =
+            resolve_credentials(&policy, &["my_api".to_string()], &custom).expect("resolves");
+        assert_eq!(routes[0].env_var.as_deref(), Some("MY_PHANTOM"));
+    }
+
+    #[test]
+    fn test_resolve_credentials_env_uri_with_phantom_format_keeps_derived_destination() {
+        let policy = load_network_policy(embedded_network_policy_json()).expect("policy loads");
+        let mut custom = HashMap::new();
+        let mut cred = phantom_cred("UNUSED", Some("ghp_{}"));
+        cred.credential_key = Some("env://GH_TOKEN".to_string());
+        cred.env_var = None;
+        custom.insert("gh".to_string(), cred);
+
+        let routes = resolve_credentials(&policy, &["gh".to_string()], &custom).expect("resolves");
+        // The proxy derives GH_TOKEN from the env:// URI for the formatted phantom.
+        assert_eq!(routes[0].env_var, None);
+        assert_eq!(routes[0].credential_key.as_deref(), Some("env://GH_TOKEN"));
+        assert_eq!(routes[0].phantom_format.as_deref(), Some("ghp_{}"));
+    }
+
+    #[test]
+    fn test_resolve_credentials_rejects_reserved_or_invalid_env_uri_destination() {
+        let policy = load_network_policy(embedded_network_policy_json()).expect("policy loads");
+        for key in [
+            "env://NONO_PROXY_TOKEN",
+            "env://HTTPS_PROXY",
+            "env://OPENAI_BASE_URL",
+            "env://SSL_CERT_FILE",
+            "env://BAD-NAME",
+            "env://LD_PRELOAD",
+        ] {
+            let mut custom = HashMap::new();
+            let mut cred = phantom_cred("UNUSED", None);
+            cred.credential_key = Some(key.to_string());
+            cred.env_var = None;
+            custom.insert("my_api".to_string(), cred);
+            assert!(
+                resolve_credentials(&policy, &["my_api".to_string()], &custom).is_err(),
+                "{key} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_resolve_credentials_rejects_formatted_reserved_explicit_env_var() {
+        let policy = load_network_policy(embedded_network_policy_json()).expect("policy loads");
+        let mut custom = HashMap::new();
+        let mut cred = phantom_cred("NONO_PROXY_TOKEN", Some("ghp_{}"));
+        cred.credential_key = Some("env://MY_API_KEY".to_string());
+        custom.insert("my_api".to_string(), cred);
+        assert!(resolve_credentials(&policy, &["my_api".to_string()], &custom).is_err());
     }
 
     #[test]

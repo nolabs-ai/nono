@@ -211,7 +211,7 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
         mut caps,
         deny_paths,
         loaded_secrets,
-        flags,
+        mut flags,
     } = plan;
     let rollback = &flags.rollback;
     let trust = &flags.trust;
@@ -454,6 +454,18 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
     let tool_sandbox_proxy_credentials = active_proxy.tool_sandbox_proxy_credentials;
     let scoped_proxy_env_vars = active_proxy.scoped_proxy_env_vars;
     let tool_sandbox_trust_bundle_paths = active_proxy.tool_sandbox_trust_bundle_paths;
+    let scrub_env_vars = active_proxy.scrub_env_vars;
+    // Host variables behind active env:// credential routes hold real secrets.
+    // Deny them like inherited env filters; injected phantom values in
+    // `proxy_env_vars` still override the deny list when applied below.
+    if !scrub_env_vars.is_empty() {
+        let denied = flags.denied_env_vars.get_or_insert_with(Vec::new);
+        for name in scrub_env_vars {
+            if !denied.contains(&name) {
+                denied.push(name);
+            }
+        }
+    }
     let reserved_proxy_ports: std::collections::BTreeSet<u16> = active_proxy
         .handle
         .iter()

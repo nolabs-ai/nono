@@ -1241,9 +1241,10 @@ pub(crate) fn prepare_profile_for_preflight(
 ///
 /// - `env_credentials`, whose values are destination names;
 /// - `command_policies.credentials`, whose `env_var` the mediated child sees;
-/// - `network.custom_credentials`, whose `env_var` (or, for a bare keystore
-///   account name, that name uppercased, matching the proxy's own derivation)
-///   carries the phantom token;
+/// - `network.custom_credentials`, whose `env_var` (or the name derived from
+///   `credential_key`: `env://NAME` -> `NAME`, bare account name uppercased)
+///   carries the phantom token, plus any host variable named by an `env://`
+///   credential source, which holds the real value;
 /// - `credential_routes`, whose `env_var` carries the provider's token to the
 ///   sandbox-visible environment.
 ///
@@ -1295,23 +1296,36 @@ fn collect_derived_redaction_env_vars(profile: &profile::Profile) -> Vec<String>
     }
 
     for (name, credential) in &profile.network.custom_credentials {
-        if let Some(env_var) = credential.env_var.as_ref() {
-            names.insert(env_var.clone());
-            continue;
+        match nono_proxy::config::derive_env_var_name(
+            credential.env_var.as_deref(),
+            credential.credential_key.as_deref(),
+        ) {
+            Ok(Some(env_var)) => {
+                names.insert(env_var);
+            }
+            Ok(None) => {
+                // Matches the proxy's derivation for OAuth2 jwt-bearer assertion routes.
+                if credential.credential_key.is_none()
+                    && credential
+                        .auth
+                        .as_ref()
+                        .is_some_and(|auth| auth.client_assertion.is_some())
+                {
+                    names.insert(format!("{}_API_KEY", name.to_uppercase()));
+                }
+            }
+            // An invalid credential is rejected at profile load; a malformed
+            // derivation must not widen redaction.
+            Err(_) => {}
         }
-        // The proxy derives the SDK env var from a bare keystore account name
-        // by uppercasing it; a URI reference requires an explicit `env_var`,
-        // which the branch above already took.
-        let bare = credential
+        // The host value behind an `env://NAME` source is a real credential
+        // even when the route's destination variable is a different name.
+        if let Some(source) = credential
             .credential_key
-            .as_ref()
-            .filter(|key| !key.contains("://"));
-        if let Some(key) = bare {
-            names.insert(key.to_uppercase());
-        } else if credential.credential_key.is_none() && credential.auth.is_none() {
-            // Nothing names a destination for this route; `name` is the route
-            // label, not an environment variable, so there is nothing to add.
-            let _ = name;
+            .as_deref()
+            .and_then(nono_proxy::config::env_credential_source_var)
+        {
+            names.insert(source);
         }
     }
 
@@ -2410,6 +2424,56 @@ mod derived_redaction_tests {
         assert_eq!(
             collect_derived_redaction_env_vars(&profile),
             vec!["GITLAB_TOKEN".to_string()]
+        );
+    }
+
+    /// An `env://NAME` custom credential derives `NAME` as its phantom
+    /// destination and also reads the host's `NAME`, so that one variable is
+    /// both a destination and a source and must be redacted.
+    #[test]
+    fn env_uri_custom_credential_redacts_its_derived_variable() {
+        let profile = profile_from(
+            r#"{
+                "network": {
+                    "custom_credentials": {
+                        "my_api": {
+                            "upstream": "https://api.example.com",
+                            "credential_key": "env://MY_API_KEY"
+                        }
+                    }
+                }
+            }"#,
+        );
+
+        let derived = collect_derived_redaction_env_vars(&profile);
+
+        assert_eq!(derived, vec!["MY_API_KEY".to_string()]);
+    }
+
+    /// When an `env://` route injects its phantom into a different variable,
+    /// both names matter: the destination carries the phantom and the source
+    /// holds the real value on the host.
+    #[test]
+    fn env_uri_custom_credential_redacts_distinct_source_and_explicit_destination() {
+        let profile = profile_from(
+            r#"{
+                "network": {
+                    "custom_credentials": {
+                        "my_api": {
+                            "upstream": "https://api.example.com",
+                            "credential_key": "env://REAL_API_KEY",
+                            "env_var": "MY_PHANTOM"
+                        }
+                    }
+                }
+            }"#,
+        );
+
+        let derived = collect_derived_redaction_env_vars(&profile);
+
+        assert_eq!(
+            derived,
+            vec!["MY_PHANTOM".to_string(), "REAL_API_KEY".to_string()]
         );
     }
 }

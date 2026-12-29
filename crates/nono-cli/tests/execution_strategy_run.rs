@@ -387,6 +387,129 @@ fn env_credentials_with_command_policies_non_shim_entry_succeeds() {
         .assert_success("env_credentials + command_policies with a non-shim entry launches");
 }
 
+/// Issue #2500: an `env://NAME` custom credential with no explicit `env_var`
+/// derives `NAME` as its phantom destination. The sandboxed child must see a
+/// phantom token in `NAME`, not the host's real value, and the host source
+/// value must not be inherited.
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn env_uri_custom_credential_without_env_var_injects_phantom_env() {
+    let t = nono_test!("env-uri-phantom");
+    let profile_json = r#"{
+        "meta": { "name": "env-uri-phantom-test" },
+        "filesystem": { "allow": ["{workspace}"] },
+        "network": {
+            "credentials": ["my_api"],
+            "custom_credentials": {
+                "my_api": {
+                    "upstream": "https://api.example.com",
+                    "credential_key": "env://MY_API_KEY",
+                    "inject_header": "Authorization",
+                    "credential_format": "Bearer {}"
+                }
+            }
+        }
+    }"#
+    .replace("{workspace}", &t.workspace().display().to_string());
+    let profile = t.write_profile("env-uri-phantom", &profile_json);
+
+    let completed = t
+        .run()
+        .profile(&profile)
+        .no_rollback()
+        .env("MY_API_KEY", "real-secret-host-value")
+        .exec(Argv::new("/bin/sh").arg("-c").arg(
+            "printf 'KEY=%s\\nBASE=%s\\n' \"${MY_API_KEY-unset}\" \"${MY_API_BASE_URL-unset}\"",
+        ))
+        .assert_success("env:// custom credential without env_var launches with a phantom");
+
+    let stdout = completed.stdout().into_owned();
+    assert!(
+        !stdout.contains("real-secret-host-value"),
+        "host env:// source leaked into child output: {stdout}"
+    );
+    let key = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("KEY="))
+        .expect("child should print KEY");
+    assert_eq!(
+        key.len(),
+        64,
+        "MY_API_KEY should hold the 64-hex phantom token, got {key:?}"
+    );
+    assert!(
+        key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "phantom token should be lowercase hex, got {key:?}"
+    );
+    let base = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("BASE="))
+        .expect("child should print BASE");
+    assert!(
+        base.starts_with("http://127.0.0.1:"),
+        "MY_API_BASE_URL should point at the local proxy, got {base:?}"
+    );
+}
+
+/// An explicit `env_var` different from the `env://NAME` source keeps the
+/// destination override while the host source variable is still withheld.
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn env_uri_custom_credential_with_different_env_var_withholds_source() {
+    let t = nono_test!("env-uri-phantom-alias");
+    let profile_json = r#"{
+        "meta": { "name": "env-uri-phantom-alias-test" },
+        "filesystem": { "allow": ["{workspace}"] },
+        "network": {
+            "credentials": ["my_api"],
+            "custom_credentials": {
+                "my_api": {
+                    "upstream": "https://api.example.com",
+                    "credential_key": "env://MY_API_KEY",
+                    "env_var": "MY_PHANTOM_TOKEN",
+                    "inject_header": "Authorization",
+                    "credential_format": "Bearer {}"
+                }
+            }
+        }
+    }"#
+    .replace("{workspace}", &t.workspace().display().to_string());
+    let profile = t.write_profile("env-uri-phantom-alias", &profile_json);
+
+    let completed = t
+        .run()
+        .profile(&profile)
+        .no_rollback()
+        .env("MY_API_KEY", "real-secret-host-value")
+        .exec(Argv::new("/bin/sh").arg("-c").arg(
+            "printf 'SOURCE=%s\\nDEST=%s\\n' \"${MY_API_KEY-unset}\" \"${MY_PHANTOM_TOKEN-unset}\"",
+        ))
+        .assert_success("env:// custom credential with explicit env_var launches");
+
+    let stdout = completed.stdout().into_owned();
+    assert!(
+        !stdout.contains("real-secret-host-value"),
+        "host env:// source leaked into child output: {stdout}"
+    );
+    assert!(
+        stdout.contains("SOURCE=unset"),
+        "host source MY_API_KEY must not be inherited: {stdout}"
+    );
+    let dest = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("DEST="))
+        .expect("child should print DEST");
+    assert_eq!(
+        dest.len(),
+        64,
+        "MY_PHANTOM_TOKEN should hold the 64-hex phantom token, got {dest:?}"
+    );
+    assert!(
+        dest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "phantom token should be lowercase hex, got {dest:?}"
+    );
+}
+
 /// A script written into a writable grant-dir (cwd) must still execute under
 /// an active `command_policies` execute gate on the session sandbox.
 #[test]

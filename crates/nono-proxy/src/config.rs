@@ -771,6 +771,96 @@ fn normalise_no_proxy_host(host: &str) -> String {
 /// silently reintroduce the vars this prefix suppresses (see #2286).
 pub const ENDPOINT_ROUTE_PREFIX: &str = "_ep_";
 
+/// Env var names nono sets itself; a phantom token must not clobber them
+/// unless the caller explicitly allows it (an unformatted explicit `env_var`).
+///
+/// Covers nono's own `NONO_*` variables, proxy/transport variables, every
+/// `*_BASE_URL` route variable, and the TLS-intercept CA bundle variables. All
+/// checks are case-insensitive so `https_proxy` and `ssl_cert_file` cannot slip
+/// past a case-sensitive comparison.
+#[must_use]
+pub fn is_reserved_proxy_env_var(name: &str, intercept_ca_env_vars: &[String]) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper.starts_with("NONO_")
+        || matches!(
+            upper.as_str(),
+            "HTTP_PROXY" | "HTTPS_PROXY" | "NO_PROXY" | "ALL_PROXY" | "NODE_USE_ENV_PROXY"
+        )
+        || upper.ends_with("_BASE_URL")
+        || intercept_ca_env_vars
+            .iter()
+            .any(|reserved| reserved.eq_ignore_ascii_case(name))
+}
+
+/// Extract the host variable name from an `env://NAME` credential source.
+///
+/// Returns `None` for any other credential reference or a malformed/dangerous
+/// `env://` URI.
+#[must_use]
+pub fn env_credential_source_var(credential_key: &str) -> Option<String> {
+    if !nono::keystore::is_env_uri(credential_key) {
+        return None;
+    }
+    nono::keystore::validate_env_uri(credential_key).ok()?;
+    credential_key.strip_prefix("env://").map(str::to_string)
+}
+
+/// Host environment variables named by `env://` credential sources in `routes`.
+///
+/// The supervisor reads these values to authenticate upstream requests. They
+/// must be withheld from the sandboxed child even when a route's phantom
+/// destination is a different variable.
+#[must_use]
+pub fn env_credential_source_vars(routes: &[RouteConfig]) -> Vec<String> {
+    let mut vars: Vec<String> = Vec::new();
+    for route in routes {
+        let Some(key) = route.credential_key.as_deref() else {
+            continue;
+        };
+        let Some(name) = env_credential_source_var(key) else {
+            continue;
+        };
+        if !vars.contains(&name) {
+            vars.push(name);
+        }
+    }
+    vars
+}
+
+/// Derive the environment variable name that carries a route's phantom token.
+///
+/// Precedence:
+/// 1. An explicit `env_var` always wins (required for URI manager references
+///    whose source name cannot be turned into an env var name).
+/// 2. An `env://NAME` credential key derives `NAME` verbatim, since `NAME` is
+///    already the host variable holding the credential. The URI is validated so
+///    a malformed or dangerous name cannot become a destination variable.
+/// 3. A bare keystore account name is uppercased (`openai_api_key` ->
+///    `OPENAI_API_KEY`).
+/// 4. Any other URI scheme yields `None`; callers must supply `env_var`.
+pub fn derive_env_var_name(
+    env_var: Option<&str>,
+    credential_key: Option<&str>,
+) -> crate::error::Result<Option<String>> {
+    if let Some(name) = env_var {
+        nono::validate_destination_env_var(name)
+            .map_err(|e| crate::error::ProxyError::Config(e.to_string()))?;
+        return Ok(Some(name.to_string()));
+    }
+    let Some(key) = credential_key else {
+        return Ok(None);
+    };
+    if nono::keystore::is_env_uri(key) {
+        nono::keystore::validate_env_uri(key)
+            .map_err(|e| crate::error::ProxyError::Config(e.to_string()))?;
+        return Ok(key.strip_prefix("env://").map(str::to_string));
+    }
+    if key.contains("://") {
+        return Ok(None);
+    }
+    Ok(Some(key.to_uppercase()))
+}
+
 /// Configuration for a reverse proxy credential route.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RouteConfig {
@@ -837,10 +927,11 @@ pub struct RouteConfig {
 
     /// Explicit environment variable name for the phantom token (e.g., "OPENAI_API_KEY").
     ///
-    /// When set, this is used as the SDK API key env var name instead of deriving
-    /// it from `credential_key.to_uppercase()`. Required when `credential_key` is
-    /// a URI manager reference (e.g., `op://`, `apple-password://`) which would
-    /// otherwise produce a nonsensical env var name.
+    /// When set, this is used as the SDK API key env var name instead of the
+    /// value derived from `credential_key`. Required when `credential_key` is a
+    /// URI manager reference that does not name a host env var (`op://`,
+    /// `bw://`, `apple-password://`, `keyring://`, `file://`, `cmd://`).
+    /// Optional for `env://NAME`, whose destination defaults to `NAME`.
     #[serde(default)]
     pub env_var: Option<String>,
 
@@ -3959,5 +4050,137 @@ mod tests {
             }
             other => panic!("expected approve, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn derive_env_var_name_prefers_explicit_env_var() {
+        assert_eq!(
+            derive_env_var_name(Some("OPENAI_API_KEY"), Some("env://OTHER_KEY")).unwrap(),
+            Some("OPENAI_API_KEY".to_string())
+        );
+        assert_eq!(
+            derive_env_var_name(Some("PHANTOM_TOKEN"), Some("op://v/i/f")).unwrap(),
+            Some("PHANTOM_TOKEN".to_string())
+        );
+    }
+
+    #[test]
+    fn derive_env_var_name_handles_env_uri_bare_and_other_uris() {
+        assert_eq!(
+            derive_env_var_name(None, Some("env://MY_API_KEY")).unwrap(),
+            Some("MY_API_KEY".to_string())
+        );
+        // env:// preserves the exact case of the source variable.
+        assert_eq!(
+            derive_env_var_name(None, Some("env://my_api_key")).unwrap(),
+            Some("my_api_key".to_string())
+        );
+        assert_eq!(
+            derive_env_var_name(None, Some("openai_api_key")).unwrap(),
+            Some("OPENAI_API_KEY".to_string())
+        );
+        assert_eq!(
+            derive_env_var_name(None, Some("op://vault/item/field")).unwrap(),
+            None
+        );
+        assert_eq!(
+            derive_env_var_name(None, Some("apple-password://host/user")).unwrap(),
+            None
+        );
+        assert_eq!(derive_env_var_name(None, None).unwrap(), None);
+    }
+
+    #[test]
+    fn derive_env_var_name_rejects_malformed_and_dangerous_names() {
+        for key in [
+            "env://",
+            "env://BAD-NAME",
+            "env://LD_PRELOAD",
+            "env://ld_preload",
+            "env://PATH",
+            "env://HOME",
+        ] {
+            assert!(
+                derive_env_var_name(None, Some(key)).is_err(),
+                "{key} should be rejected"
+            );
+        }
+        for name in ["", "BAD-NAME", "LD_PRELOAD", "PATH"] {
+            assert!(
+                derive_env_var_name(Some(name), None).is_err(),
+                "{name:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn reserved_proxy_env_names_cover_nono_proxy_base_url_and_ca_vars() {
+        let ca = default_intercept_ca_env_vars();
+        for name in [
+            "NONO_PROXY_TOKEN",
+            "nono_cap_file",
+            "HTTP_PROXY",
+            "https_proxy",
+            "NO_PROXY",
+            "ALL_PROXY",
+            "NODE_USE_ENV_PROXY",
+            "OPENAI_BASE_URL",
+            "openai_base_url",
+            "SSL_CERT_FILE",
+            "ssl_cert_file",
+            "nginx_extra_ca_certs",
+        ] {
+            let mut ca_vars = ca.clone();
+            ca_vars.push("NGINX_EXTRA_CA_CERTS".to_string());
+            assert!(
+                is_reserved_proxy_env_var(name, &ca_vars),
+                "{name} should be reserved"
+            );
+        }
+        for name in ["MY_API_KEY", "OPENAI_API_KEY", "BASE_URL_EXTRA"] {
+            assert!(
+                !is_reserved_proxy_env_var(name, &ca),
+                "{name} should not be reserved"
+            );
+        }
+    }
+
+    #[test]
+    fn env_credential_source_vars_collects_env_routes_and_dedupes() {
+        let routes = vec![
+            RouteConfig {
+                credential_key: Some("env://MY_API_KEY".to_string()),
+                env_var: Some("MY_PHANTOM".to_string()),
+                ..Default::default()
+            },
+            RouteConfig {
+                credential_key: Some("env://MY_API_KEY".to_string()),
+                ..Default::default()
+            },
+            RouteConfig {
+                credential_key: Some("env://SECOND_SOURCE".to_string()),
+                ..Default::default()
+            },
+            RouteConfig {
+                credential_key: Some("op://vault/item/field".to_string()),
+                ..Default::default()
+            },
+            RouteConfig {
+                credential_key: Some("plain_key".to_string()),
+                ..Default::default()
+            },
+            RouteConfig {
+                credential_key: Some("env://BAD-NAME".to_string()),
+                ..Default::default()
+            },
+            RouteConfig {
+                credential_key: None,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            env_credential_source_vars(&routes),
+            vec!["MY_API_KEY".to_string(), "SECOND_SOURCE".to_string()]
+        );
     }
 }

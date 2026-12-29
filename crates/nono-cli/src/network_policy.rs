@@ -1194,6 +1194,26 @@ mod tests {
     }
 
     #[test]
+    fn test_resolve_credentials_rejects_bare_dangerous_credential_key() {
+        let policy = load_network_policy(embedded_network_policy_json()).expect("policy loads");
+        let mut custom = HashMap::new();
+        let mut cred = phantom_cred("UNUSED", None);
+        cred.credential_key = Some("ld_preload".to_string());
+        cred.env_var = None;
+        custom.insert("my_api".to_string(), cred);
+        assert!(resolve_credentials(&policy, &["my_api".to_string()], &custom).is_err());
+    }
+
+    #[test]
+    fn test_resolve_credentials_builtin_google_ai_uses_valid_phantom_env_var() {
+        let policy = load_network_policy(embedded_network_policy_json()).expect("policy loads");
+        let routes = resolve_credentials(&policy, &["google-ai".to_string()], &HashMap::new())
+            .expect("built-in google-ai route resolves");
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].env_var.as_deref(), Some("GOOGLE_AI_API_KEY"));
+    }
+
+    #[test]
     fn test_resolve_credentials_rejects_formatted_reserved_explicit_env_var() {
         let policy = load_network_policy(embedded_network_policy_json()).expect("policy loads");
         let mut custom = HashMap::new();

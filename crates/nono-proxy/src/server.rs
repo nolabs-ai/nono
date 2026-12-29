@@ -3115,6 +3115,14 @@ mod tests {
             assert!(ok(vec![route]).is_err(), "{key}");
         }
 
+        // Bare account names are uppercased before validation, so lowercase
+        // dangerous names must be rejected as destinations too.
+        for key in ["ld_preload", "pythonpath", "bad-name"] {
+            let mut route = phantom_route("a", None, None);
+            route.credential_key = Some(key.to_string());
+            assert!(ok(vec![route]).is_err(), "bare key {key:?}");
+        }
+
         // An implicitly derived reserved env:// destination is rejected even
         // without phantom_format.
         for key in [

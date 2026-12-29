@@ -770,16 +770,17 @@ fn validate_custom_credential(name: &str, cred: &CustomCredentialDef) -> Result<
             )));
         }
 
-        // An env://NAME source derives NAME as the phantom destination. Reject
-        // an implicit destination that targets an env var nono manages itself;
-        // the author can still supply an explicit `env_var` outside nono's
-        // namespace.
-        if cred.env_var.is_none() && nono::keystore::is_env_uri(key) {
+        // An implicit destination is derived from credential_key when env_var
+        // is omitted. Validate the derived name; for env:// sources also reject
+        // destinations nono manages itself (the author can still supply an
+        // explicit `env_var` outside nono's namespace).
+        if cred.env_var.is_none() {
             let derived =
                 nono_proxy::config::derive_env_var_name(None, Some(key)).map_err(|e| {
                     NonoError::ProfileParse(format!("custom credential '{}': {}", name, e))
                 })?;
             if let Some(ev) = derived
+                && nono::keystore::is_env_uri(key)
                 && is_reserved_phantom_env_var(&ev)
             {
                 return Err(NonoError::ProfileParse(format!(
@@ -7712,6 +7713,19 @@ mod tests {
             assert!(
                 validate_custom_credential("my_api", &cred).is_err(),
                 "{key} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_bare_credential_key_rejects_dangerous_derived_destination() {
+        for key in ["ld_preload", "pythonpath", "node_options", "path"] {
+            let mut cred = header_cred_builder();
+            cred.credential_key = Some(key.to_string());
+            cred.env_var = None;
+            assert!(
+                validate_custom_credential("my_api", &cred).is_err(),
+                "bare key {key:?} should be rejected"
             );
         }
     }

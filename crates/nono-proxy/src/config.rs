@@ -836,7 +836,7 @@ pub fn env_credential_source_vars(routes: &[RouteConfig]) -> Vec<String> {
 ///    already the host variable holding the credential. The URI is validated so
 ///    a malformed or dangerous name cannot become a destination variable.
 /// 3. A bare keystore account name is uppercased (`openai_api_key` ->
-///    `OPENAI_API_KEY`).
+///    `OPENAI_API_KEY`) and validated as a destination name.
 /// 4. Any other URI scheme yields `None`; callers must supply `env_var`.
 pub fn derive_env_var_name(
     env_var: Option<&str>,
@@ -858,7 +858,10 @@ pub fn derive_env_var_name(
     if key.contains("://") {
         return Ok(None);
     }
-    Ok(Some(key.to_uppercase()))
+    let derived = key.to_uppercase();
+    nono::validate_destination_env_var(&derived)
+        .map_err(|e| crate::error::ProxyError::Config(e.to_string()))?;
+    Ok(Some(derived))
 }
 
 /// Configuration for a reverse proxy credential route.
@@ -4109,6 +4112,22 @@ mod tests {
             assert!(
                 derive_env_var_name(Some(name), None).is_err(),
                 "{name:?} should be rejected"
+            );
+        }
+        // Bare keystore account names are uppercased before becoming
+        // destinations, so lowercase dangerous names must be rejected too.
+        for key in [
+            "",
+            "bad-name",
+            "ld_preload",
+            "ld_library_path",
+            "pythonpath",
+            "node_options",
+            "path",
+        ] {
+            assert!(
+                derive_env_var_name(None, Some(key)).is_err(),
+                "bare key {key:?} should be rejected"
             );
         }
     }

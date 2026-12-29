@@ -738,13 +738,18 @@ impl ProxyHandle {
 
             // API key set to the session token (phantom token pattern), wrapped
             // in the route's `phantom_format` when one is configured.
-            if let Some(name) = phantom_env_name(route, prefix) {
-                match phantom_value(route, &self.token) {
+            match phantom_env_name(route, prefix) {
+                Ok(Some(name)) => match phantom_value(route, &self.token) {
                     Some(value) => vars.push((name, value)),
                     // Never fall back to the bare token: the client would hold
                     // a value the route rejects.
                     None => warn!("Route '{}': invalid phantom_format; no phantom set", prefix),
-                }
+                },
+                Ok(None) => {}
+                Err(reason) => warn!(
+                    "Route '{}': cannot derive phantom env var; no phantom set: {}",
+                    prefix, reason
+                ),
             }
         }
         vars
@@ -1125,16 +1130,24 @@ impl crate::token::NonceResolver for CompositeNonceResolver {
 
 /// Env var name carrying a route's phantom token, if the route has one.
 ///
-/// Uses explicit `env_var` if set (required for URI manager refs), otherwise the
-/// uppercased `credential_key` (e.g., "openai_api_key" -> "OPENAI_API_KEY").
-/// URI-format keys (env://, op://, apple-password://) are skipped because
-/// uppercasing a URI yields a nonsensical name.
-fn phantom_env_name(route: &crate::config::RouteConfig, prefix: &str) -> Option<String> {
-    if let Some(ref env_var) = route.env_var {
-        return Some(env_var.clone());
-    }
-    if let Some(ref cred_key) = route.credential_key {
-        return (!cred_key.contains("://")).then(|| cred_key.to_uppercase());
+/// Uses explicit `env_var` if set, otherwise derives the destination through
+/// [`crate::config::derive_env_var_name`]: `env://NAME` keeps `NAME` verbatim
+/// and a bare keystore account name is uppercased (`openai_api_key` ->
+/// `OPENAI_API_KEY`). Other URI-format keys (`op://`, `apple-password://`, ...)
+/// yield `None`; the caller must supply `env_var` explicitly.
+///
+/// Returns an error when a destination name is malformed or dangerous.
+fn phantom_env_name(
+    route: &crate::config::RouteConfig,
+    prefix: &str,
+) -> std::result::Result<Option<String>, String> {
+    let derived = crate::config::derive_env_var_name(
+        route.env_var.as_deref(),
+        route.credential_key.as_deref(),
+    )
+    .map_err(|e| e.to_string())?;
+    if derived.is_some() || route.env_var.is_some() || route.credential_key.is_some() {
+        return Ok(derived);
     }
     // SPIFFE and OAuth2 jwt-bearer assertion routes use the same phantom
     // pattern: the proxy validates session integrity before injecting the
@@ -1144,7 +1157,8 @@ fn phantom_env_name(route: &crate::config::RouteConfig, prefix: &str) -> Option<
         .as_ref()
         .and_then(|o| o.client_assertion.as_ref())
         .is_some();
-    (route.spiffe.is_some() || uses_assertion).then(|| format!("{}_API_KEY", prefix.to_uppercase()))
+    Ok((route.spiffe.is_some() || uses_assertion)
+        .then(|| format!("{}_API_KEY", prefix.to_uppercase())))
 }
 
 /// Phantom value for a route: the session token, wrapped in `phantom_format`
@@ -1166,14 +1180,21 @@ pub fn validate_phantom_formats(
 ) -> Result<()> {
     use std::collections::HashMap;
 
-    let base_url_names: std::collections::HashSet<String> = routes
-        .iter()
-        .map(|r| format!("{}_BASE_URL", r.prefix.trim_matches('/').to_uppercase()))
-        .collect();
     let mut formats: HashMap<String, Option<&str>> = HashMap::new();
     for route in routes {
         let prefix = route.prefix.trim_matches('/');
-        let Some(name) = phantom_env_name(route, prefix) else {
+        let derives_from_env_uri = route.env_var.is_none()
+            && route
+                .credential_key
+                .as_deref()
+                .is_some_and(nono::keystore::is_env_uri);
+        let name = match phantom_env_name(route, prefix) {
+            Ok(name) => name,
+            Err(reason) => {
+                return Err(ProxyError::Config(format!("route '{prefix}': {reason}")));
+            }
+        };
+        let Some(name) = name else {
             // The route would reject the bare token yet no env var carries the
             // formatted phantom, leaving it unusable.
             if route.phantom_format.is_some() {
@@ -1183,22 +1204,21 @@ pub fn validate_phantom_formats(
             }
             continue;
         };
-        if let Some(fmt) = route.phantom_format.as_deref() {
-            let upper = name.to_ascii_uppercase();
-            let reserved = matches!(
-                upper.as_str(),
-                "HTTP_PROXY" | "HTTPS_PROXY" | "NO_PROXY" | "ALL_PROXY" | "NODE_USE_ENV_PROXY"
-            ) || upper.starts_with("NONO_")
-                || base_url_names.contains(&name)
-                || intercept_ca_env_vars.iter().any(|v| v == &name);
-            if reserved {
-                return Err(ProxyError::Config(format!(
-                    "route '{prefix}': `phantom_format` cannot target reserved env var '{name}'"
-                )));
-            }
-            if let Err(e) = crate::token::PhantomTemplate::parse_route(fmt) {
-                return Err(ProxyError::Config(format!("route '{prefix}': {e}")));
-            }
+        let reserved = crate::config::is_reserved_proxy_env_var(&name, intercept_ca_env_vars);
+        if route.phantom_format.is_some() && reserved {
+            return Err(ProxyError::Config(format!(
+                "route '{prefix}': `phantom_format` cannot target reserved env var '{name}'"
+            )));
+        }
+        if derives_from_env_uri && reserved {
+            return Err(ProxyError::Config(format!(
+                "route '{prefix}': `env://` credential derives reserved env var '{name}'"
+            )));
+        }
+        if let Some(fmt) = route.phantom_format.as_deref()
+            && let Err(e) = crate::token::PhantomTemplate::parse_route(fmt)
+        {
+            return Err(ProxyError::Config(format!("route '{prefix}': {e}")));
         }
         match formats.get(&name) {
             Some(prev) if *prev != route.phantom_format.as_deref() => {
@@ -2870,7 +2890,7 @@ mod tests {
     #[tokio::test]
     async fn test_start_rejects_invalid_phantom_format() {
         let mut route = declarative_route("https://api.example.com");
-        route.credential_key = Some("env://NONO_TEST_MISSING".to_string());
+        route.credential_key = Some("env://MISSING_TEST_CREDENTIAL".to_string());
         route.phantom_format = Some("Bearer {}".to_string());
         let config = ProxyConfig {
             routes: vec![route],
@@ -2951,6 +2971,71 @@ mod tests {
     }
 
     #[test]
+    fn test_credential_env_vars_derives_phantom_for_env_uri_without_env_var() {
+        let handle = handle_with_token(&["my_api"]);
+        let mut route = phantom_route("my_api", None, None);
+        route.credential_key = Some("env://MY_API_KEY".to_string());
+        let config = ProxyConfig {
+            routes: vec![route],
+            ..Default::default()
+        };
+
+        let vars = handle.credential_env_vars(&config);
+        assert!(vars.contains(&("MY_API_KEY".to_string(), "tok".to_string())));
+        assert!(
+            vars.iter()
+                .any(|(key, value)| key == "MY_API_BASE_URL" && value.contains("/my_api"))
+        );
+
+        // With phantom_format the derived destination is wrapped, not bare.
+        let handle = handle_with_token(&["gh"]);
+        let mut route = phantom_route("gh", None, Some("ghp_{}"));
+        route.credential_key = Some("env://GH_TOKEN".to_string());
+        let config = ProxyConfig {
+            routes: vec![route],
+            ..Default::default()
+        };
+        let vars = handle.credential_env_vars(&config);
+        assert!(vars.contains(&("GH_TOKEN".to_string(), "ghp_tok".to_string())));
+        assert!(!vars.contains(&("GH_TOKEN".to_string(), "tok".to_string())));
+    }
+
+    #[test]
+    fn test_credential_env_vars_explicit_env_var_overrides_env_uri_source() {
+        let handle = handle_with_token(&["my_api"]);
+        let mut route = phantom_route("my_api", Some("MY_PHANTOM"), None);
+        route.credential_key = Some("env://MY_API_KEY".to_string());
+        let config = ProxyConfig {
+            routes: vec![route],
+            ..Default::default()
+        };
+
+        let vars = handle.credential_env_vars(&config);
+        assert!(vars.contains(&("MY_PHANTOM".to_string(), "tok".to_string())));
+        assert!(
+            !vars.iter().any(|(key, _)| key == "MY_API_KEY"),
+            "source variable must not be emitted when env_var names a different destination"
+        );
+    }
+
+    #[test]
+    fn test_credential_env_vars_skips_invalid_env_uri_without_panicking() {
+        let handle = handle_with_token(&["my_api"]);
+        let mut route = phantom_route("my_api", None, None);
+        route.credential_key = Some("env://BAD-NAME".to_string());
+        let config = ProxyConfig {
+            routes: vec![route],
+            ..Default::default()
+        };
+
+        let vars = handle.credential_env_vars(&config);
+        assert!(
+            vars.iter().all(|(key, _)| key == "MY_API_BASE_URL"),
+            "malformed env:// derivation must not emit a phantom env var: {vars:?}"
+        );
+    }
+
+    #[test]
     fn test_validate_phantom_formats() {
         let ca = crate::config::default_intercept_ca_env_vars();
         let ok = |routes: Vec<crate::config::RouteConfig>| validate_phantom_formats(&routes, &ca);
@@ -2993,6 +3078,7 @@ mod tests {
             "NO_PROXY",
             "NODE_USE_ENV_PROXY",
             "SSL_CERT_FILE",
+            "ssl_cert_file",
             "OTHER_BASE_URL",
         ] {
             let routes = vec![
@@ -3005,8 +3091,67 @@ mod tests {
         let mut uri = phantom_route("a", None, Some("ghp_{}"));
         uri.credential_key = Some("op://v/i/f".to_string());
         assert!(ok(vec![uri]).is_err());
-        // Unformatted routes keep today's behavior.
+        // Unformatted explicit env vars keep today's behavior.
         assert!(ok(vec![phantom_route("a", Some("HTTPS_PROXY"), None)]).is_ok());
+
+        // env:// derives the destination from the URI, so a well-formed,
+        // non-reserved source works with or without phantom_format.
+        let mut env_uri = phantom_route("a", None, Some("ghp_{}"));
+        env_uri.credential_key = Some("env://GH_TOKEN".to_string());
+        assert!(ok(vec![env_uri]).is_ok());
+        let env_uri_plain = crate::config::RouteConfig {
+            prefix: "a".to_string(),
+            upstream: "https://api.example.com".to_string(),
+            credential_key: Some("env://MY_API_KEY".to_string()),
+            ..Default::default()
+        };
+        assert!(ok(vec![env_uri_plain]).is_ok());
+
+        // A malformed or dangerous env:// source is rejected even without
+        // phantom_format.
+        for key in ["env://", "env://BAD-NAME", "env://LD_PRELOAD", "env://PATH"] {
+            let mut route = phantom_route("a", None, None);
+            route.credential_key = Some(key.to_string());
+            assert!(ok(vec![route]).is_err(), "{key}");
+        }
+
+        // Bare account names are uppercased before validation, so lowercase
+        // dangerous names must be rejected as destinations too.
+        for key in ["ld_preload", "pythonpath", "bad-name"] {
+            let mut route = phantom_route("a", None, None);
+            route.credential_key = Some(key.to_string());
+            assert!(ok(vec![route]).is_err(), "bare key {key:?}");
+        }
+
+        // An implicitly derived reserved env:// destination is rejected even
+        // without phantom_format.
+        for key in [
+            "env://NONO_PROXY_TOKEN",
+            "env://HTTPS_PROXY",
+            "env://https_proxy",
+            "env://OPENAI_BASE_URL",
+            "env://SSL_CERT_FILE",
+            "env://ssl_cert_file",
+        ] {
+            let mut route = phantom_route("a", None, None);
+            route.credential_key = Some(key.to_string());
+            assert!(ok(vec![route]).is_err(), "{key} without phantom_format");
+
+            let mut formatted = phantom_route("a", None, Some("ghp_{}"));
+            formatted.credential_key = Some(key.to_string());
+            assert!(ok(vec![formatted]).is_err(), "{key} with phantom_format");
+        }
+
+        // An explicit destination on an env:// source is governed by the
+        // explicit-name rules, not the source name.
+        let mut explicit_ok = phantom_route("a", Some("MY_PHANTOM"), None);
+        explicit_ok.credential_key = Some("env://HTTPS_PROXY".to_string());
+        assert!(ok(vec![explicit_ok]).is_ok());
+
+        let mut explicit_reserved_formatted =
+            phantom_route("a", Some("https_proxy"), Some("ghp_{}"));
+        explicit_reserved_formatted.credential_key = Some("env://HTTPS_PROXY".to_string());
+        assert!(ok(vec![explicit_reserved_formatted]).is_err());
     }
     use super::*;
     use tokio::io::AsyncReadExt;
@@ -4954,7 +5099,7 @@ mod tests {
                     redeem_phantoms: Vec::new(),
                     prefix: "openai".to_string(),
                     upstream: "https://api.openai.com".to_string(),
-                    credential_key: Some("env://NONO_TEST_TOTALLY_MISSING".to_string()),
+                    credential_key: Some("env://MISSING_TOTALLY_TEST_CREDENTIAL".to_string()),
                     inject_mode: Default::default(),
                     inject_header: "Authorization".to_string(),
                     credential_format: Some("Bearer {}".to_string()),
@@ -5345,7 +5490,7 @@ mod tests {
                 redeem_phantoms: Vec::new(),
                 prefix: "openai".to_string(),
                 upstream: "https://api.openai.com".to_string(),
-                credential_key: Some("env://NONO_TEST_TOTALLY_MISSING".to_string()),
+                credential_key: Some("env://MISSING_TOTALLY_TEST_CREDENTIAL".to_string()),
                 inject_mode: Default::default(),
                 inject_header: "Authorization".to_string(),
                 credential_format: Some("Bearer {}".to_string()),
@@ -5398,7 +5543,7 @@ mod tests {
                     redeem_phantoms: Vec::new(),
                     prefix: "openai".to_string(),
                     upstream: "https://api.openai.com".to_string(),
-                    credential_key: Some("env://NONO_TEST_MISSING".to_string()),
+                    credential_key: Some("env://MISSING_TEST_CREDENTIAL".to_string()),
                     inject_mode: Default::default(),
                     inject_header: "Authorization".to_string(),
                     credential_format: Some("Bearer {}".to_string()),
@@ -5488,7 +5633,7 @@ mod tests {
                     redeem_phantoms: Vec::new(),
                     prefix: "github_api".to_string(),
                     upstream: "https://api.github.com".to_string(),
-                    credential_key: Some("env://NONO_TEST_MISSING".to_string()),
+                    credential_key: Some("env://MISSING_TEST_CREDENTIAL".to_string()),
                     inject_mode: Default::default(),
                     inject_header: "Authorization".to_string(),
                     credential_format: Some("Bearer {}".to_string()),
@@ -5579,7 +5724,7 @@ mod tests {
                     redeem_phantoms: Vec::new(),
                     prefix: "github_raw".to_string(),
                     upstream: "https://*.githubusercontent.com".to_string(),
-                    credential_key: Some("env://NONO_TEST_MISSING".to_string()),
+                    credential_key: Some("env://MISSING_TEST_CREDENTIAL".to_string()),
                     inject_mode: Default::default(),
                     inject_header: "Authorization".to_string(),
                     credential_format: Some("Bearer {}".to_string()),
@@ -5659,7 +5804,7 @@ mod tests {
             redeem_phantoms: Vec::new(),
             prefix: prefix.to_string(),
             upstream: upstream.to_string(),
-            credential_key: Some("env://NONO_TEST_MISSING".to_string()),
+            credential_key: Some("env://MISSING_TEST_CREDENTIAL".to_string()),
             inject_mode: Default::default(),
             inject_header: "Authorization".to_string(),
             credential_format: Some("Bearer {}".to_string()),
@@ -5709,7 +5854,7 @@ mod tests {
             redeem_phantoms: Vec::new(),
             prefix: prefix.to_string(),
             upstream: upstream.to_string(),
-            credential_key: Some("env://NONO_TEST_MISSING".to_string()),
+            credential_key: Some("env://MISSING_TEST_CREDENTIAL".to_string()),
             inject_mode: Default::default(),
             inject_header: "Authorization".to_string(),
             credential_format: Some("Bearer {}".to_string()),
@@ -7129,7 +7274,7 @@ mod tests {
                 redeem_phantoms: Vec::new(),
                 prefix: "openai".to_string(),
                 upstream: "https://api.openai.com".to_string(),
-                credential_key: Some("env://NONO_TEST_TOTALLY_MISSING".to_string()),
+                credential_key: Some("env://MISSING_TOTALLY_TEST_CREDENTIAL".to_string()),
                 inject_mode: Default::default(),
                 inject_header: "Authorization".to_string(),
                 credential_format: Some("Bearer {}".to_string()),
@@ -8182,7 +8327,7 @@ mod tests {
                 redeem_phantoms: Vec::new(),
                 prefix: "svc".to_string(),
                 upstream: "https://api.example.com".to_string(),
-                credential_key: Some("env://NONO_TEST_TOTALLY_MISSING".to_string()),
+                credential_key: Some("env://MISSING_TOTALLY_TEST_CREDENTIAL".to_string()),
                 inject_mode: Default::default(),
                 inject_header: "Authorization".to_string(),
                 credential_format: Some("Bearer {}".to_string()),
@@ -8822,7 +8967,7 @@ mod tests {
                 redeem_phantoms: Vec::new(),
                 prefix: "openai".to_string(),
                 upstream: "https://api.openai.com".to_string(),
-                credential_key: Some("env://NONO_TEST_TOTALLY_MISSING".to_string()),
+                credential_key: Some("env://MISSING_TOTALLY_TEST_CREDENTIAL".to_string()),
                 inject_mode: Default::default(),
                 inject_header: "Authorization".to_string(),
                 credential_format: Some("Bearer {}".to_string()),

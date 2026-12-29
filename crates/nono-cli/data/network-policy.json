@@ -194,7 +194,8 @@
     "google-ai": {
       "upstream": "https://generativelanguage.googleapis.com",
       "inject_header": "x-goog-api-key",
-      "credential_format": "{}"
+      "credential_format": "{}",
+      "env_var": "GOOGLE_AI_API_KEY"
     },
     "github": {
       "upstream": "https://api.github.com",

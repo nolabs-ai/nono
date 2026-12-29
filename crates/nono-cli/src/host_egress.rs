@@ -29,6 +29,8 @@ pub(crate) fn start(
                 .to_string(),
         ));
     }
+    let proxy_config = crate::proxy_runtime::build_proxy_config_from_flags(proxy)?;
+    let scrub_env_vars = nono_proxy::config::env_credential_source_vars(&proxy_config.routes);
     let port = bridge::listen(host, egress)?;
     let mut env = rewrite_proxy_address(&egress.env, egress.proxy_port, port);
     let mut trust_bundle_paths = Vec::new();
@@ -66,6 +68,7 @@ pub(crate) fn start(
         tool_sandbox_trust_bundle_paths: trust_bundle_paths,
         handle: None,
         scoped_handles: Vec::new(),
+        scrub_env_vars,
         provider_network_effect: None,
     })
 }

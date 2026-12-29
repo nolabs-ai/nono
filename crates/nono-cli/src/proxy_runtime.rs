@@ -42,6 +42,10 @@ pub(crate) struct ActiveProxyRuntime {
     pub(crate) tool_sandbox_trust_bundle_paths: Vec<std::path::PathBuf>,
     pub(crate) handle: Option<nono_proxy::server::ProxyHandle>,
     pub(crate) scoped_handles: Vec<nono_proxy::server::ProxyHandle>,
+    /// Host environment variables consumed by active `env://` credential
+    /// routes. The sandboxed child must not inherit them, even when the route's
+    /// phantom destination is a different variable.
+    pub(crate) scrub_env_vars: Vec<String>,
     /// What credential providers did to the session's domain allowlist.
     pub(crate) provider_network_effect: Option<ProviderNetworkEffect>,
 }
@@ -3278,6 +3282,7 @@ pub(crate) fn start_proxy_runtime(
             tool_sandbox_trust_bundle_paths: Vec::new(),
             handle: None,
             scoped_handles: Vec::new(),
+            scrub_env_vars: Vec::new(),
             provider_network_effect: None,
         });
     };
@@ -3289,6 +3294,7 @@ pub(crate) fn start_proxy_runtime(
             tool_sandbox_trust_bundle_paths: Vec::new(),
             handle: None,
             scoped_handles: Vec::new(),
+            scrub_env_vars: Vec::new(),
             provider_network_effect: None,
         });
     }
@@ -3301,6 +3307,10 @@ pub(crate) fn start_proxy_runtime(
     let _source_env_guard = ScopedEnvVars::set(&proxy.proxy_source_env_vars);
     let (mut proxy_config, provider_network_effect) =
         build_proxy_config_with_provider_effect(proxy)?;
+    // Every active env:// route holds a real host credential that must not be
+    // inherited by the sandboxed child, even when the route injects a phantom
+    // into a differently named variable.
+    let scrub_env_vars = nono_proxy::config::env_credential_source_vars(&proxy_config.routes);
     proxy_config.direct_connect_ports = caps.tcp_connect_ports().to_vec();
     reject_direct_grants_to_capture_hosts(proxy, &proxy_config, caps)?;
     proxy_config.outer_caps = Some(caps.clone());
@@ -3511,6 +3521,7 @@ pub(crate) fn start_proxy_runtime(
         tool_sandbox_trust_bundle_paths,
         handle: Some(handle),
         scoped_handles,
+        scrub_env_vars,
         provider_network_effect,
     })
 }

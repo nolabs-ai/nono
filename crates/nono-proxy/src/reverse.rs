@@ -266,81 +266,88 @@ pub async fn handle_reverse_proxy(
         return Ok(());
     }
 
-    if !enforce_endpoint_policy(
-        route,
-        &service,
-        &method,
-        &upstream_path,
-        &route_ctx,
-        ctx,
-        stream,
-    )
-    .await?
+    if oauth2_route.is_some()
+        || spiffe_assertion_route.is_some()
+        || aws_route.is_some()
+        || has_spiffe
     {
-        return Ok(());
-    }
-
-    if let Some(oauth2_route) = oauth2_route {
-        return handle_oauth2_credential(
-            oauth2_route,
-            route,
-            &service,
-            &upstream_path,
-            &method,
-            &version,
-            stream,
-            remaining_header,
-            buffered_body,
-            ctx,
-        )
-        .await;
-    }
-
-    if let Some(assertion_route) = spiffe_assertion_route {
-        return handle_spiffe_assertion_credential(
-            assertion_route,
-            route,
-            &service,
-            &upstream_path,
-            &method,
-            &version,
-            stream,
-            remaining_header,
-            buffered_body,
-            ctx,
-        )
-        .await;
-    }
-
-    // AWS SigV4 signing is not yet implemented. Return 501 so the caller
-    // knows the route exists but is not functional. This branch will be
-    // replaced with real SigV4 signing in a follow-up.
-    if aws_route.is_some() {
-        send_error(stream, 501, "Not Implemented").await?;
-        return Ok(());
-    }
-
-    if has_spiffe {
-        return handle_spiffe_route(
+        if !enforce_endpoint_policy(
             route,
             &service,
             &method,
             &upstream_path,
-            &version,
-            remaining_header,
-            buffered_body,
-            stream,
-            ctx,
             &route_ctx,
+            ctx,
+            stream,
         )
-        .await;
+        .await?
+        {
+            return Ok(());
+        }
+
+        if let Some(oauth2_route) = oauth2_route {
+            return handle_oauth2_credential(
+                oauth2_route,
+                route,
+                &service,
+                &upstream_path,
+                &method,
+                &version,
+                stream,
+                remaining_header,
+                buffered_body,
+                ctx,
+            )
+            .await;
+        }
+
+        if let Some(assertion_route) = spiffe_assertion_route {
+            return handle_spiffe_assertion_credential(
+                assertion_route,
+                route,
+                &service,
+                &upstream_path,
+                &method,
+                &version,
+                stream,
+                remaining_header,
+                buffered_body,
+                ctx,
+            )
+            .await;
+        }
+
+        // AWS SigV4 signing is not yet implemented. Return 501 so the caller
+        // knows the route exists but is not functional. This branch will be
+        // replaced with real SigV4 signing in a follow-up.
+        if aws_route.is_some() {
+            send_error(stream, 501, "Not Implemented").await?;
+            return Ok(());
+        }
+
+        if has_spiffe {
+            return handle_spiffe_route(
+                route,
+                &service,
+                &method,
+                &upstream_path,
+                &version,
+                remaining_header,
+                buffered_body,
+                stream,
+                ctx,
+                &route_ctx,
+            )
+            .await;
+        }
     }
 
     let cred = static_cred;
 
-    // Authenticate the request. Every reverse proxy request must prove
-    // possession of the session token, regardless of whether a credential
-    // is configured — this is the localhost auth boundary. Skipped only when
+    // Authenticate the request before stripping proxy-side URL token artifacts
+    // and evaluating endpoint policy. Every reverse proxy request must prove
+    // possession of the session token, regardless of whether a credential is
+    // configured — this is the localhost auth boundary. Skipped only when
     // `require_auth` is disabled (standalone `nono proxy --no-auth`).
     if ctx.require_auth {
         if let Some(cred) = cred {
@@ -416,32 +423,73 @@ pub async fn handle_reverse_proxy(
             send_error(stream, 407, "Proxy Authentication Required").await?;
             return Ok(());
         }
+    }
 
-        // Route request rate limit (RouteRateLimiter). Gate the authorized request
-        // before credential injection and upstream forwarding: bounded delay, then
-        // HTTP 429 — never a human approval, never an unbounded wait. Opaque CONNECT
-        // tunnels never reach this reverse-proxy path, so they are unaffected.
-        if let Some(limiter) = route.rate_limiter.as_ref() {
-            match limiter.acquire() {
-                crate::rate_limit::RateLimitDecision::Proceed { delay } => {
-                    if !delay.is_zero() {
-                        tokio::time::sleep(delay).await;
-                    }
+    // Strip proxy-side session-token artifacts (e.g., `proxy.inject_mode:
+    // "url_path"` or `"query_param"` when upstream `inject_mode` differs)
+    // once the session token is authenticated, so endpoint policy, credential
+    // capture, upstream forwarding, and L7 audit all see the same
+    // upstream-relative path without the local token wrapper.
+    let cleaned_path = if let Some(cred) = cred {
+        strip_proxy_artifacts(
+            &upstream_path,
+            &cred.proxy_inject_mode,
+            &cred.inject_mode,
+            cred.proxy_path_pattern.as_deref(),
+            cred.proxy_query_param_name.as_deref(),
+        )
+    } else if let Some(cmd) = cmd_route {
+        strip_proxy_artifacts(
+            &upstream_path,
+            &cmd.proxy_inject_mode,
+            &cmd.inject_mode,
+            cmd.proxy_path_pattern.as_deref(),
+            cmd.proxy_query_param_name.as_deref(),
+        )
+    } else {
+        upstream_path.clone()
+    };
+
+    if !enforce_endpoint_policy(
+        route,
+        &service,
+        &method,
+        &cleaned_path,
+        &route_ctx,
+        ctx,
+        stream,
+    )
+    .await?
+    {
+        return Ok(());
+    }
+
+    // Route request rate limit (RouteRateLimiter). Gate the authorized request
+    // before credential injection and upstream forwarding: bounded delay, then
+    // HTTP 429 — never a human approval, never an unbounded wait. Opaque CONNECT
+    // tunnels never reach this reverse-proxy path, so they are unaffected.
+    if ctx.require_auth
+        && let Some(limiter) = route.rate_limiter.as_ref()
+    {
+        match limiter.acquire() {
+            crate::rate_limit::RateLimitDecision::Proceed { delay } => {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
                 }
-                crate::rate_limit::RateLimitDecision::Reject => {
-                    let reason = "route request rate limit exceeded";
-                    warn!("reverse proxy: {} for service '{}'", reason, service);
-                    audit::log_denied(
-                        ctx.audit_log,
-                        audit::ProxyMode::Reverse,
-                        &route_ctx,
-                        &service,
-                        0,
-                        reason,
-                    );
-                    send_error(stream, 429, "Too Many Requests").await?;
-                    return Ok(());
-                }
+            }
+            crate::rate_limit::RateLimitDecision::Reject => {
+                let reason = "route request rate limit exceeded";
+                warn!("reverse proxy: {} for service '{}'", reason, service);
+                audit::log_denied(
+                    ctx.audit_log,
+                    audit::ProxyMode::Reverse,
+                    &route_ctx,
+                    &service,
+                    0,
+                    reason,
+                );
+                send_error(stream, 429, "Too Many Requests").await?;
+                return Ok(());
             }
         }
     }
@@ -453,7 +501,7 @@ pub async fn handle_reverse_proxy(
             cmd,
             &service,
             &route.upstream,
-            &upstream_path,
+            &cleaned_path,
             &method,
             &service,
             0,
@@ -495,13 +543,6 @@ pub async fn handle_reverse_proxy(
     let cred = cred.or(captured_credential.as_ref());
 
     let transformed_path = if let Some(cred) = cred {
-        let cleaned_path = strip_proxy_artifacts(
-            &upstream_path,
-            &cred.proxy_inject_mode,
-            &cred.inject_mode,
-            cred.proxy_path_pattern.as_deref(),
-            cred.proxy_query_param_name.as_deref(),
-        );
         transform_path_for_mode(
             &cred.inject_mode,
             &cleaned_path,
@@ -511,7 +552,7 @@ pub async fn handle_reverse_proxy(
             &cred.raw_credential,
         )?
     } else {
-        upstream_path.clone()
+        cleaned_path.clone()
     };
 
     let upstream_url = format!(
@@ -638,7 +679,7 @@ pub async fn handle_reverse_proxy(
                 &success_ctx,
                 &service,
                 &method,
-                &upstream_path,
+                &cleaned_path,
                 status,
             );
         }
@@ -4342,5 +4383,684 @@ mod tests {
             transform_path_for_mode(&InjectMode::Header, &cleaned, None, None, None, &credential)
                 .unwrap();
         assert_eq!(transformed, "/api/v1/pods?limit=100");
+    }
+
+    #[derive(Debug)]
+    struct RecordingCaptureBackend {
+        secret: String,
+        captured_paths: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl crate::capture::CredentialCaptureBackend for RecordingCaptureBackend {
+        fn capture(
+            &self,
+            request: crate::capture::CredentialCaptureRequest,
+        ) -> std::result::Result<
+            crate::capture::CredentialCaptureResponse,
+            crate::capture::CredentialCaptureError,
+        > {
+            self.captured_paths
+                .lock()
+                .unwrap()
+                .push(request.request_path);
+            Ok(crate::capture::CredentialCaptureResponse {
+                material: crate::capture::CredentialCaptureMaterial::Secret(Zeroizing::new(
+                    self.secret.clone(),
+                )),
+                metadata: crate::capture::CredentialCaptureMetadata::default(),
+            })
+        }
+    }
+
+    async fn spawn_recording_http_upstream(
+        status_line: &'static str,
+    ) -> (u16, Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let recorded = Arc::clone(&recorded);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let mut lines = head.lines();
+                    let req_line = lines.next().unwrap_or("").to_string();
+                    let auth = lines.find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("authorization")
+                            .then(|| value.trim().to_string())
+                    });
+                    recorded.lock().unwrap().push((req_line, auth));
+                    let response = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (port, requests)
+    }
+
+    fn test_tls_configs() -> (tokio_rustls::TlsConnector, Arc<rustls::ClientConfig>) {
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+        let tls_config = Arc::new(config);
+        let connector = tokio_rustls::TlsConnector::from(Arc::clone(&tls_config));
+        (connector, tls_config)
+    }
+
+    async fn run_reverse_request(
+        request_line: &str,
+        headers: &[u8],
+        ctx: &ReverseProxyCtx<'_>,
+    ) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, server) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept(),
+        );
+        let mut client = client.unwrap();
+        let (mut server, _) = server.unwrap();
+        handle_reverse_proxy(request_line, &mut server, headers, ctx, &[])
+            .await
+            .unwrap();
+        drop(server);
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        response
+    }
+
+    #[tokio::test]
+    async fn reverse_proxy_url_path_token_allows_matching_endpoint_and_enforces_auth() {
+        let (upstream_port, upstream_requests) =
+            spawn_recording_http_upstream("204 No Content").await;
+        let (connector, tls_config) = test_tls_configs();
+        let route: crate::config::RouteConfig = serde_json::from_value(serde_json::json!({
+            "prefix": "fixture",
+            "upstream": format!("http://127.0.0.1:{upstream_port}"),
+            "credential_key": "cmd://fixture",
+            "inject_mode": "header",
+            "inject_header": "Authorization",
+            "credential_format": "Bearer {}",
+            "proxy": {
+                "inject_mode": "url_path",
+                "path_pattern": "/{}/"
+            },
+            "endpoint_rules": [
+                {"method": "GET", "path": "/api/system/status"}
+            ]
+        }))
+        .unwrap();
+        let routes = [route];
+        let route_store = RouteStore::load(&routes).await.unwrap();
+        let credential_store = CredentialStore::load_with_diagnostics(&routes, &connector, None)
+            .await
+            .unwrap()
+            .store;
+        let captured_paths = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let capture_backend: Arc<dyn CredentialCaptureBackend> =
+            Arc::new(RecordingCaptureBackend {
+                secret: "fixture-upstream-value".to_string(),
+                captured_paths: Arc::clone(&captured_paths),
+            });
+        let session_token = Zeroizing::new("fixture-session-value".to_string());
+        let filter = ProxyFilter::allow_all();
+        let pool = crate::pool::UpstreamPool::new(Arc::clone(&tls_config), false);
+        let audit_log = audit::new_audit_log();
+        let ctx = ReverseProxyCtx {
+            route_store: &route_store,
+            credential_store: &credential_store,
+            session_token: &session_token,
+            require_auth: true,
+            filter: &filter,
+            tls_connector: &connector,
+            default_tls_config: &tls_config,
+            upstream_pool: &pool,
+            audit_log: Some(&audit_log),
+            approval_backends: None,
+            credential_capture_backend: Some(capture_backend),
+        };
+        let headers = b"Host: 127.0.0.1\r\nConnection: close\r\n\r\n";
+
+        // 1. Valid session token + allowed endpoint succeeds and forwards stripped path.
+        let resp = run_reverse_request(
+            "GET /fixture/fixture-session-value/api/system/status HTTP/1.1",
+            headers,
+            &ctx,
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 204"),
+            "allowed endpoint with valid URL session token must succeed, got: {resp:?}"
+        );
+        {
+            let seen = upstream_requests.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].0, "GET /api/system/status HTTP/1.1");
+            assert_eq!(seen[0].1.as_deref(), Some("Bearer fixture-upstream-value"));
+        }
+        assert_eq!(
+            *captured_paths.lock().unwrap(),
+            vec!["/api/system/status".to_string()],
+            "capture backend must receive stripped upstream path without session token"
+        );
+
+        // 2. Valid session token + disallowed endpoint is denied without calling capture or upstream.
+        let resp = run_reverse_request(
+            "GET /fixture/fixture-session-value/api/admin HTTP/1.1",
+            headers,
+            &ctx,
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "disallowed endpoint must return 403, got: {resp:?}"
+        );
+
+        // 3. Missing session token returns 401 (not 403).
+        let resp =
+            run_reverse_request("GET /fixture/api/system/status HTTP/1.1", headers, &ctx).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 401"),
+            "missing session token must return 401, got: {resp:?}"
+        );
+
+        // 4. Invalid session token returns 401 (not 403).
+        let resp = run_reverse_request(
+            "GET /fixture/wrong-session-value/api/system/status HTTP/1.1",
+            headers,
+            &ctx,
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 401"),
+            "wrong session token must return 401, got: {resp:?}"
+        );
+
+        // Neither rejected request reached upstream or invoked capture again.
+        assert_eq!(upstream_requests.lock().unwrap().len(), 1);
+        assert_eq!(captured_paths.lock().unwrap().len(), 1);
+
+        // Audit events must never record the session token.
+        let events = audit::drain_audit_events(&audit_log);
+        for event in &events {
+            if let Some(ref p) = event.path {
+                assert!(
+                    !p.contains("fixture-session-value"),
+                    "audit path leaked session token: {p}"
+                );
+            }
+            if let Some(ref r) = event.reason {
+                assert!(
+                    !r.contains("fixture-session-value"),
+                    "audit reason leaked session token: {r}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn reverse_proxy_url_path_token_enforces_deny_and_host_endpoint_policies() {
+        let (upstream_port, upstream_requests) = spawn_recording_http_upstream("200 OK").await;
+        let (connector, tls_config) = test_tls_configs();
+        let upstream = format!("http://127.0.0.1:{upstream_port}");
+        let cred_route: crate::config::RouteConfig = serde_json::from_value(serde_json::json!({
+            "prefix": "svc",
+            "upstream": upstream,
+            "inject_mode": "header",
+            "inject_header": "Authorization",
+            "proxy": {
+                "inject_mode": "url_path",
+                "path_pattern": "/{}/"
+            },
+            "endpoint_policy": {
+                "deny": [{"method": "DELETE", "path": "/api/admin/**"}],
+                "allow": [{"method": "*", "path": "/**"}]
+            }
+        }))
+        .unwrap();
+        let host_ep_route: crate::config::RouteConfig = serde_json::from_value(serde_json::json!({
+            "prefix": "_ep_127.0.0.1",
+            "upstream": upstream,
+            "endpoint_policy": {
+                "deny": [{"method": "POST", "path": "/api/restricted/**"}],
+                "default": {"decision": "allow"}
+            }
+        }))
+        .unwrap();
+        let route_store = RouteStore::load(&[cred_route, host_ep_route])
+            .await
+            .unwrap();
+        let mut credential_store = CredentialStore::empty();
+        credential_store.insert_for_test(
+            "svc".to_string(),
+            LoadedCredential {
+                inject_mode: InjectMode::Header,
+                proxy_inject_mode: InjectMode::UrlPath,
+                raw_credential: Zeroizing::new("real-secret".to_string()),
+                header_name: "Authorization".to_string(),
+                proxy_header_name: "Authorization".to_string(),
+                header_value: Zeroizing::new("Bearer real-secret".to_string()),
+                extra_headers: Vec::new(),
+                path_pattern: None,
+                proxy_path_pattern: Some("/{}/".to_string()),
+                path_replacement: None,
+                query_param_name: None,
+                proxy_query_param_name: None,
+            },
+        );
+        let session_token = Zeroizing::new("session-tok".to_string());
+        let filter = ProxyFilter::allow_all();
+        let pool = crate::pool::UpstreamPool::new(Arc::clone(&tls_config), false);
+        let audit_log = audit::new_audit_log();
+        let ctx = ReverseProxyCtx {
+            route_store: &route_store,
+            credential_store: &credential_store,
+            session_token: &session_token,
+            require_auth: true,
+            filter: &filter,
+            tls_connector: &connector,
+            default_tls_config: &tls_config,
+            upstream_pool: &pool,
+            audit_log: Some(&audit_log),
+            approval_backends: None,
+            credential_capture_backend: None,
+        };
+        let headers = b"Host: 127.0.0.1\r\nConnection: close\r\n\r\n";
+
+        // Route deny rule must match the stripped path (not be bypassed by the token prefix).
+        let resp = run_reverse_request(
+            "DELETE /svc/session-tok/api/admin/users HTTP/1.1",
+            headers,
+            &ctx,
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "route deny rule must block stripped path, got: {resp:?}"
+        );
+
+        // Host-level _ep_ deny rule must also match the stripped path.
+        let resp = run_reverse_request(
+            "POST /svc/session-tok/api/restricted/op HTTP/1.1",
+            headers,
+            &ctx,
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "host _ep_ deny rule must block stripped path, got: {resp:?}"
+        );
+
+        // Ambiguous path after the session token segment must still be refused
+        // when the method has a path-dependent policy rule.
+        let resp = run_reverse_request(
+            "DELETE /svc/session-tok/api/..%2fadmin/users HTTP/1.1",
+            headers,
+            &ctx,
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "ambiguous path after token must be refused, got: {resp:?}"
+        );
+
+        // Allowed path succeeds and reaches upstream with real credential.
+        let resp =
+            run_reverse_request("GET /svc/session-tok/api/status HTTP/1.1", headers, &ctx).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "allowed path must succeed, got: {resp:?}"
+        );
+
+        {
+            let seen = upstream_requests.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].0, "GET /api/status HTTP/1.1");
+            assert_eq!(seen[0].1.as_deref(), Some("Bearer real-secret"));
+        }
+
+        let events = audit::drain_audit_events(&audit_log);
+        for event in &events {
+            if let Some(ref p) = event.path {
+                assert!(
+                    !p.contains("session-tok"),
+                    "audit path leaked session token: {p}"
+                );
+            }
+            if let Some(ref r) = event.reason {
+                assert!(
+                    !r.contains("session-tok"),
+                    "audit reason leaked session token: {r}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn reverse_proxy_query_param_token_stripped_before_policy_and_audit() {
+        let (upstream_port, upstream_requests) = spawn_recording_http_upstream("200 OK").await;
+        let (connector, tls_config) = test_tls_configs();
+        let route: crate::config::RouteConfig = serde_json::from_value(serde_json::json!({
+            "prefix": "qsvc",
+            "upstream": format!("http://127.0.0.1:{upstream_port}"),
+            "inject_mode": "header",
+            "inject_header": "Authorization",
+            "proxy": {
+                "inject_mode": "query_param",
+                "query_param_name": "token"
+            },
+            "endpoint_rules": [
+                {"method": "GET", "path": "/api/system/status"}
+            ]
+        }))
+        .unwrap();
+        let route_store = RouteStore::load(&[route]).await.unwrap();
+        let mut credential_store = CredentialStore::empty();
+        credential_store.insert_for_test(
+            "qsvc".to_string(),
+            LoadedCredential {
+                inject_mode: InjectMode::Header,
+                proxy_inject_mode: InjectMode::QueryParam,
+                raw_credential: Zeroizing::new("real-secret".to_string()),
+                header_name: "Authorization".to_string(),
+                proxy_header_name: "Authorization".to_string(),
+                header_value: Zeroizing::new("Bearer real-secret".to_string()),
+                extra_headers: Vec::new(),
+                path_pattern: None,
+                proxy_path_pattern: None,
+                path_replacement: None,
+                query_param_name: None,
+                proxy_query_param_name: Some("token".to_string()),
+            },
+        );
+        let session_token = Zeroizing::new("query-session-tok".to_string());
+        let filter = ProxyFilter::allow_all();
+        let pool = crate::pool::UpstreamPool::new(Arc::clone(&tls_config), false);
+        let audit_log = audit::new_audit_log();
+        let ctx = ReverseProxyCtx {
+            route_store: &route_store,
+            credential_store: &credential_store,
+            session_token: &session_token,
+            require_auth: true,
+            filter: &filter,
+            tls_connector: &connector,
+            default_tls_config: &tls_config,
+            upstream_pool: &pool,
+            audit_log: Some(&audit_log),
+            approval_backends: None,
+            credential_capture_backend: None,
+        };
+        let headers = b"Host: 127.0.0.1\r\nConnection: close\r\n\r\n";
+
+        let resp = run_reverse_request(
+            "GET /qsvc/api/system/status?token=query-session-tok&limit=5 HTTP/1.1",
+            headers,
+            &ctx,
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "allowed query-param token request must succeed, got: {resp:?}"
+        );
+
+        let resp = run_reverse_request(
+            "GET /qsvc/api/system/status?limit=5 HTTP/1.1",
+            headers,
+            &ctx,
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 401"),
+            "missing query-param token must return 401, got: {resp:?}"
+        );
+
+        let resp = run_reverse_request("GET /qsvc/api/other?limit=5 HTTP/1.1", headers, &ctx).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 401"),
+            "missing query-param token on disallowed path must return 401, got: {resp:?}"
+        );
+
+        let resp = run_reverse_request(
+            "GET /qsvc/api/other?token=query-session-tok HTTP/1.1",
+            headers,
+            &ctx,
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "disallowed endpoint with valid query-param token must return 403, got: {resp:?}"
+        );
+
+        {
+            let seen = upstream_requests.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].0, "GET /api/system/status?limit=5 HTTP/1.1");
+            assert_eq!(seen[0].1.as_deref(), Some("Bearer real-secret"));
+        }
+
+        let events = audit::drain_audit_events(&audit_log);
+        for event in &events {
+            if let Some(ref p) = event.path {
+                assert!(
+                    !p.contains("query-session-tok"),
+                    "audit path leaked query session token: {p}"
+                );
+            }
+            if let Some(ref r) = event.reason {
+                assert!(
+                    !r.contains("query-session-tok"),
+                    "audit reason leaked query session token: {r}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn reverse_proxy_same_mode_url_path_preserves_pattern_for_endpoint_rules() {
+        let (upstream_port, upstream_requests) = spawn_recording_http_upstream("200 OK").await;
+        let (connector, tls_config) = test_tls_configs();
+        let route: crate::config::RouteConfig = serde_json::from_value(serde_json::json!({
+            "prefix": "telegram",
+            "upstream": format!("http://127.0.0.1:{upstream_port}"),
+            "inject_mode": "url_path",
+            "path_pattern": "/bot{}/",
+            "endpoint_rules": [
+                {"method": "GET", "path": "/bot*/getMe"}
+            ]
+        }))
+        .unwrap();
+        let route_store = RouteStore::load(&[route]).await.unwrap();
+        let mut credential_store = CredentialStore::empty();
+        credential_store.insert_for_test(
+            "telegram".to_string(),
+            LoadedCredential {
+                inject_mode: InjectMode::UrlPath,
+                proxy_inject_mode: InjectMode::UrlPath,
+                raw_credential: Zeroizing::new("real-bot-token".to_string()),
+                header_name: "Authorization".to_string(),
+                proxy_header_name: "Authorization".to_string(),
+                header_value: Zeroizing::new(String::new()),
+                extra_headers: Vec::new(),
+                path_pattern: Some("/bot{}/".to_string()),
+                proxy_path_pattern: Some("/bot{}/".to_string()),
+                path_replacement: None,
+                query_param_name: None,
+                proxy_query_param_name: None,
+            },
+        );
+        let session_token = Zeroizing::new("session-bot-tok".to_string());
+        let filter = ProxyFilter::allow_all();
+        let pool = crate::pool::UpstreamPool::new(Arc::clone(&tls_config), false);
+        let ctx = ReverseProxyCtx {
+            route_store: &route_store,
+            credential_store: &credential_store,
+            session_token: &session_token,
+            require_auth: true,
+            filter: &filter,
+            tls_connector: &connector,
+            default_tls_config: &tls_config,
+            upstream_pool: &pool,
+            audit_log: None,
+            approval_backends: None,
+            credential_capture_backend: None,
+        };
+        let headers = b"Host: 127.0.0.1\r\nConnection: close\r\n\r\n";
+
+        let resp = run_reverse_request(
+            "GET /telegram/botsession-bot-tok/getMe HTTP/1.1",
+            headers,
+            &ctx,
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "same-mode url_path allowed request must succeed, got: {resp:?}"
+        );
+
+        let resp = run_reverse_request(
+            "GET /telegram/botsession-bot-tok/sendMessage HTTP/1.1",
+            headers,
+            &ctx,
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "same-mode url_path disallowed request must return 403, got: {resp:?}"
+        );
+
+        let resp =
+            run_reverse_request("GET /telegram/botwrong/getMe HTTP/1.1", headers, &ctx).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 401"),
+            "same-mode url_path wrong token must return 401, got: {resp:?}"
+        );
+
+        let seen = upstream_requests.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, "GET /botreal-bot-token/getMe HTTP/1.1");
+    }
+
+    #[tokio::test]
+    async fn reverse_proxy_url_path_token_with_phantom_format_and_no_auth_mode() {
+        let (upstream_port, upstream_requests) =
+            spawn_recording_http_upstream("204 No Content").await;
+        let (connector, tls_config) = test_tls_configs();
+        let route: crate::config::RouteConfig = serde_json::from_value(serde_json::json!({
+            "prefix": "fixture",
+            "upstream": format!("http://127.0.0.1:{upstream_port}"),
+            "credential_key": "fixture_key",
+            "inject_mode": "header",
+            "inject_header": "Authorization",
+            "phantom_format": "ph_{}",
+            "proxy": {
+                "inject_mode": "url_path",
+                "path_pattern": "/{}/"
+            },
+            "endpoint_rules": [
+                {"method": "GET", "path": "/api/system/status"}
+            ]
+        }))
+        .unwrap();
+        let route_store = RouteStore::load(&[route]).await.unwrap();
+        let mut credential_store = CredentialStore::empty();
+        credential_store.insert_for_test(
+            "fixture".to_string(),
+            LoadedCredential {
+                inject_mode: InjectMode::Header,
+                proxy_inject_mode: InjectMode::UrlPath,
+                raw_credential: Zeroizing::new("real-secret".to_string()),
+                header_name: "Authorization".to_string(),
+                proxy_header_name: "Authorization".to_string(),
+                header_value: Zeroizing::new("Bearer real-secret".to_string()),
+                extra_headers: Vec::new(),
+                path_pattern: None,
+                proxy_path_pattern: Some("/{}/".to_string()),
+                path_replacement: None,
+                query_param_name: None,
+                proxy_query_param_name: None,
+            },
+        );
+        let session_token = Zeroizing::new("raw-tok".to_string());
+        let filter = ProxyFilter::allow_all();
+        let pool = crate::pool::UpstreamPool::new(Arc::clone(&tls_config), false);
+        let headers = b"Host: 127.0.0.1\r\nConnection: close\r\n\r\n";
+
+        // Auth enabled: requires rendered phantom_format token ("ph_raw-tok").
+        let ctx_auth = ReverseProxyCtx {
+            route_store: &route_store,
+            credential_store: &credential_store,
+            session_token: &session_token,
+            require_auth: true,
+            filter: &filter,
+            tls_connector: &connector,
+            default_tls_config: &tls_config,
+            upstream_pool: &pool,
+            audit_log: None,
+            approval_backends: None,
+            credential_capture_backend: None,
+        };
+        let resp = run_reverse_request(
+            "GET /fixture/ph_raw-tok/api/system/status HTTP/1.1",
+            headers,
+            &ctx_auth,
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 204"), "got: {resp:?}");
+
+        let resp = run_reverse_request(
+            "GET /fixture/raw-tok/api/system/status HTTP/1.1",
+            headers,
+            &ctx_auth,
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 401"),
+            "bare token without phantom_format wrapper must fail auth, got: {resp:?}"
+        );
+
+        // Auth disabled (--no-auth): still strips token segment before evaluating policy.
+        let ctx_no_auth = ReverseProxyCtx {
+            require_auth: false,
+            ..ctx_auth
+        };
+        let resp = run_reverse_request(
+            "GET /fixture/placeholder/api/system/status HTTP/1.1",
+            headers,
+            &ctx_no_auth,
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 204"),
+            "no-auth mode must still strip URL token before endpoint policy, got: {resp:?}"
+        );
+        let resp = run_reverse_request(
+            "GET /fixture/placeholder/api/forbidden HTTP/1.1",
+            headers,
+            &ctx_no_auth,
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "no-auth mode must still deny non-matching endpoints, got: {resp:?}"
+        );
+
+        let seen = upstream_requests.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].0, "GET /api/system/status HTTP/1.1");
+        assert_eq!(seen[1].0, "GET /api/system/status HTTP/1.1");
     }
 }

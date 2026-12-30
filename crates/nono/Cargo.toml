@@ -63,5 +63,9 @@ prettyplease = "0.3"
 tempfile.workspace = true
 jsonschema = "0.66"
 
+# Reads generated Seatbelt profiles back in the macOS tests.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+sbpl = "0.2"
+
 [lints]
 workspace = true

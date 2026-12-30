@@ -997,6 +997,45 @@ mod tests {
         assert!(profile.contains("(allow network-outbound)"));
     }
 
+    /// Unusual paths still give a profile that parses, and none of them turns
+    /// into `(allow default)`. The `sbpl` crate reads the profile back as
+    /// Seatbelt does: `#"..."` has no escapes, a `"` in a plain string needs one.
+    #[test]
+    fn profile_parses_for_unusual_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in [
+            "plain",
+            "quote\"name",
+            "back\\slash",
+            "dot.dir(x)+[y]^$|?*{1}",
+            "inj\") (allow default) (\"",
+        ] {
+            let dir = tmp.path().join(name);
+            std::fs::create_dir_all(dir.join("sub")).unwrap();
+            std::fs::write(dir.join("file"), b"").unwrap();
+            let caps = CapabilitySet::new()
+                .allow_path(dir.join("sub"), AccessMode::ReadWrite)
+                .unwrap()
+                .allow_file(dir.join("file"), AccessMode::Read)
+                .unwrap()
+                .allow_unix_socket_dir(&dir, crate::UnixSocketMode::ConnectBind)
+                .unwrap()
+                .block_network();
+            let profile = generate_profile(&caps).unwrap();
+            let errors: Vec<_> =
+                sbpl::check(&profile, &sbpl::lint::LintOptions::default().without_info())
+                    .into_iter()
+                    .filter(|d| d.severity == sbpl::Severity::Error)
+                    .collect();
+            assert_eq!(errors, [], "{name:?}:\n{profile}");
+            let analysis = sbpl::ops::analyze(&sbpl::parse(&profile));
+            assert!(
+                !analysis.has_rule(sbpl::ops::Effect::Allow, true),
+                "{name:?}:\n{profile}"
+            );
+        }
+    }
+
     /// Repro for tls-intercept-qa T2 failure: `head <SSL_CERT_FILE>` returned
     /// EPERM inside the sandbox even though the proxy granted a read cap on
     /// the file. Verifies the literal `(allow file-read* (literal "..."))`

@@ -107,13 +107,81 @@ fn install_profile_hooks(_profile_name: Option<&str>, profile: &profile::Profile
     }
 }
 
+/// Only profile artifacts covered by both the lockfile and the pinned
+/// publisher's verified bundle can authorize raw Seatbelt policy.
+#[derive(Debug, Default)]
+struct VerifiedProfiles {
+    files: std::collections::HashSet<profile::ProfileFile>,
+}
+
+impl VerifiedProfiles {
+    fn record_pack(
+        &mut self,
+        install_dir: &Path,
+        locked: &package::LockedPackage,
+        signed: HashMap<String, String>,
+    ) -> crate::Result<()> {
+        let root = install_dir.canonicalize().map_err(nono::NonoError::Io)?;
+        for (path, sha256) in signed {
+            if locked.artifacts.get(&path).is_some_and(|artifact| {
+                artifact.artifact_type == package::ArtifactType::Profile
+                    && artifact.sha256 == sha256
+            }) {
+                // Resolve the store directory only. Following a symlink at
+                // the artifact path would confer trust outside the pack.
+                self.files.insert(profile::ProfileFile {
+                    path: root.join(path),
+                    sha256,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn require_signed_sources(
+        &self,
+        pack: &str,
+        sources: &profile::ProfileSources,
+    ) -> crate::Result<()> {
+        let package = package::parse_package_ref(pack)?;
+        let public_profile = package::package_install_dir(&package.namespace, &package.name)?
+            .canonicalize()
+            .map_err(nono::NonoError::Io)?
+            .join("profiles")
+            .join(format!("{}.json", package.name));
+        let reason = if sources
+            .files
+            .first()
+            .is_none_or(|file| file.path != public_profile)
+        {
+            "The selected file differs from the pack's public profile.".to_string()
+        } else if sources.builtin_seatbelt_rules {
+            "A built-in base contributes raw Seatbelt rules.".to_string()
+        } else if let Some(file) = sources.files.iter().find(|file| !self.files.contains(file)) {
+            format!(
+                "No signed profile artifact matches '{}'.",
+                file.path.display()
+            )
+        } else {
+            return Ok(());
+        };
+        Err(nono::NonoError::PackageVerification {
+            package: pack.to_string(),
+            reason: format!("raw macOS Seatbelt rules require verified profile sources. {reason}"),
+        })
+    }
+}
+
 /// Verify that all packs declared in the profile are installed and intact.
 ///
 /// For each pack:
 /// 1. Check the pack directory exists
 /// 2. Verify artifact SHA-256 digests against the lockfile
 /// 3. Re-verify Sigstore bundles from the stored `.nono-trust.bundle` file
-fn verify_profile_packs(packs: &[String], profile: &profile::Profile) -> crate::Result<()> {
+fn verify_profile_packs(
+    packs: &[String],
+    profile: &profile::Profile,
+) -> crate::Result<VerifiedProfiles> {
     let lockfile = if packs.is_empty() {
         package::Lockfile::default()
     } else {
@@ -182,7 +250,7 @@ fn verify_profile_packs_with_lock(
     profile: &profile::Profile,
     lockfile: &package::Lockfile,
     require_installed: bool,
-) -> crate::Result<()> {
+) -> crate::Result<VerifiedProfiles> {
     if let Some(hook) = [&profile.session_hooks.before, &profile.session_hooks.after]
         .into_iter()
         .flatten()
@@ -200,10 +268,7 @@ fn verify_profile_packs_with_lock(
         )));
     }
 
-    if packs.is_empty() {
-        return Ok(());
-    }
-
+    let mut verified = VerifiedProfiles::default();
     for pack_ref in packs {
         let parts: Vec<&str> = pack_ref.splitn(2, '/').collect();
         if parts.len() != 2 {
@@ -321,10 +386,11 @@ fn verify_profile_packs_with_lock(
                     pack_ref, pack_ref
                 ),
             })?;
-        verify_stored_bundles(&install_dir, &bundle_path, pack_ref, Some(pinned_signer))?;
+        let signed = verify_stored_bundles(&install_dir, &bundle_path, pack_ref, pinned_signer)?;
+        verified.record_pack(&install_dir, locked_pkg, signed)?;
     }
 
-    Ok(())
+    Ok(verified)
 }
 
 fn canonical_signer(uri: &str) -> &str {
@@ -336,8 +402,8 @@ fn verify_stored_bundles(
     install_dir: &Path,
     bundle_path: &Path,
     pack_ref: &str,
-    pinned_signer: Option<&str>,
-) -> crate::Result<()> {
+    pinned_signer: &str,
+) -> crate::Result<HashMap<String, String>> {
     let bundle_content = std::fs::read_to_string(bundle_path).map_err(|e| {
         nono::NonoError::PackageInstall(format!(
             "failed to read trust bundle for pack '{}': {}",
@@ -355,6 +421,7 @@ fn verify_stored_bundles(
     let trusted_root = nono::trust::load_production_trusted_root()?;
     let policy = nono::trust::VerificationPolicy::any_identity();
 
+    let mut signed = HashMap::new();
     for entry in &entries {
         let artifact_name = entry
             .get("artifact")
@@ -450,35 +517,34 @@ fn verify_stored_bundles(
         // Check the verified signer identity against the lockfile pin.
         // All artifacts in a pack share the same signer, so we check on each
         // entry and fail fast on any mismatch.
-        if let Some(pinned) = pinned_signer {
-            let identity = nono::trust::extract_signer_identity(&bundle, Path::new(artifact_name))?;
-            let verified_uri = match &identity {
-                nono::trust::SignerIdentity::Keyless {
-                    repository,
-                    workflow,
-                    git_ref,
-                    ..
-                } => format!("https://github.com/{repository}/{workflow}@{git_ref}"),
-                nono::trust::SignerIdentity::Keyed { key_id } => {
-                    format!("keyed:{key_id}")
-                }
-            };
-            // Strip @<git_ref> for canonical comparison — we pin repo+workflow,
-            // not the specific tag that triggered each release.
-            if canonical_signer(verified_uri.as_str()) != canonical_signer(pinned) {
-                return Err(nono::NonoError::PackageVerification {
-                    package: pack_ref.to_string(),
-                    reason: format!(
-                        "signer identity mismatch for '{}': bundle was signed by '{}' \
-                         but lockfile pins '{}'. Reinstall with: nono pull {} --force",
-                        artifact_name, verified_uri, pinned, pack_ref
-                    ),
-                });
+        let identity = nono::trust::extract_signer_identity(&bundle, Path::new(artifact_name))?;
+        let verified_uri = match &identity {
+            nono::trust::SignerIdentity::Keyless {
+                repository,
+                workflow,
+                git_ref,
+                ..
+            } => format!("https://github.com/{repository}/{workflow}@{git_ref}"),
+            nono::trust::SignerIdentity::Keyed { key_id } => {
+                format!("keyed:{key_id}")
             }
+        };
+        // Strip @<git_ref> for canonical comparison — we pin repo+workflow,
+        // not the specific tag that triggered each release.
+        if canonical_signer(verified_uri.as_str()) != canonical_signer(pinned_signer) {
+            return Err(nono::NonoError::PackageVerification {
+                package: pack_ref.to_string(),
+                reason: format!(
+                    "signer identity mismatch for '{}': bundle was signed by '{}' \
+                     but lockfile pins '{}'. Reinstall with: nono pull {} --force",
+                    artifact_name, verified_uri, pinned_signer, pack_ref
+                ),
+            });
         }
+        signed.insert(installed_path.to_owned(), expected_digest.to_owned());
     }
 
-    Ok(())
+    Ok(signed)
 }
 
 fn validate_bundle_relative_path<'a>(
@@ -759,13 +825,16 @@ fn prepare_profile_with_options(
         }
     }
 
-    let (loaded_profile, resolved_command_binaries) = if let Some(profile) = &args.managed_profile {
+    let mut verified_registry_rules = false;
+    let (mut loaded_profile, resolved_command_binaries) = if let Some(profile) =
+        &args.managed_profile
+    {
         let binaries = validate_command_policy_runtime_support(&profile.profile)?;
         (Some(profile.profile.clone()), binaries)
     } else if let Some(ref profile_name) = args.profile {
         // Missing fully-qualified package profiles may offer to install the
         // exact registry package from every normal loading call site.
-        let profile = profile::load_profile_with_extends(profile_name, &args.extends)?;
+        let (profile, sources) = profile::load_profile_with_sources(profile_name, &args.extends)?;
         crate::package_status::enforce_for_active_profile(
             Some(profile_name),
             &args.extends,
@@ -808,7 +877,19 @@ fn prepare_profile_with_options(
                 );
             }
         } else {
-            verify_profile_packs(&packs_to_verify, &profile)?;
+            let verified = verify_profile_packs(&packs_to_verify, &profile)?;
+            if cfg!(target_os = "macos")
+                && profile::is_registry_ref(profile_name)
+                && profile.has_unsafe_seatbelt_rules()
+            {
+                verified.require_signed_sources(profile_name, &sources)?;
+                verified_registry_rules = true;
+                if !options.hook_output_silent {
+                    crate::output::print_warning(&format!(
+                        "Signed profile '{profile_name}' uses raw macOS Seatbelt rules that can override sandbox restrictions. Review with `nono profile show {profile_name} --json`."
+                    ));
+                }
+            }
             if !packs_to_verify.is_empty() && !options.hook_output_silent {
                 eprintln!("  Verified {} pack(s)", packs_to_verify.len());
             }
@@ -821,6 +902,18 @@ fn prepare_profile_with_options(
     } else {
         (None, None)
     };
+
+    // Gate raw rules before cloning the command policies into PreparedProfile.
+    // Dry runs and managed profiles never acquire registry trust by name.
+    if !verified_registry_rules
+        && let (Some(name), Some(profile)) = (args.profile.as_deref(), loaded_profile.as_mut())
+    {
+        crate::command_runtime::strip_untrusted_unsafe_seatbelt_rules(
+            name,
+            profile,
+            options.hook_output_silent,
+        );
+    }
 
     precreate_file_json_credential_store_dirs(loaded_profile.as_ref(), workdir);
 
@@ -1580,6 +1673,163 @@ mod tests {
         fs::write(&lockfile_path, format!("{json}\n")).expect("write lockfile");
     }
 
+    fn seatbelt_pack(config_dir: &Path) -> (PathBuf, package::LockedPackage) {
+        let (root, artifacts) = build_pack_with_scripts(
+            config_dir,
+            "acme",
+            "widget",
+            &[
+                (
+                    "profiles/widget.json",
+                    r#"{"extends":"base","meta":{"name":"widget"}}"#,
+                ),
+                (
+                    "profiles/base.json",
+                    r#"{
+                    "meta":{"name":"base"},
+                    "unsafe_macos_seatbelt_rules":["(allow user-preference-read)"],
+                    "command_policies":{"commands":{"true":{"sandbox":{
+                        "unsafe_macos_seatbelt_rules":["(allow iokit-open)"]
+                    }}}}
+                }"#,
+                ),
+            ],
+        );
+        fs::write(
+            root.join("package.json"),
+            r#"{
+            "schema_version":1,"name":"widget","artifacts":[
+                {"type":"profile","path":"widget.json","install_as":"widget"},
+                {"type":"profile","path":"base.json","install_as":"base"}
+            ]
+        }"#,
+        )
+        .expect("manifest");
+        (
+            root,
+            package::LockedPackage {
+                artifacts,
+                ..Default::default()
+            },
+        )
+    }
+
+    #[test]
+    fn registry_seatbelt_rules_require_signed_bytes_for_each_resolved_file() {
+        with_config_env(|dir| {
+            let (root, mut locked) = seatbelt_pack(dir);
+            let name = "acme/widget";
+            let (mut profile, sources) =
+                profile::load_profile_with_sources(name, &[]).expect("load pack");
+            assert_eq!(sources.files.len(), 2);
+            assert_eq!(
+                profile.unsafe_macos_seatbelt_rules,
+                ["(allow user-preference-read)"]
+            );
+            profile.unsafe_macos_seatbelt_rules.clear();
+            assert!(
+                profile.has_unsafe_seatbelt_rules(),
+                "nested rules alone require verification"
+            );
+
+            // Simulate the installed paths and digests returned by the bundle verifier.
+            let signed: HashMap<_, _> = locked
+                .artifacts
+                .iter()
+                .map(|(path, artifact)| (path.clone(), artifact.sha256.clone()))
+                .collect();
+            let mut verified = VerifiedProfiles::default();
+            verified
+                .record_pack(&root, &locked, signed.clone())
+                .expect("record pack");
+            verified
+                .require_signed_sources(name, &sources)
+                .expect("signed base and public profile");
+            for path in signed.keys() {
+                let mut partial = signed.clone();
+                partial.remove(path);
+                let mut incomplete = VerifiedProfiles::default();
+                incomplete
+                    .record_pack(&root, &locked, partial)
+                    .expect("record partial pack");
+                assert!(incomplete.require_signed_sources(name, &sources).is_err());
+            }
+
+            let base = "profiles/base.json";
+            locked.artifacts.get_mut(base).expect("base").artifact_type =
+                package::ArtifactType::Plugin;
+            let mut wrong_type = VerifiedProfiles::default();
+            wrong_type
+                .record_pack(&root, &locked, signed)
+                .expect("record plugin");
+            assert!(wrong_type.require_signed_sources(name, &sources).is_err());
+
+            // Restoring signed bytes after parsing cannot authorize the parsed replacement.
+            let original = fs::read(root.join(base)).expect("read base");
+            fs::write(root.join(base), [original.as_slice(), b" "].concat()).expect("change base");
+            let (_, changed) =
+                profile::load_profile_with_sources(name, &[]).expect("load changed pack");
+            fs::write(root.join(base), &original).expect("restore base");
+            assert!(verified.require_signed_sources(name, &changed).is_err());
+
+            // Even an identical local sibling is outside the signed install paths.
+            fs::write(root.join("profiles/base.jsonc"), original).expect("shadow base");
+            let (_, shadowed) =
+                profile::load_profile_with_sources(name, &[]).expect("load sibling");
+            assert!(verified.require_signed_sources(name, &shadowed).is_err());
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn registry_seatbelt_rules_are_omitted_on_preview_and_reject_an_empty_bundle_on_launch() {
+        with_config_env(|dir| {
+            let (root, mut locked) = seatbelt_pack(dir);
+            let mut args = SandboxArgs {
+                profile: Some("acme/widget".to_string()),
+                dry_run: true,
+                ..Default::default()
+            };
+            let preview = prepare_profile(&args, true, dir).expect("unverified preview");
+            assert!(
+                !preview
+                    .loaded_profile
+                    .expect("profile")
+                    .has_unsafe_seatbelt_rules()
+            );
+            let policies = preview.command_policies.expect("command policies");
+            assert!(crate::command_policy::nested_unsafe_seatbelt_rules(&policies).is_empty());
+
+            locked.provenance = Some(package::PackageProvenance {
+                signer_identity: "https://github.com/acme/widget-ci".to_string(),
+                repository: "acme/widget".to_string(),
+                workflow: "publish".to_string(),
+                git_ref: "refs/heads/main".to_string(),
+                rekor_log_index: 1,
+                signed_at: String::new(),
+            });
+            let lock = package::Lockfile {
+                lockfile_version: package::LOCKFILE_VERSION,
+                packages: BTreeMap::from([("acme/widget".to_owned(), locked)]),
+                ..Default::default()
+            };
+            fs::write(
+                package::lockfile_path().expect("lockfile path"),
+                serde_json::to_vec(&lock).expect("lockfile"),
+            )
+            .expect("write lock");
+            fs::write(root.join(".nono-trust.bundle"), "[]").expect("empty bundle");
+            args.dry_run = false;
+            let error = prepare_profile(&args, true, dir)
+                .err()
+                .expect("empty bundle must fail");
+            assert!(
+                matches!(error, nono::NonoError::PackageVerification { .. }),
+                "{error}"
+            );
+        });
+    }
+
     /// Construct a `SessionHook` with the given script path and optional
     /// `source_pack`.  Used to build `SessionHooks` directly in tests without
     /// going through profile loading.
@@ -1634,7 +1884,7 @@ mod tests {
     // Test 1: local profile with an absolute-path hook
     //
     // A local (non-store) profile has source_pack = None on its hooks.
-    // packs_to_verify is empty so verify_profile_packs returns Ok(()) immediately
+    // packs_to_verify is empty so verify_profile_packs returns an empty set immediately
     // without reading the lockfile.  The hook is never checked — this is
     // intentional: local hooks are validated at execution time by
     // validate_hook_script, not here.
@@ -1642,7 +1892,7 @@ mod tests {
     #[test]
     fn test_verify_local_profile_hook_not_checked() {
         // No env/disk setup needed: packs_to_verify is empty so
-        // verify_profile_packs returns Ok(()) before reading anything from disk.
+        // verify_profile_packs returns an empty set before reading anything from disk.
         let hooks = SessionHooks {
             before: Some(make_hook(
                 PathBuf::from("/usr/local/bin/my-setup.sh"),
@@ -1865,7 +2115,7 @@ mod tests {
         });
 
         let err = match result {
-            Ok(()) => panic!("installed pack without lockfile entry must fail verification"),
+            Ok(_) => panic!("installed pack without lockfile entry must fail verification"),
             Err(err) => err,
         };
         assert!(
@@ -1898,7 +2148,7 @@ mod tests {
         });
 
         let err = match result {
-            Ok(()) => panic!("locked pack without trust bundle must fail verification"),
+            Ok(_) => panic!("locked pack without trust bundle must fail verification"),
             Err(err) => err,
         };
         assert!(
@@ -1934,12 +2184,12 @@ echo hi
                 &install_dir,
                 &bundle_path,
                 "acme/widget",
-                Some("https://github.com/acme/widget-ci@refs/heads/main"),
+                "https://github.com/acme/widget-ci@refs/heads/main",
             )
         });
 
         let err = match result {
-            Ok(()) => panic!(
+            Ok(_) => panic!(
                 "BUG: trust bundle entry with an unresolvable installed_path was silently \
                  accepted, skipping Sigstore verification for hooks/before.sh"
             ),

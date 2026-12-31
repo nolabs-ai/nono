@@ -25,8 +25,7 @@ impl Inspection {
         extends: &[String],
     ) -> Result<(Profile, Option<Policy>)> {
         self.resolve(|loader| {
-            resolve_named_profile(name, extends, loader)?
-                .ok_or_else(|| NonoError::ProfileNotFound(name.to_string()))
+            resolve_named_profile(name, extends, loader).map(|(profile, _)| profile)
         })
     }
 

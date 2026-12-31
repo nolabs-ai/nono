@@ -623,6 +623,24 @@ writes down, never which operations are allowed.
 }
 ```
 
+## Raw macOS Seatbelt rules
+
+`unsafe_macos_seatbelt_rules` accepts raw Seatbelt expressions at the profile
+level and inside command, caller and intercept sandboxes. These rules can
+override generated restrictions. Review them with `nono profile show namespace/name --json` before
+running a pack. A signature identifies the publisher and protects the contents.
+The publisher still chooses which permissions the rules grant.
+
+On macOS, `nono run` accepts rules from user profiles and signed registry
+profiles selected by `namespace/name`. For a registry profile with raw rules,
+nono checks the selected file and every inherited profile file against the
+lockfile and Sigstore bundles from the pinned publishers. The launch fails if
+any file lacks verification, including an unsigned local base added with
+`--extends`. Built-in profiles cannot supply raw rules.
+
+`--dry-run` skips pack verification and omits registry rules from the preview.
+Linux ignores these rules.
+
 ## Target Binary
 
 User profiles can declare a `binary` field to specify the program that nono should execute. This makes the trailing `-- <command>` optional:

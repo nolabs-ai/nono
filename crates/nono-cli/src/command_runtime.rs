@@ -75,19 +75,11 @@ fn resolve_profile_binary(
     Some(binary.clone())
 }
 
-/// Strip `unsafe_macos_seatbelt_rules` — top-level and nested inside
-/// command/`from`/intercept sandboxes — unless the profile is user-authored
-/// (user override or file-path profile). Raw Seatbelt rules are as powerful
-/// as an arbitrary `binary` override (they can grant anything, including
-/// `(allow default)`), so pack/registry/built-in profiles are not trusted to
-/// set them. Mirrors `resolve_profile_binary`.
-///
-/// Structured sandbox overrides (fs/network/credentials) are left untouched
-/// for all profiles; only raw Seatbelt S-expressions are gated.
+/// Without verified registry provenance, only user profiles can supply
+/// raw Seatbelt rules. Structured overrides are independent of this check.
 pub(crate) fn strip_untrusted_unsafe_seatbelt_rules(
     profile_name: &str,
     profile: &mut profile::Profile,
-    command_policies: Option<&mut crate::command_policy::CommandPoliciesConfig>,
     silent: bool,
 ) {
     let is_user_profile =
@@ -99,14 +91,14 @@ pub(crate) fn strip_untrusted_unsafe_seatbelt_rules(
     if !profile.unsafe_macos_seatbelt_rules.is_empty() {
         if !silent {
             warn!(
-                "Profile '{profile_name}' sets {} raw Seatbelt rule(s) via unsafe_macos_seatbelt_rules but is not a user profile; ignoring",
+                "Profile '{profile_name}' sets {} raw Seatbelt rule(s) via unsafe_macos_seatbelt_rules without user or verified registry provenance; ignoring",
                 profile.unsafe_macos_seatbelt_rules.len()
             );
         }
         profile.unsafe_macos_seatbelt_rules.clear();
     }
 
-    if let Some(command_policies) = command_policies {
+    if let Some(command_policies) = profile.command_policies.as_mut() {
         let locations = crate::command_policy::nested_unsafe_seatbelt_rules(command_policies);
         if !locations.is_empty() {
             if !silent {
@@ -116,7 +108,7 @@ pub(crate) fn strip_untrusted_unsafe_seatbelt_rules(
                     .collect::<std::collections::BTreeSet<_>>()
                 {
                     warn!(
-                        "Profile '{profile_name}' sets raw Seatbelt rule(s) at {location} but is not a user profile; ignoring",
+                        "Profile '{profile_name}' sets raw Seatbelt rule(s) at {location} without user or verified registry provenance; ignoring",
                     );
                 }
             }
@@ -656,7 +648,7 @@ mod strip_untrusted_unsafe_seatbelt_rules_tests {
             ..profile::Profile::default()
         };
 
-        strip_untrusted_unsafe_seatbelt_rules(UNTRUSTED_NAME, &mut profile, None, true);
+        strip_untrusted_unsafe_seatbelt_rules(UNTRUSTED_NAME, &mut profile, true);
 
         assert!(profile.unsafe_macos_seatbelt_rules.is_empty());
     }
@@ -668,7 +660,7 @@ mod strip_untrusted_unsafe_seatbelt_rules_tests {
             ..profile::Profile::default()
         };
 
-        strip_untrusted_unsafe_seatbelt_rules(TRUSTED_NAME, &mut profile, None, true);
+        strip_untrusted_unsafe_seatbelt_rules(TRUSTED_NAME, &mut profile, true);
 
         assert_eq!(
             profile.unsafe_macos_seatbelt_rules,
@@ -692,13 +684,10 @@ mod strip_untrusted_unsafe_seatbelt_rules_tests {
             },
         );
 
-        strip_untrusted_unsafe_seatbelt_rules(
-            UNTRUSTED_NAME,
-            &mut profile,
-            Some(&mut policies),
-            true,
-        );
+        profile.command_policies = Some(policies);
+        strip_untrusted_unsafe_seatbelt_rules(UNTRUSTED_NAME, &mut profile, true);
 
+        let policies = profile.command_policies.as_ref().expect("command policies");
         let sandbox = policies.commands["git"].sandbox.as_ref().expect("sandbox");
         assert!(sandbox.unsafe_macos_seatbelt_rules.is_empty());
         // Structured overrides are not gated by provenance — only raw
@@ -721,13 +710,10 @@ mod strip_untrusted_unsafe_seatbelt_rules_tests {
             },
         );
 
-        strip_untrusted_unsafe_seatbelt_rules(
-            TRUSTED_NAME,
-            &mut profile,
-            Some(&mut policies),
-            true,
-        );
+        profile.command_policies = Some(policies);
+        strip_untrusted_unsafe_seatbelt_rules(TRUSTED_NAME, &mut profile, true);
 
+        let policies = profile.command_policies.as_ref().expect("command policies");
         let sandbox = policies.commands["git"].sandbox.as_ref().expect("sandbox");
         assert_eq!(
             sandbox.unsafe_macos_seatbelt_rules,

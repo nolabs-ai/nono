@@ -3648,8 +3648,7 @@ fn push_unsafe_seatbelt_rules(
 
 /// Clears `unsafe_macos_seatbelt_rules` nested inside command sandboxes,
 /// `from.<caller>` edges, and intercept rule sandbox overrides. Used to
-/// enforce that raw Seatbelt rules are honoured only for user-authored
-/// profiles — see `command_runtime::strip_untrusted_unsafe_seatbelt_rules`.
+/// remove rules from untrusted sources before preparing the sandbox.
 pub(crate) fn clear_unsafe_seatbelt_rules(policies: &mut CommandPoliciesConfig) {
     for command in policies.commands.values_mut() {
         if let Some(sandbox) = &mut command.sandbox {

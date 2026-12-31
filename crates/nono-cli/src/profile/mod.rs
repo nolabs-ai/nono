@@ -3426,7 +3426,7 @@ pub fn load_profile_extends(name_or_path: &str) -> Option<Vec<String>> {
 /// Packages are never selected by a bare name. A missing fully-qualified
 /// package may offer to install that exact package from the registry.
 pub fn load_profile(name_or_path: &str) -> Result<Profile> {
-    load_profile_impl(name_or_path, &[])
+    load_profile_with_extends(name_or_path, &[])
 }
 
 /// Load a profile by name or file path, injecting additional CLI-selected bases.
@@ -3437,26 +3437,23 @@ pub fn load_profile(name_or_path: &str) -> Result<Profile> {
 /// lookup, pack provenance, migration prompts, and validation remain shared
 /// with JSON-authored inheritance.
 pub fn load_profile_with_extends(name_or_path: &str, cli_extends: &[String]) -> Result<Profile> {
-    load_profile_impl(name_or_path, cli_extends)
+    load_profile_with_sources(name_or_path, cli_extends).map(|(profile, _)| profile)
 }
 
-fn load_profile_impl(name_or_path: &str, cli_extends: &[String]) -> Result<Profile> {
-    with_missing_package_prompt(true, || {
-        if let Some(profile) = load_profile_inner(name_or_path, cli_extends)? {
-            return Ok(profile);
-        }
-        Err(NonoError::ProfileNotFound(name_or_path.to_string()))
-    })
+/// Keep the provenance of the actual bytes used by the resolver separate
+/// from profile JSON. A pack name in `packs` cannot establish this provenance.
+pub(crate) fn load_profile_with_sources(
+    name_or_path: &str,
+    cli_extends: &[String],
+) -> Result<(Profile, ProfileSources)> {
+    with_missing_package_prompt(true, || load_profile_inner(name_or_path, cli_extends))
 }
 
 /// Load without an assignment or an auto-pull prompt.
 #[cfg(test)]
 pub fn load_profile_no_migrate(name_or_path: &str) -> Result<Profile> {
     with_missing_package_prompt(false, || {
-        if let Some(profile) = load_profile_inner(name_or_path, &[])? {
-            return Ok(profile);
-        }
-        Err(NonoError::ProfileNotFound(name_or_path.to_string()))
+        load_profile_inner(name_or_path, &[]).map(|(p, _)| p)
     })
 }
 
@@ -3482,32 +3479,36 @@ fn missing_package_prompt_enabled() -> bool {
 
 /// Resolve explicit paths, fully-qualified packages, and bare profile names.
 /// Bare names resolve only from the user profile directory and built-ins.
-/// Returns `Ok(Some(profile))` on a hit, `Ok(None)` if all sources miss,
-/// and `Err(_)` on validation/IO failures. Shared between `load_profile`
-/// (which then runs the migration prompt) and `load_profile_no_migrate`
-/// (which surfaces a not-found error directly).
-fn load_profile_inner(name_or_path: &str, cli_extends: &[String]) -> Result<Option<Profile>> {
-    resolve_named_profile(name_or_path, cli_extends, &mut load_base_profile_raw)?
-        .map(finalize_profile)
-        .transpose()
+fn load_profile_inner(
+    name_or_path: &str,
+    cli_extends: &[String],
+) -> Result<(Profile, ProfileSources)> {
+    let (profile, sources) =
+        resolve_named_profile(name_or_path, cli_extends, &mut load_base_profile_raw)?;
+    Ok((finalize_profile(profile)?, sources))
 }
 
 fn resolve_named_profile<F>(
     name_or_path: &str,
     cli_extends: &[String],
     loader: &mut F,
-) -> Result<Option<Profile>>
+) -> Result<(Profile, ProfileSources)>
 where
     F: FnMut(&str, Option<&Path>, Option<&Path>) -> Result<ResolvedBase> + ?Sized,
 {
-    let Some(source) = load_profile_source(name_or_path)? else {
-        return Ok(None);
-    };
-    let mut profile = resolve_profile_source(source, cli_extends, loader)?;
+    let source = load_profile_source(name_or_path)?
+        .ok_or_else(|| NonoError::ProfileNotFound(name_or_path.to_string()))?;
+    let mut sources = ProfileSources::default();
+    sources.record(&source);
+    let mut profile = resolve_profile_source(source, cli_extends, &mut |name, dir, path| {
+        let base = loader(name, dir, path)?;
+        sources.record(&base);
+        Ok(base)
+    })?;
     if is_registry_ref(name_or_path) {
         resolve_store_pack_session_hooks(&mut profile, name_or_path)?;
     }
-    Ok(Some(profile))
+    Ok((profile, sources))
 }
 
 /// Load the selected source without inheritance or finalization. Keep source
@@ -3826,17 +3827,20 @@ fn merge_implicit_default_groups(
     Ok(())
 }
 
+fn read_profile_bytes(path: &Path) -> Result<Vec<u8>> {
+    fs::read(path).map_err(|e| NonoError::ProfileRead {
+        path: path.to_path_buf(),
+        source: e,
+    })
+}
+
 /// Parse a profile JSON file without resolving inheritance.
 ///
 /// Returns the raw deserialized `Profile` with `extends` still set.
 /// Used during inheritance resolution to load base profiles without
 /// triggering infinite recursion.
 fn parse_profile_file(path: &Path) -> Result<Profile> {
-    let content = fs::read(path).map_err(|e| NonoError::ProfileRead {
-        path: path.to_path_buf(),
-        source: e,
-    })?;
-    parse_profile_bytes(&content)
+    parse_profile_bytes(&read_profile_bytes(path)?)
 }
 
 /// Canonicalize and parse a file-backed profile as a single source identity.
@@ -3844,13 +3848,20 @@ fn parse_profile_file(path: &Path) -> Result<Profile> {
 /// Inheritance context must come from the same resolved path that is read. In
 /// particular, reading through a symlink while retaining its lexical parent
 /// would make transitive `extends` resolution depend on the link location.
-fn parse_file_backed_profile(path: &Path) -> Result<(Profile, PathBuf)> {
+fn parse_file_backed_profile(path: &Path) -> Result<(Profile, ProfileFile)> {
     let source_path = path.canonicalize().map_err(|e| NonoError::ProfileRead {
         path: path.to_path_buf(),
         source: e,
     })?;
-    let profile = parse_profile_file(&source_path)?;
-    Ok((profile, source_path))
+    let bytes = read_profile_bytes(&source_path)?;
+    let profile = parse_profile_bytes(&bytes)?;
+    Ok((
+        profile,
+        ProfileFile {
+            path: source_path,
+            sha256: crate::platform_client::sha256_hex(&bytes),
+        },
+    ))
 }
 
 #[allow(deprecated)]
@@ -3927,7 +3938,7 @@ where
     F: FnMut(&str, Option<&Path>, Option<&Path>) -> Result<ResolvedBase> + ?Sized,
 {
     let (mut profile, source_path) = match source {
-        ResolvedBase::Sibling(profile, path) => (profile, Some(path)),
+        ResolvedBase::Sibling(profile, file) => (profile, Some(file.path)),
         ResolvedBase::Global(profile) => (profile, None),
     };
     prepend_cli_extends(&mut profile, cli_extends);
@@ -4041,12 +4052,12 @@ where
 
         let resolved = loader(base_name, context_dir, source_file)?;
         let resolved_base = match resolved {
-            ResolvedBase::Sibling(base, source_path) => resolve_extends_with(
+            ResolvedBase::Sibling(base, file) => resolve_extends_with(
                 base,
                 visited,
                 depth + 1,
-                source_path.parent(),
-                Some(&source_path),
+                file.path.parent(),
+                Some(&file.path),
                 loader,
             )?,
             ResolvedBase::Global(base) => {
@@ -4076,8 +4087,46 @@ where
 /// profiles. Global sources clear the context to prevent project-local files
 /// from hijacking built-in inheritance chains.
 enum ResolvedBase {
-    Sibling(Profile, PathBuf),
+    Sibling(Profile, ProfileFile),
     Global(Profile),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub(crate) struct ProfileFile {
+    pub(crate) path: PathBuf,
+    pub(crate) sha256: String,
+}
+
+#[derive(Default)]
+pub(crate) struct ProfileSources {
+    /// The selected file first, followed by its transitive bases.
+    pub(crate) files: Vec<ProfileFile>,
+    pub(crate) builtin_seatbelt_rules: bool,
+}
+
+impl ProfileSources {
+    fn record(&mut self, source: &ResolvedBase) {
+        match source {
+            ResolvedBase::Sibling(_, file) => self.files.push(file.clone()),
+            ResolvedBase::Global(profile) => {
+                self.builtin_seatbelt_rules |= profile.has_unsafe_seatbelt_rules();
+            }
+        }
+    }
+}
+
+impl Profile {
+    pub(crate) fn has_unsafe_seatbelt_rules(&self) -> bool {
+        !self.unsafe_macos_seatbelt_rules.is_empty()
+            || self.command_policies.as_ref().is_some_and(|policies| {
+                !crate::command_policy::nested_unsafe_seatbelt_rules(policies).is_empty()
+            })
+            || self
+                .platform_overrides
+                .as_ref()
+                .and_then(|overrides| overrides.macos.as_ref())
+                .is_some_and(|macos| macos.0.has_unsafe_seatbelt_rules())
+    }
 }
 
 /// Reserved `extends` name for the verified platform-assigned profile. The `@`
@@ -4368,15 +4417,11 @@ fn load_base_profile_raw(
             if !sibling_path.is_file() {
                 continue;
             }
-            let (profile, source_path) = parse_file_backed_profile(&sibling_path)?;
-            let is_self = source_file.is_some_and(|src| source_path == src);
+            let (profile, file) = parse_file_backed_profile(&sibling_path)?;
+            let is_self = source_file.is_some_and(|src| file.path == src);
             if !is_self {
-                tracing::debug!(
-                    "Resolved '{}' from sibling: {}",
-                    name,
-                    source_path.display()
-                );
-                return Ok(ResolvedBase::Sibling(profile, source_path));
+                tracing::debug!("Resolved '{}' from sibling: {}", name, file.path.display());
+                return Ok(ResolvedBase::Sibling(profile, file));
             }
         }
     }

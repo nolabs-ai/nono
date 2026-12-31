@@ -106,7 +106,8 @@ impl Collector {
             }
             let (base, base_path, identity) =
                 match load_base_profile_raw(&name, source.and_then(Path::parent), source)? {
-                    ResolvedBase::Sibling(_, path) => {
+                    ResolvedBase::Sibling(_, file) => {
+                        let path = file.path;
                         if super::is_registry_ref(&name) {
                             self.include_pack(&name)?;
                         }

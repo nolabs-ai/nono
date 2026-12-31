@@ -1663,8 +1663,8 @@ pub(crate) fn prepare_sandbox(args: &SandboxArgs, silent: bool) -> Result<Prepar
 
     let prepared_profile = prepare_profile(args, silent, &workdir)?;
     let crate::profile_runtime::PreparedProfile {
-        mut loaded_profile,
-        mut command_policies,
+        loaded_profile,
+        command_policies,
         capability_elevation,
         approval_backends: profile_approval_backends,
         approval_defaults: profile_approval_defaults,
@@ -1713,23 +1713,8 @@ pub(crate) fn prepare_sandbox(args: &SandboxArgs, silent: bool) -> Result<Prepar
         resolved_command_binaries: profile_resolved_command_binaries,
     } = prepared_profile;
 
-    // Raw Seatbelt rules (`unsafe_macos_seatbelt_rules`) are as powerful as
-    // an arbitrary `binary` override, so honour them only for user-authored
-    // profiles — same trust boundary as `resolve_profile_binary`. Strip them
-    // (top-level and nested in command/from/intercept sandboxes) for
-    // pack/registry/built-in profiles before they can reach emission.
-    if let (Some(profile_name), Some(profile)) = (args.profile.as_deref(), loaded_profile.as_mut())
-    {
-        crate::command_runtime::strip_untrusted_unsafe_seatbelt_rules(
-            profile_name,
-            profile,
-            command_policies.as_mut(),
-            silent,
-        );
-    }
-    // `session_recording.file` makes the supervisor create a file outside the
-    // sandbox, so it follows the same trust boundary. Recording itself stays
-    // on; only the extra destination is dropped.
+    // The supervisor creates `session_recording.file` outside the sandbox.
+    // Only user profiles can choose this extra recording destination.
     let mut profile_session_recording = profile_session_recording;
     if let (Some(profile_name), Some(recording)) =
         (args.profile.as_deref(), profile_session_recording.as_mut())

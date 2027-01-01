@@ -445,12 +445,15 @@ fn expand_glob_path_impl(pattern: &str) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> 
         }
     };
 
+    // With literal separators, only ** can match additional directory levels.
+    let max_depth = (!glob_suffix.contains("**")).then(|| glob_suffix.split('/').count());
     let mut matches: Vec<PathBuf> = Vec::new();
     let mut escaped: Vec<PathBuf> = Vec::new();
     walk_and_match(
         &walk_root,
         &canonical_root,
         &matcher,
+        max_depth,
         &mut matches,
         &mut escaped,
     );
@@ -478,16 +481,25 @@ fn escape_glob_literal(s: &str) -> String {
     out
 }
 
+#[cfg(test)]
+thread_local! {
+    static GLOB_DIRS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn walk_and_match(
     dir: &Path,
     canonical_root: &Path,
     matcher: &globset::GlobSet,
+    remaining_depth: Option<usize>,
     out: &mut Vec<PathBuf>,
     escaped_out: &mut Vec<PathBuf>,
 ) {
+    #[cfg(test)]
+    GLOB_DIRS_READ.set(GLOB_DIRS_READ.get() + 1);
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
+    let child_depth = remaining_depth.map(|depth| depth.saturating_sub(1));
     for entry in entries.flatten() {
         let path = entry.path();
         if matcher.is_match(&path) {
@@ -512,12 +524,22 @@ fn walk_and_match(
                 Err(_) => {} // broken symlink or race; skip like a non-existent path
             }
         }
+        if child_depth == Some(0) {
+            continue;
+        }
         // Use DirEntry::file_type() to avoid following symlinks — path.is_dir()
         // follows symlinks and would recurse into symlinked directories, allowing
         // scope escape and causing infinite recursion on cycles.
         let is_real_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
         if is_real_dir {
-            walk_and_match(&path, canonical_root, matcher, out, escaped_out);
+            walk_and_match(
+                &path,
+                canonical_root,
+                matcher,
+                child_depth,
+                out,
+                escaped_out,
+            );
         }
     }
 }
@@ -2530,6 +2552,8 @@ pub fn load_package_groups(policy: &mut Policy) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod glob;
 
     fn sample_policy_json() -> &'static str {
         r#"{

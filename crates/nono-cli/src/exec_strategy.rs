@@ -755,15 +755,19 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
     // `/usr/bin/open`. Seatbelt blocks that from launching URLs. Instead, we
     // create a shim script named `open` in a temp directory and prepend it to
     // PATH so the npm `open` package hits our shim first.
-    let mut url_listener: Option<(SupervisorListener, tempfile::TempDir)> = None;
+    let mut url_listener: Option<(SupervisorListener, tempfile::TempDir, Option<std::fs::File>)> =
+        None;
     let mut url_listener_socket_path: Option<std::path::PathBuf> = None;
 
     if supervisor.is_some()
         && let Ok(nono_exe) = std::env::current_exe()
     {
+        sweep_stale_url_helper_dirs(&std::env::temp_dir());
+
         // Create a named socket for the URL open helper to connect to.
         let listener_dir = tempfile::Builder::new().prefix("nono-url-sock-").tempdir();
         if let Ok(dir) = listener_dir {
+            let listener_lock = acquire_session_dir_lock(dir.path());
             let socket_path = dir.path().join("supervisor.sock");
             if let Ok(listener) = SupervisorListener::bind(&socket_path) {
                 #[cfg(target_os = "linux")]
@@ -825,7 +829,7 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                 }
 
                 url_listener_socket_path = Some(socket_path);
-                url_listener = Some((listener, dir));
+                url_listener = Some((listener, dir, listener_lock));
             }
         }
     }
@@ -841,7 +845,7 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
         if config.cap_file != Path::new("/dev/null") {
             keepalive_paths.push(config.cap_file.to_path_buf());
         }
-        if let Some((_, dir)) = url_listener.as_ref() {
+        if let Some((_, dir, _)) = url_listener.as_ref() {
             keepalive_paths.push(dir.path().to_path_buf());
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1689,7 +1693,7 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                             &initial_caps,
                             trust_interceptor,
                             pty_proxy.as_mut(),
-                            url_listener.as_ref().map(|(l, _)| l),
+                            url_listener.as_ref().map(|(l, _, _)| l),
                             &mut killed_by_timeout,
                         )?;
                         (status, denials, ipc_denials, url_denials)
@@ -1703,7 +1707,7 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                             config.startup_timeout,
                             trust_interceptor,
                             pty_proxy.as_mut(),
-                            url_listener.as_ref().map(|(l, _)| l),
+                            url_listener.as_ref().map(|(l, _, _)| l),
                             &mut killed_by_timeout,
                         )?;
                         (status, denials, Vec::new(), url_denials)
@@ -4494,6 +4498,113 @@ fn record_url_denial(url_denials: &mut Vec<UrlDenialRecord>, record: UrlDenialRe
     }
 }
 
+const SESSION_DIR_LOCK_FILE: &str = ".session.lock";
+const SESSION_DIR_LOCK_STAGING_FILE: &str = ".session.lock.init";
+const STALE_URL_HELPER_DIR_PREFIXES: &[&str] = &["nono-browser-", "nono-shim-", "nono-url-sock-"];
+
+/// Create and exclusively lock a `.session.lock` marker inside a per-session
+/// temp directory. The OS kernel automatically releases the lock if the
+/// supervisor exits abnormally (including `SIGKILL`), allowing a subsequent
+/// `nono` run to safely reclaim the directory without relying on mtimes.
+fn acquire_session_dir_lock(dir: &Path) -> Option<std::fs::File> {
+    acquire_session_dir_lock_with(dir, |file| file.try_lock().is_ok())
+}
+
+fn acquire_session_dir_lock_with(
+    dir: &Path,
+    try_lock_fn: impl FnOnce(&std::fs::File) -> bool,
+) -> Option<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // Acquire the advisory flock on a staging filename first and atomically
+    // rename to `.session.lock` so `.session.lock` never exists unlocked on
+    // disk (neither during startup nor if locking fails).
+    let staging_path = dir.join(SESSION_DIR_LOCK_STAGING_FILE);
+    let lock_path = dir.join(SESSION_DIR_LOCK_FILE);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&staging_path)
+        .ok()?;
+    if !try_lock_fn(&file) {
+        drop(file);
+        let _ = std::fs::remove_file(&staging_path);
+        return None;
+    }
+    if std::fs::rename(&staging_path, &lock_path).is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(&staging_path);
+        return None;
+    }
+    Some(file)
+}
+
+/// Best-effort sweep of orphaned URL-open helper/socket temp directories left
+/// behind by `SIGKILL`ed supervisors. Only removes real (non-symlink)
+/// directories owned by the current user whose `.session.lock` can be
+/// exclusively locked without blocking.
+fn sweep_stale_url_helper_dirs(temp_dir: &Path) {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let current_uid = nix::unistd::Uid::current().as_raw();
+    let Ok(entries) = std::fs::read_dir(temp_dir) else {
+        return;
+    };
+
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !STALE_URL_HELPER_DIR_PREFIXES
+            .iter()
+            .any(|prefix| name_str.starts_with(prefix))
+        {
+            continue;
+        }
+
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() || meta.uid() != current_uid {
+            continue;
+        }
+
+        let lock_path = path.join(SESSION_DIR_LOCK_FILE);
+        let Ok(lock_file) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&lock_path)
+        else {
+            continue;
+        };
+        let Ok(lock_meta) = lock_file.metadata() else {
+            continue;
+        };
+        if !lock_meta.file_type().is_file() || lock_meta.uid() != current_uid {
+            continue;
+        }
+
+        // If another live supervisor holds the lock, try_lock returns WouldBlock.
+        // Hold `lock_file` across remove_dir_all so concurrent startups do not race.
+        if lock_file.try_lock().is_ok() {
+            if let Err(err) = std::fs::remove_dir_all(&path) {
+                debug!(
+                    "failed to sweep stale URL helper dir {}: {err}",
+                    path.display()
+                );
+            } else {
+                debug!("swept stale URL helper dir {}", path.display());
+            }
+        }
+    }
+}
+
 /// Create a temporary directory containing an `open` shim script on macOS.
 ///
 /// The shim intercepts calls to `open` (which the Node.js `open` package
@@ -4507,6 +4618,8 @@ struct BrowserShim {
     #[cfg_attr(target_os = "linux", allow(dead_code))]
     dir: tempfile::TempDir,
     launcher: std::path::PathBuf,
+    // Declared after `dir` so normal Drop removes `dir` before releasing the lock.
+    _lock: Option<std::fs::File>,
 }
 
 #[cfg(target_os = "linux")]
@@ -4521,6 +4634,7 @@ fn create_linux_browser_shim(
         .tempdir()
         .ok()?;
     let shim_dir_path = shim_dir.path();
+    let lock = acquire_session_dir_lock(shim_dir_path);
 
     let helper_path = shim_dir_path.join("nono-open-url-helper");
     if std::fs::copy(nono_exe, &helper_path).is_err() {
@@ -4549,6 +4663,7 @@ NONO_SUPERVISOR_PATH={quoted_socket_path} exec {quoted_helper} open-url-helper "
     Some(BrowserShim {
         dir: shim_dir,
         launcher: launcher_path,
+        _lock: lock,
     })
 }
 
@@ -4564,6 +4679,7 @@ fn create_open_shim(
         .tempdir()
         .ok()?;
     let shim_dir_path = shim_dir.path();
+    let lock = acquire_session_dir_lock(shim_dir_path);
 
     // Keep the helper inside the shim directory so it is always readable and
     // executable under the sandbox's temp-dir allowlist, regardless of where
@@ -4614,6 +4730,7 @@ fi
     Some(BrowserShim {
         dir: shim_dir,
         launcher: shim_path,
+        _lock: lock,
     })
 }
 
@@ -6840,6 +6957,151 @@ mod tests {
         assert!(dir.exists(), "shim dir should exist before drop");
         drop(shim);
         assert!(!dir.exists(), "shim dir should be removed on drop");
+    }
+
+    #[test]
+    fn test_sweep_stale_url_helper_dirs_reclaims_unlocked_and_preserves_live_or_unowned() {
+        let root = tempfile::tempdir().expect("tempdir");
+
+        // Stale directories whose supervisor exited without Drop (lock released).
+        let stale_dirs = [
+            root.path().join("nono-browser-stale1"),
+            root.path().join("nono-shim-stale2"),
+            root.path().join("nono-url-sock-stale3"),
+        ];
+        for dir in &stale_dirs {
+            std::fs::create_dir(dir).expect("create stale dir");
+            std::fs::write(dir.join("nono-open-url-helper"), b"payload").expect("write payload");
+            let lock = acquire_session_dir_lock(dir).expect("acquire lock");
+            drop(lock);
+        }
+
+        // Live directories with active exclusive locks held.
+        let live_dirs = [
+            root.path().join("nono-browser-live1"),
+            root.path().join("nono-shim-live2"),
+            root.path().join("nono-url-sock-live3"),
+        ];
+        let mut live_locks = Vec::new();
+        for dir in &live_dirs {
+            std::fs::create_dir(dir).expect("create live dir");
+            live_locks.push(acquire_session_dir_lock(dir).expect("acquire live lock"));
+        }
+
+        // Unrelated directory, directory without a lock file, and a symlinked directory.
+        let unrelated = root.path().join("unrelated-dir");
+        std::fs::create_dir(&unrelated).expect("create unrelated");
+
+        let no_lock = root.path().join("nono-browser-nolock");
+        std::fs::create_dir(&no_lock).expect("create no_lock");
+
+        let symlink_target = root.path().join("symlink-target");
+        std::fs::create_dir(&symlink_target).expect("create symlink target");
+        let target_lock = acquire_session_dir_lock(&symlink_target).expect("acquire target lock");
+        drop(target_lock);
+        let symlink_dir = root.path().join("nono-browser-symlink");
+        std::os::unix::fs::symlink(&symlink_target, &symlink_dir).expect("create symlink");
+
+        sweep_stale_url_helper_dirs(root.path());
+
+        for dir in &stale_dirs {
+            assert!(
+                !dir.exists(),
+                "stale dir {} should have been swept",
+                dir.display()
+            );
+        }
+        for dir in &live_dirs {
+            assert!(
+                dir.exists(),
+                "live dir {} must not be swept while locked",
+                dir.display()
+            );
+        }
+        assert!(unrelated.exists(), "unrelated directory must not be swept");
+        assert!(
+            no_lock.exists(),
+            "directory without .session.lock must not be swept"
+        );
+        assert!(
+            symlink_dir.symlink_metadata().is_ok(),
+            "symlink entry must not be swept"
+        );
+        assert!(
+            symlink_target.exists(),
+            "symlink target must not be touched"
+        );
+
+        drop(live_locks);
+        sweep_stale_url_helper_dirs(root.path());
+        for dir in &live_dirs {
+            assert!(
+                !dir.exists(),
+                "formerly live dir {} should be swept once lock is released",
+                dir.display()
+            );
+        }
+    }
+
+    #[test]
+    fn test_acquire_session_dir_lock_cleans_up_staging_file_when_lock_fails() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let active_dir = root.path().join("nono-browser-active");
+        std::fs::create_dir(&active_dir).expect("create active dir");
+
+        let lock = acquire_session_dir_lock_with(&active_dir, |_| false);
+        assert!(lock.is_none(), "failed lock should return None");
+        assert!(
+            !active_dir.join(SESSION_DIR_LOCK_FILE).exists(),
+            ".session.lock must not be left unlocked on disk"
+        );
+        assert!(
+            !active_dir.join(SESSION_DIR_LOCK_STAGING_FILE).exists(),
+            "staging lock file must be removed on failure"
+        );
+
+        sweep_stale_url_helper_dirs(root.path());
+        assert!(
+            active_dir.exists(),
+            "active directory without .session.lock must not be swept"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_open_shim_lock_blocks_sweep_until_released() {
+        let exe = std::env::current_exe().expect("current_exe");
+        let socket_path = std::path::Path::new("/tmp/nono-test/supervisor.sock");
+        let shim = create_open_shim(&exe, socket_path).expect("create shim");
+        let lock_path = shim.dir.path().join(SESSION_DIR_LOCK_FILE);
+
+        assert!(lock_path.is_file(), "shim should create .session.lock");
+        let probe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .expect("open lock probe");
+        assert!(
+            matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+            "shim lock must be exclusively held while shim is alive"
+        );
+
+        // Simulate SIGKILL: leak the TempDir path on disk and drop the lock handle.
+        let BrowserShim {
+            dir,
+            launcher: _,
+            _lock,
+        } = shim;
+        let leaked_path = dir.keep();
+        drop(_lock);
+        drop(probe);
+
+        let parent = leaked_path.parent().expect("temp parent");
+        sweep_stale_url_helper_dirs(parent);
+        assert!(
+            !leaked_path.exists(),
+            "orphaned shim dir should be reclaimed after lock release"
+        );
     }
 
     #[test]

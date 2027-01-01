@@ -4499,6 +4499,7 @@ fn record_url_denial(url_denials: &mut Vec<UrlDenialRecord>, record: UrlDenialRe
 }
 
 const SESSION_DIR_LOCK_FILE: &str = ".session.lock";
+const SESSION_DIR_LOCK_STAGING_FILE: &str = ".session.lock.init";
 const STALE_URL_HELPER_DIR_PREFIXES: &[&str] = &["nono-browser-", "nono-shim-", "nono-url-sock-"];
 
 /// Create and exclusively lock a `.session.lock` marker inside a per-session
@@ -4506,8 +4507,19 @@ const STALE_URL_HELPER_DIR_PREFIXES: &[&str] = &["nono-browser-", "nono-shim-", 
 /// supervisor exits abnormally (including `SIGKILL`), allowing a subsequent
 /// `nono` run to safely reclaim the directory without relying on mtimes.
 fn acquire_session_dir_lock(dir: &Path) -> Option<std::fs::File> {
+    acquire_session_dir_lock_with(dir, |file| file.try_lock().is_ok())
+}
+
+fn acquire_session_dir_lock_with(
+    dir: &Path,
+    try_lock_fn: impl FnOnce(&std::fs::File) -> bool,
+) -> Option<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
 
+    // Acquire the advisory flock on a staging filename first and atomically
+    // rename to `.session.lock` so `.session.lock` never exists unlocked on
+    // disk (neither during startup nor if locking fails).
+    let staging_path = dir.join(SESSION_DIR_LOCK_STAGING_FILE);
     let lock_path = dir.join(SESSION_DIR_LOCK_FILE);
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -4515,9 +4527,18 @@ fn acquire_session_dir_lock(dir: &Path) -> Option<std::fs::File> {
         .create_new(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&lock_path)
+        .open(&staging_path)
         .ok()?;
-    file.try_lock().ok()?;
+    if !try_lock_fn(&file) {
+        drop(file);
+        let _ = std::fs::remove_file(&staging_path);
+        return None;
+    }
+    if std::fs::rename(&staging_path, &lock_path).is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(&staging_path);
+        return None;
+    }
     Some(file)
 }
 
@@ -7020,6 +7041,30 @@ mod tests {
                 dir.display()
             );
         }
+    }
+
+    #[test]
+    fn test_acquire_session_dir_lock_cleans_up_staging_file_when_lock_fails() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let active_dir = root.path().join("nono-browser-active");
+        std::fs::create_dir(&active_dir).expect("create active dir");
+
+        let lock = acquire_session_dir_lock_with(&active_dir, |_| false);
+        assert!(lock.is_none(), "failed lock should return None");
+        assert!(
+            !active_dir.join(SESSION_DIR_LOCK_FILE).exists(),
+            ".session.lock must not be left unlocked on disk"
+        );
+        assert!(
+            !active_dir.join(SESSION_DIR_LOCK_STAGING_FILE).exists(),
+            "staging lock file must be removed on failure"
+        );
+
+        sweep_stale_url_helper_dirs(root.path());
+        assert!(
+            active_dir.exists(),
+            "active directory without .session.lock must not be swept"
+        );
     }
 
     #[cfg(target_os = "macos")]

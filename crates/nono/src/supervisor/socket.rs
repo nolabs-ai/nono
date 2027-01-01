@@ -23,6 +23,27 @@ pub(crate) const LENGTH_PREFIX_SIZE: usize = 4;
 pub(crate) const MAX_MESSAGE_SIZE: u32 = 64 * 1024;
 const SCM_RIGHTS_BUFFER_CAPACITY: usize = 64;
 
+/// Ancillary data buffer that is aligned for the `cmsghdr` the kernel and the
+/// `CMSG_*` helpers place at its start. A plain byte array has alignment 1, so
+/// accessing a header inside it is undefined behavior.
+#[repr(C)]
+union ScmRightsBuffer {
+    bytes: [u8; SCM_RIGHTS_BUFFER_CAPACITY],
+    _align: libc::cmsghdr,
+}
+
+impl ScmRightsBuffer {
+    const fn new() -> Self {
+        Self {
+            bytes: [0u8; SCM_RIGHTS_BUFFER_CAPACITY],
+        }
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut libc::c_void {
+        (self as *mut Self).cast::<libc::c_void>()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeerCredentials {
     pub pid: u32,
@@ -271,15 +292,15 @@ pub fn send_fd_via_socket(sock_fd: RawFd, fd: RawFd) -> Result<()> {
         ));
     }
 
-    let mut cmsg_buf = [0u8; SCM_RIGHTS_BUFFER_CAPACITY];
+    let mut cmsg_buf = ScmRightsBuffer::new();
     // SAFETY: `msghdr` is plain old data and will be fully initialized below.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov as *mut libc::iovec;
     msg.msg_iovlen = 1;
-    msg.msg_control = cmsg_buf.as_mut_ptr().cast::<libc::c_void>();
+    msg.msg_control = cmsg_buf.as_mut_ptr();
     msg.msg_controllen = cmsg_space as _;
 
-    // SAFETY: `msg` references `cmsg_buf`, which is large enough for one header.
+    // SAFETY: `msg` references `cmsg_buf`, which is aligned and large enough for one header.
     let cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg as *const libc::msghdr as *mut libc::msghdr) };
     if cmsg.is_null() {
         return Err(NonoError::SandboxInit(
@@ -328,12 +349,12 @@ pub fn recv_fd_via_socket(sock_fd: RawFd) -> Result<OwnedFd> {
         ));
     }
 
-    let mut cmsg_buf = [0u8; SCM_RIGHTS_BUFFER_CAPACITY];
+    let mut cmsg_buf = ScmRightsBuffer::new();
     // SAFETY: `msghdr` is plain old data and will be fully initialized below.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov as *mut libc::iovec;
     msg.msg_iovlen = 1;
-    msg.msg_control = cmsg_buf.as_mut_ptr().cast::<libc::c_void>();
+    msg.msg_control = cmsg_buf.as_mut_ptr();
     msg.msg_controllen = cmsg_space as _;
 
     // SAFETY: `sock_fd` is a valid Unix socket and `msg` references stack buffers.
@@ -774,6 +795,15 @@ mod tests {
             }
             other => panic!("Expected UrlOpened, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_scm_rights_buffer_is_aligned_for_cmsghdr() {
+        assert!(
+            std::mem::align_of::<ScmRightsBuffer>() >= std::mem::align_of::<libc::cmsghdr>(),
+            "the ancillary buffer must be aligned for the header inside it"
+        );
+        assert!(std::mem::size_of::<ScmRightsBuffer>() >= SCM_RIGHTS_BUFFER_CAPACITY);
     }
 
     #[test]

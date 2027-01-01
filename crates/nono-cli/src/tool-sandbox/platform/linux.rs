@@ -3417,12 +3417,12 @@ fn send_fd_via_socket(socket_fd: RawFd, fd_to_send: RawFd) -> Result<()> {
         iov_base: byte.as_mut_ptr().cast(),
         iov_len: byte.len(),
     };
-    let mut control = vec![0_u8; cmsg_space(std::mem::size_of::<RawFd>())];
+    let mut control = cmsg_buffer(std::mem::size_of::<RawFd>());
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = control.as_mut_ptr().cast();
-    msg.msg_controllen = control.len() as MsgControlLen;
+    msg.msg_controllen = std::mem::size_of_val(control.as_slice()) as MsgControlLen;
 
     unsafe {
         let cmsg = msg.msg_control.cast::<libc::cmsghdr>();
@@ -3450,12 +3450,12 @@ fn recv_fd_via_socket(socket_fd: RawFd) -> Result<OwnedFd> {
         iov_base: byte.as_mut_ptr().cast(),
         iov_len: byte.len(),
     };
-    let mut control = vec![0_u8; cmsg_space(std::mem::size_of::<RawFd>())];
+    let mut control = cmsg_buffer(std::mem::size_of::<RawFd>());
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = control.as_mut_ptr().cast();
-    msg.msg_controllen = control.len() as MsgControlLen;
+    msg.msg_controllen = std::mem::size_of_val(control.as_slice()) as MsgControlLen;
 
     let received = unsafe { libc::recvmsg(socket_fd, &mut msg, 0) };
     if received < 0 {
@@ -3505,6 +3505,17 @@ fn cmsg_align(len: usize) -> usize {
 
 fn cmsg_space(data_len: usize) -> usize {
     cmsg_align(std::mem::size_of::<libc::cmsghdr>()) + cmsg_align(data_len)
+}
+
+/// Zeroed ancillary data buffer for one control message with `data_len` bytes
+/// of payload. It is made of `usize` so that it is aligned for the `cmsghdr` at
+/// its start; a byte buffer isn't, and accessing the header would be undefined
+/// behavior.
+fn cmsg_buffer(data_len: usize) -> Vec<usize> {
+    const {
+        assert!(std::mem::align_of::<usize>() >= std::mem::align_of::<libc::cmsghdr>());
+    }
+    vec![0; cmsg_space(data_len).div_ceil(std::mem::size_of::<usize>())]
 }
 
 fn cmsg_len(data_len: usize) -> MsgControlLen {
@@ -6089,6 +6100,26 @@ mod tests {
         InterceptRuleConfig, ResolvedCommandBinaries, ResolvedCommandBinary,
         ResolvedExecutableKind, ResolvedExecutableShape,
     };
+
+    #[test]
+    fn fd_roundtrips_over_command_mediation_socket() {
+        use std::io::{Read, Write};
+
+        let (sender, receiver) = UnixStream::pair().expect("socket pair");
+        let (mut read_end, mut write_end) = UnixStream::pair().expect("payload pair");
+        send_fd_via_socket(sender.as_raw_fd(), write_end.as_raw_fd()).expect("send fd");
+        let received = recv_fd_via_socket(receiver.as_raw_fd()).expect("receive fd");
+        assert_ne!(received.as_raw_fd(), write_end.as_raw_fd());
+
+        // The received descriptor must refer to the socket that was sent.
+        write_end.write_all(b"a").expect("write to original");
+        UnixStream::from(received)
+            .write_all(b"b")
+            .expect("write to received");
+        let mut bytes = [0_u8; 2];
+        read_end.read_exact(&mut bytes).expect("read both");
+        assert_eq!(&bytes, b"ab");
+    }
 
     #[test]
     fn env_display_redacts_values_matching_profile_patterns() {

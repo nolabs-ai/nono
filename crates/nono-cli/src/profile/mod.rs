@@ -2100,8 +2100,8 @@ pub struct NetworkConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TlsInterceptConfig {
-    #[serde(default)]
-    pub ca_lifecycle: TlsCaLifecycle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_lifecycle: Option<TlsCaLifecycle>,
     #[serde(default)]
     pub ca_validity: Option<String>,
     #[serde(default)]
@@ -5372,7 +5372,7 @@ mod tests {
             .network
             .tls_intercept
             .expect("tls_intercept should parse");
-        assert_eq!(tls.ca_lifecycle, TlsCaLifecycle::Trusted);
+        assert_eq!(tls.ca_lifecycle, Some(TlsCaLifecycle::Trusted));
         assert_eq!(tls.ca_validity.as_deref(), Some("24h"));
         assert_eq!(tls.leaf_validity.as_deref(), Some("15m"));
         assert_eq!(

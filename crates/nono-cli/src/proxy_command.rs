@@ -1251,6 +1251,61 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
+    fn profile_tls_intercept_omitted_ca_lifecycle_allows_trust_proxy_ca_flag() {
+        let _lock = ENV_LOCK.lock().expect("env lock");
+        let _env = cleared_env();
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let profile_path = dir.path().join("omitted.json");
+        std::fs::write(
+            &profile_path,
+            r#"{
+                "meta": { "name": "omitted-test" },
+                "network": { "tls_intercept": { "ca_env_vars": ["EXTRA_CA_BUNDLE"] } }
+            }"#,
+        )
+        .expect("write profile");
+
+        let args = parse_args(&[
+            "--profile",
+            profile_path.to_str().expect("valid utf8"),
+            "--trust-proxy-ca",
+        ]);
+        let opts = build_launch_options(&args)
+            .expect("omitted ca_lifecycle should allow --trust-proxy-ca");
+        let tls = opts
+            .tls_intercept
+            .expect("flag should produce tls_intercept intent");
+        assert!(tls.trust_proxy_ca);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn profile_tls_intercept_explicit_session_rejects_trust_proxy_ca_flag() {
+        let _lock = ENV_LOCK.lock().expect("env lock");
+        let _env = cleared_env();
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let profile_path = dir.path().join("explicit-session.json");
+        std::fs::write(
+            &profile_path,
+            r#"{
+                "meta": { "name": "explicit-session-test" },
+                "network": { "tls_intercept": { "ca_lifecycle": "session" } }
+            }"#,
+        )
+        .expect("write profile");
+
+        let args = parse_args(&[
+            "--profile",
+            profile_path.to_str().expect("valid utf8"),
+            "--trust-proxy-ca",
+        ]);
+        let err = build_launch_options(&args)
+            .expect_err("explicit ca_lifecycle=session must reject --trust-proxy-ca");
+        assert!(matches!(err, NonoError::ConfigParse(_)), "got {err:?}");
+    }
+
+    #[test]
     #[cfg(not(target_os = "macos"))]
     fn profile_tls_intercept_trusted_rejected_off_macos() {
         let _lock = ENV_LOCK.lock().expect("env lock");

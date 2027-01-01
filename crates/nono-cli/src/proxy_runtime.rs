@@ -1725,12 +1725,17 @@ pub(crate) fn resolve_tls_intercept_options(
 ) -> Result<ResolvedTlsInterceptOptions> {
     #[cfg(target_os = "macos")]
     let profile_trusted = profile_tls
-        .map(|tls| matches!(tls.ca_lifecycle, crate::profile::TlsCaLifecycle::Trusted))
+        .map(|tls| {
+            matches!(
+                tls.ca_lifecycle,
+                Some(crate::profile::TlsCaLifecycle::Trusted)
+            )
+        })
         .unwrap_or(false);
     #[cfg(target_os = "macos")]
     if trust_proxy_ca
         && let Some(tls) = profile_tls
-        && tls.ca_lifecycle == crate::profile::TlsCaLifecycle::Session
+        && tls.ca_lifecycle == Some(crate::profile::TlsCaLifecycle::Session)
     {
         return Err(NonoError::ConfigParse(
             "profile requests network.tls_intercept.ca_lifecycle=session but \
@@ -1740,7 +1745,7 @@ pub(crate) fn resolve_tls_intercept_options(
     }
     #[cfg(not(target_os = "macos"))]
     if let Some(tls) = profile_tls
-        && tls.ca_lifecycle == crate::profile::TlsCaLifecycle::Trusted
+        && tls.ca_lifecycle == Some(crate::profile::TlsCaLifecycle::Trusted)
     {
         return Err(NonoError::ConfigParse(
             "network.tls_intercept.ca_lifecycle=trusted is currently only supported on macOS"
